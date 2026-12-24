@@ -1,0 +1,35 @@
+# Secrets & local configuration
+firmware/include/secrets.h
+*.env
+.env.*
+local.properties
+google-services.json
+
+# PlatformIO / ESP32 build artifacts
+.pio/
+firmware/.pio/
+build/
+firmware/build/
+*.bin
+*.elf
+*.map
+
+# Android / Gradle / IDE build artifacts
+.gradle/
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+.idea/
+*.iml
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+*.swp
+*.swo
+*~

@@ -25,19 +25,19 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
 
-    private var bleService: BleForegroundService? = null
+    private val bleServiceState = mutableStateOf<BleForegroundService?>(null)
     private var serviceBound = false
     private val fallbackState = MutableStateFlow(BleUiState())
     private val permissionsGranted = mutableStateOf(false)
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            bleService = (binder as? BleForegroundService.LocalBinder)?.getService()
+            bleServiceState.value = (binder as? BleForegroundService.LocalBinder)?.getService()
             serviceBound = true
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            bleService = null
+            bleServiceState.value = null
             serviceBound = false
         }
     }
@@ -61,7 +61,8 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            val state by (bleService?.uiState ?: fallbackState).collectAsState()
+            val activeService = bleServiceState.value
+            val state by (activeService?.uiState ?: fallbackState).collectAsState()
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Stage1Screen(
                     state = state,
@@ -69,12 +70,12 @@ class MainActivity : ComponentActivity() {
                     onRequestPermissions = { requestRequiredPermissions() },
                     onConnect = {
                         if (!serviceBound) startAndBindBleService()
-                        bleService?.startConnection()
+                        bleServiceState.value?.startConnection()
                     },
-                    onDisconnect = { bleService?.stopConnection() },
-                    onResetCounters = { bleService?.resetCounters() },
-                    onApplyConfig = { cfg -> bleService?.sendConfigSet(cfg) },
-                    onSendText = { txt -> bleService?.sendDisplayText(txt) }
+                    onDisconnect = { bleServiceState.value?.stopConnection() },
+                    onResetCounters = { bleServiceState.value?.resetCounters() },
+                    onApplyConfig = { cfg -> bleServiceState.value?.sendConfigSet(cfg) },
+                    onSendText = { txt -> bleServiceState.value?.sendDisplayText(txt) }
                 )
             }
         }

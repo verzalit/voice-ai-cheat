@@ -48,6 +48,8 @@ char previewBuf[proto::MAX_PAYLOAD_SIZE + 1] = {};
 uint8_t previewAutoSec = 0;
 uint32_t previewStartMs = 0;
 bool voiceSubpromptPending = false;
+char waitingLabel[32] = "Думаю";
+uint32_t waitingStartMs = 0;
 
 // Menu state
 uint8_t menuLevel = 0; // 0=root, 1=subjects, 2=subprompts, 3=brightness, 4=status
@@ -60,6 +62,14 @@ bool oledDirty = true;
 uint32_t lastOledMs = 0;
 uint32_t lastTelemetryMs = 0;
 uint32_t lastSerialMs = 0;
+
+void enterWaiting(const char* label) {
+    snprintf(waitingLabel, sizeof(waitingLabel), "%s", label ? label : "Думаю");
+    waitingStartMs = millis();
+    screenMode = UiScreenMode::WAITING;
+    oled.setPowerSave(false);
+    oledDirty = true;
+}
 
 SubjectItem* findSubject(uint16_t id) {
     for (uint8_t i = 0; i < subjectCount; ++i) {
@@ -303,9 +313,13 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
                 const uint32_t ansId = proto::readU32LE(frame.payload);
                 feed.clear(ansId);
                 feed.setStreaming(true);
-                screenMode = UiScreenMode::FEED;
-                oled.setPowerSave(false);
-                oledDirty = true;
+                // Keep WAITING visible until the very first text chunk arrives (no black screen)
+                if (screenMode != UiScreenMode::WAITING) {
+                    enterWaiting("Думаю");
+                } else {
+                    snprintf(waitingLabel, sizeof(waitingLabel), "Думаю");
+                    oledDirty = true;
+                }
             }
             break;
 
@@ -314,6 +328,7 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
                 const uint32_t ansId = proto::readU32LE(frame.payload);
                 feed.appendText(ansId, reinterpret_cast<const char*>(&frame.payload[4]), frame.len - 4);
                 screenMode = UiScreenMode::FEED;
+                oled.setPowerSave(false);
                 oledDirty = true;
             }
             break;
@@ -451,10 +466,24 @@ void handleButtonEvents() {
             if (ev.button == ButtonId::OK) {
                 if ((holdMode && ev.type == ButtonEventType::RELEASED) ||
                     (!holdMode && ev.type == ButtonEventType::SHORT_CLICK)) {
+                    const bool wasSubprompt = voiceSubpromptPending;
                     audio.stopRecording(false);
                     voiceSubpromptPending = false;
-                    screenMode = feed.hasContent() ? UiScreenMode::FEED : UiScreenMode::IDLE;
+                    if (wasSubprompt || deviceCfg.queryMode != static_cast<uint8_t>(proto::QueryMode::TURBO)) {
+                        enterWaiting("Распознаю");
+                    } else {
+                        enterWaiting("Думаю");
+                    }
                 }
+            }
+            continue;
+        }
+
+        // Waiting screen cancellation via DOWN
+        if (screenMode == UiScreenMode::WAITING) {
+            if (ev.button == ButtonId::DOWN && ev.type == ButtonEventType::SHORT_CLICK) {
+                transport.sendFrame(proto::PacketType::AUDIO_CANCEL, nullptr, 0);
+                screenMode = feed.hasContent() ? UiScreenMode::FEED : UiScreenMode::IDLE;
             }
             continue;
         }
@@ -464,7 +493,7 @@ void handleButtonEvents() {
             if (ev.button == ButtonId::OK && ev.type == ButtonEventType::SHORT_CLICK) {
                 uint8_t act = 1;
                 transport.sendFrame(proto::PacketType::PROMPT_CONFIRM, &act, 1);
-                screenMode = UiScreenMode::FEED;
+                enterWaiting("Думаю");
             } else if (ev.button == ButtonId::DOWN && ev.type == ButtonEventType::SHORT_CLICK) {
                 uint8_t act = 0;
                 transport.sendFrame(proto::PacketType::PROMPT_CONFIRM, &act, 1);
@@ -569,8 +598,7 @@ void loop() {
         if (elapsedSec >= previewAutoSec) {
             uint8_t act = 1;
             transport.sendFrame(proto::PacketType::PROMPT_CONFIRM, &act, 1);
-            screenMode = UiScreenMode::FEED;
-            oledDirty = true;
+            enterWaiting("Думаю");
         } else {
             previewCountdown = static_cast<uint8_t>(previewAutoSec - elapsedSec);
         }
@@ -607,6 +635,8 @@ void loop() {
         snap.contrast = deviceCfg.oledContrast;
         snap.voiceSubprompt = voiceSubpromptPending;
         snap.contextLabel = contextLabel;
+        snap.waitingLabel = waitingLabel;
+        snap.waitingElapsedMs = (screenMode == UiScreenMode::WAITING) ? (now - waitingStartMs) : 0;
         snap.previewText = previewBuf;
         snap.previewCountdownSec = previewCountdown;
         snap.recording = audio.isRecording();

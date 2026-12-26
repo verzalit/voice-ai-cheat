@@ -257,6 +257,76 @@ object ProtocolCodec {
         )
     }
 
+    /**
+     * Thread-safe uint16 SEQ tracker that separates true gaps from duplicates,
+     * out-of-order deliveries, and stream resets (eliminates false 65535/65536 jumps).
+     */
+    class SeqTracker {
+        data class CheckResult(
+            val gapDelta: Long = 0L,
+            val isDuplicate: Boolean = false,
+            val isOutOfOrder: Boolean = false,
+            val expected: Int = 0,
+            val received: Int = 0
+        )
+
+        private var hasLast = false
+        private var lastSeq = 0
+
+        var totalGaps: Long = 0L
+            private set
+        var totalDuplicates: Long = 0L
+            private set
+        var totalOutOfOrder: Long = 0L
+            private set
+
+        fun reset() {
+            hasLast = false
+            lastSeq = 0
+            totalGaps = 0L
+            totalDuplicates = 0L
+            totalOutOfOrder = 0L
+        }
+
+        fun check(seqRaw: Int): CheckResult {
+            val seq = seqRaw and 0xFFFF
+            if (!hasLast) {
+                hasLast = true
+                lastSeq = seq
+                return CheckResult(expected = seq, received = seq)
+            }
+
+            val expected = (lastSeq + 1) and 0xFFFF
+            if (seq == expected) {
+                lastSeq = seq
+                return CheckResult(expected = expected, received = seq)
+            }
+
+            // Duplicate of the immediately preceding packet (never a 65535-packet gap)
+            if (seq == lastSeq) {
+                totalDuplicates++
+                return CheckResult(isDuplicate = true, expected = expected, received = seq)
+            }
+
+            // Unsigned 16-bit forward distance
+            val diff = (seq - expected) and 0xFFFF
+            return if (diff in 1..32767) {
+                // True forward gap
+                totalGaps += diff.toLong()
+                lastSeq = seq
+                CheckResult(gapDelta = diff.toLong(), expected = expected, received = seq)
+            } else {
+                // Backward jump (stale / out-of-order / remote SEQ reset)
+                totalOutOfOrder++
+                // If peer reset near 0 (e.g. reconnect/resubscribe), resync tracker cleanly
+                if (seq < 16) {
+                    lastSeq = seq
+                }
+                CheckResult(isOutOfOrder = true, expected = expected, received = seq)
+            }
+        }
+    }
+
     class FrameParser {
         private enum class State { WAIT_MAGIC_0, WAIT_MAGIC_1, READ_HEADER, READ_PAYLOAD, READ_CRC_0, READ_CRC_1 }
         private var state = State.WAIT_MAGIC_0

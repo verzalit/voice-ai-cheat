@@ -159,8 +159,15 @@ void BleTransport::handleMtuChange(uint16_t mtu) {
 }
 
 void BleTransport::handleSubscribe(uint16_t subValue) {
-    subscribed_ = (subValue != 0);
-    Serial.printf("[BLE] TX notify %s\n", subscribed_ ? "ENABLED" : "DISABLED");
+    const bool en = (subValue != 0);
+    if (en && !subscribed_) {
+        if (xSemaphoreTake(txMutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
+            txSeq_ = 0;
+            xSemaphoreGive(txMutex_);
+        }
+    }
+    subscribed_ = en;
+    Serial.printf("[BLE] TX notify %s (txSeq reset)\n", subscribed_ ? "ENABLED" : "DISABLED");
 }
 
 void BleTransport::handleRxData(const uint8_t* data, size_t len) {
@@ -273,6 +280,12 @@ bool BleTransport::sendFrame(proto::PacketType type, const uint8_t* payload, uin
     // Commit SEQ strictly when the frame was delivered to the BLE stack
     if (ok) {
         txSeq_ = static_cast<uint16_t>(seq + 1);
+    } else {
+        Serial.printf("[BLE] TX FAIL type=0x%02X seq=%u offset=%u/%u\n",
+                      static_cast<unsigned>(type),
+                      static_cast<unsigned>(seq),
+                      static_cast<unsigned>(offset),
+                      static_cast<unsigned>(total));
     }
 
     xSemaphoreGive(txMutex_);

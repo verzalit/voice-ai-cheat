@@ -42,9 +42,9 @@ private:
     static constexpr float kDcBlockR = 0.969f;      // ~80 Hz high-pass at 16 kHz
     static constexpr float kAgcTargetRms = 4200.0f; // Target ~-18 dBFS for crisp whisper & speech
     static constexpr float kAgcMinGain = 0.5f;
-    static constexpr float kAgcMaxGain = 16.0f;     // Up to +24 dB boost for whisper
-    static constexpr float kAgcNoiseFloor = 35.0f;  // Prevent pumping background hiss
-    static constexpr float kAgcDefaultGain = 4.0f;  // Gentle resting gain in silence
+    static constexpr float kAgcMaxGain = 12.0f;     // Up to +21.5 dB boost for whisper
+    static constexpr float kAgcNoiseFloor = 220.0f; // Above INMP441 self-noise/hiss
+    static constexpr float kAgcSilenceGain = 1.0f;  // Drop gain to 1x in silence (never pump hiss)
 
     static void captureTaskEntry(void* arg);
     void captureTaskLoop();
@@ -67,7 +67,7 @@ private:
     float dcPrevX_ = 0.0f;
     float dcPrevY_ = 0.0f;
     float agcEnv_ = 0.0f;
-    float agcGain_ = kAgcDefaultGain;
+    float agcGain_ = kAgcSilenceGain;
 
     // IMA-ADPCM step index carried between blocks (each block also carries predictor+step_index)
     int8_t adpcmStepIndex_ = 0;

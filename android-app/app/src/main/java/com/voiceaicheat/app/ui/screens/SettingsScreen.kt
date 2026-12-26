@@ -51,6 +51,7 @@ fun SettingsScreen(
     var apiKey by remember { mutableStateOf(settings.apiKey) }
     var showKey by remember { mutableStateOf(false) }
     var primaryModel by remember { mutableStateOf(settings.primaryModel) }
+    var fallbackModel by remember { mutableStateOf(settings.fallbackModel) }
     var sttModel by remember { mutableStateOf(settings.sttModel) }
     var thinkingLevel by remember { mutableStateOf(settings.thinkingLevel) }
     var queryMode by remember { mutableIntStateOf(settings.queryMode) }
@@ -124,6 +125,14 @@ fun SettingsScreen(
             }
             Spacer(Modifier.height(10.dp))
             OutlinedTextField(
+                value = fallbackModel,
+                onValueChange = { fallbackModel = it },
+                label = { Text("Резервная модель (Fallback)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
                 value = sttModel,
                 onValueChange = { sttModel = it },
                 label = { Text("STT / Fast Model ID") },
@@ -166,6 +175,7 @@ fun SettingsScreen(
                         settings.copy(
                             apiKey = apiKey,
                             primaryModel = primaryModel,
+                            fallbackModel = fallbackModel,
                             sttModel = sttModel,
                             thinkingLevel = thinkingLevel,
                             queryMode = queryMode

@@ -47,7 +47,11 @@ enum class BleConnectionState {
 }
 
 sealed class BleDeviceEvent {
-    data class AudioRecorded(val wavBytes: ByteArray, val asSubpromptSubjectId: Int?) : BleDeviceEvent()
+    data class AudioRecorded(
+        val wavBytes: ByteArray,
+        val stats: ImaAdpcmDecoder.PcmStats,
+        val asSubpromptSubjectId: Int?
+    ) : BleDeviceEvent()
     data object AudioCancelled : BleDeviceEvent()
     data class ContextSelected(val subjectId: Int, val subpromptId: Int) : BleDeviceEvent()
     data class PromptConfirmed(val confirmed: Boolean) : BleDeviceEvent()
@@ -64,6 +68,8 @@ data class BleUiState(
     val rxPhy: Int = 1,
     val rxPackets: Long = 0,
     val seqGaps: Long = 0,
+    val seqDupes: Long = 0,
+    val seqOutOfOrder: Long = 0,
     val crcErrors: Long = 0,
     val config: ProtocolCodec.DeviceConfig = ProtocolCodec.DeviceConfig(),
     val configSynced: Boolean = false,
@@ -107,9 +113,9 @@ class BleForegroundService : Service() {
     private var txSeq = 0
     private var negotiatedMtu = 23
 
+    private val rxLock = Any()
     private val parser = ProtocolCodec.FrameParser()
-    private var hasLastSeq = false
-    private var lastSeq = 0
+    private val seqTracker = ProtocolCodec.SeqTracker()
 
     private val txQueue = ArrayDeque<ByteArray>()
     private var txInFlight = false
@@ -334,9 +340,13 @@ class BleForegroundService : Service() {
     }
 
     fun resetCounters() {
-        parser.resetCounters()
-        hasLastSeq = false
-        _uiState.update { it.copy(rxPackets = 0, seqGaps = 0, crcErrors = 0) }
+        synchronized(rxLock) {
+            parser.resetCounters()
+            seqTracker.reset()
+        }
+        _uiState.update {
+            it.copy(rxPackets = 0, seqGaps = 0, seqDupes = 0, seqOutOfOrder = 0, crcErrors = 0)
+        }
     }
 
     fun sendConfigSet(cfg: ProtocolCodec.DeviceConfig) {
@@ -447,8 +457,10 @@ class BleForegroundService : Service() {
             txQueue.clear()
             txInFlight = false
         }
-        parser.reset()
-        hasLastSeq = false
+        synchronized(rxLock) {
+            parser.reset()
+            seqTracker.reset()
+        }
         try { old?.close() } catch (_: Exception) {}
     }
 
@@ -492,23 +504,37 @@ class BleForegroundService : Service() {
     }
 
     private fun handleIncomingBytes(data: ByteArray) {
-        val beforeCrc = parser.crcErrors
-        parser.feedBytes(data) { frame ->
-            var gapDelta = 0L
-            if (hasLastSeq) {
-                val expected = (lastSeq + 1) and 0xFFFF
-                if (frame.seq != expected) {
-                    gapDelta = ((frame.seq - expected) and 0xFFFF).toLong()
-                    Log.w(TAG, "SEQ gap: expected=$expected got=${frame.seq} delta=$gapDelta")
+        val frames = ArrayList<ProtocolCodec.Frame>()
+        val crcErrNow: Long
+        synchronized(rxLock) {
+            parser.feedBytes(data) { frame ->
+                val res = seqTracker.check(frame.seq)
+                when {
+                    res.isDuplicate -> Log.w(TAG, "SEQ DUP: expected=${res.expected} got=${res.received}")
+                    res.isOutOfOrder -> Log.w(TAG, "SEQ OOO/RESET: expected=${res.expected} got=${res.received}")
+                    res.gapDelta > 0L -> Log.w(TAG, "SEQ GAP: expected=${res.expected} got=${res.received} delta=${res.gapDelta}")
+                }
+                frames.add(frame)
+            }
+            crcErrNow = parser.crcErrors
+            val gaps = seqTracker.totalGaps
+            val dupes = seqTracker.totalDuplicates
+            val ooo = seqTracker.totalOutOfOrder
+            val rxDelta = frames.size.toLong()
+            if (rxDelta > 0 || crcErrNow != _uiState.value.crcErrors) {
+                _uiState.update {
+                    it.copy(
+                        rxPackets = it.rxPackets + rxDelta,
+                        seqGaps = gaps,
+                        seqDupes = dupes,
+                        seqOutOfOrder = ooo,
+                        crcErrors = crcErrNow
+                    )
                 }
             }
-            hasLastSeq = true
-            lastSeq = frame.seq
-            _uiState.update { it.copy(rxPackets = it.rxPackets + 1, seqGaps = it.seqGaps + gapDelta) }
-            handleFrame(frame)
         }
-        if (parser.crcErrors != beforeCrc) {
-            _uiState.update { it.copy(crcErrors = parser.crcErrors) }
+        for (frame in frames) {
+            handleFrame(frame)
         }
     }
 
@@ -571,6 +597,7 @@ class BleForegroundService : Service() {
                 val asSubprompt = pendingSubpromptSubjectId
                 pendingSubpromptSubjectId = null
                 var wavBytes: ByteArray? = null
+                var pcmStats = ImaAdpcmDecoder.PcmStats(0L, 0.0, 0)
                 var savedPath: String? = null
                 var savedSize = 0L
 
@@ -582,6 +609,7 @@ class BleForegroundService : Service() {
                         rate = currentSampleRate
                     }
                     if (sampleArray.isNotEmpty()) {
+                        pcmStats = ImaAdpcmDecoder.computePcmStats(sampleArray, rate)
                         wavBytes = ImaAdpcmDecoder.pcmToWav(sampleArray, rate)
                         val outFile = File(cacheDir, "last_recording.wav")
                         outFile.writeBytes(wavBytes)
@@ -604,7 +632,7 @@ class BleForegroundService : Service() {
                 }
 
                 if (wavBytes != null && !stop.cancelled) {
-                    _events.tryEmit(BleDeviceEvent.AudioRecorded(wavBytes, asSubprompt))
+                    _events.tryEmit(BleDeviceEvent.AudioRecorded(wavBytes, pcmStats, asSubprompt))
                 } else {
                     _events.tryEmit(BleDeviceEvent.AudioCancelled)
                 }

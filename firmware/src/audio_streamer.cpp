@@ -163,7 +163,7 @@ bool AudioStreamer::startRecording() {
 
     xQueueReset(chunkQueue_);
     adpcmStepIndex_ = 0; // Reset once per recording; carried continuously between chunks
-    agcGain_ = kAgcDefaultGain;
+    agcGain_ = kAgcSilenceGain;
     agcEnv_ = 0.0f;
     chunksSent_ = 0;
     bytesSent_ = 0;
@@ -215,15 +215,15 @@ int16_t AudioStreamer::processSample(int32_t rawWord) {
     const float envCoef = (absVal > agcEnv_) ? 0.02f : 0.0005f;
     agcEnv_ += envCoef * (absVal - agcEnv_);
 
-    float desiredGain = kAgcDefaultGain;
+    float desiredGain = kAgcSilenceGain;
     if (agcEnv_ > kAgcNoiseFloor) {
         desiredGain = kAgcTargetRms / agcEnv_;
     }
     if (desiredGain < kAgcMinGain) desiredGain = kAgcMinGain;
     if (desiredGain > kAgcMaxGain) desiredGain = kAgcMaxGain;
 
-    // Fast drop on loud peaks, smooth rise on quiet whisper
-    const float gainCoef = (desiredGain < agcGain_) ? 0.015f : 0.0006f;
+    // Fast drop on loud peaks / silence gate, smooth rise on quiet whisper
+    const float gainCoef = (desiredGain < agcGain_) ? 0.015f : 0.0008f;
     agcGain_ += gainCoef * (desiredGain - agcGain_);
 
     // 3) Soft limiter (tanh saturation) prevents hard int16 clipping & dropouts

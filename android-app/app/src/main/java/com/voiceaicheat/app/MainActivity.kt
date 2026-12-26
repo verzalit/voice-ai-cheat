@@ -18,8 +18,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.List
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.List
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -68,6 +68,7 @@ class MainActivity : ComponentActivity() {
     private var appSettings by mutableStateOf(AppSettings())
     private val subjectsFlow = MutableStateFlow<List<SubjectWithSubprompts>>(emptyList())
     private var queryStatus by mutableStateOf("")
+    private var lastTtftMs by mutableStateOf<Long?>(null)
     private var lastQuestion by mutableStateOf("")
     private var streamedAnswer by mutableStateOf("")
     private var dictatingSubjectId by mutableStateOf<Int?>(null)
@@ -140,7 +141,7 @@ class MainActivity : ComponentActivity() {
 
         val navItems = listOf(
             GlassNavItem("Главная", Icons.Rounded.Home),
-            GlassNavItem("Предметы", Icons.Rounded.List),
+            GlassNavItem("Предметы", Icons.AutoMirrored.Rounded.List),
             GlassNavItem("Настройки", Icons.Rounded.Settings)
         )
 
@@ -160,6 +161,7 @@ class MainActivity : ComponentActivity() {
                                 activeSubjectId = appSettings.activeSubjectId,
                                 activeSubpromptId = appSettings.activeSubpromptId,
                                 queryStatus = queryStatus,
+                                lastTtftMs = lastTtftMs,
                                 lastQuestion = lastQuestion,
                                 streamedAnswer = streamedAnswer,
                                 onRequestPermissions = { requestRequiredPermissions() },
@@ -267,6 +269,15 @@ class MainActivity : ComponentActivity() {
             }
 
             is BleDeviceEvent.AudioRecorded -> {
+                // Pre-flight silence gate: skip Gemini API if clip is too short or silent
+                if (ev.stats.durationMs < 500L || ev.stats.rms < 180.0) {
+                    val msg = "Тишина / Не расслышал"
+                    queryStatus = "$msg (${ev.stats.durationMs}мс, RMS=${ev.stats.rms.toInt()})"
+                    streamedAnswer = ""
+                    bleServiceState.value?.sendDisplayText(msg)
+                    return
+                }
+
                 if (ev.asSubpromptSubjectId != null) {
                     val subjectName = subjectsFlow.value
                         .firstOrNull { it.subject.id == ev.asSubpromptSubjectId }?.subject?.name
@@ -308,13 +319,20 @@ class MainActivity : ComponentActivity() {
                 wavBytes = wavBytes
             )
             res.onSuccess { text ->
+                if (text.contains("CMD:SILENCE") || text.isBlank()) {
+                    queryStatus = "Не расслышал"
+                    bleServiceState.value?.sendDisplayText("Не расслышал")
+                    return@onSuccess
+                }
                 pendingPreviewWav = wavBytes
                 pendingPreviewText = text
                 lastQuestion = text
                 queryStatus = if (autoSendSec > 0) "Автоотправка через ${autoSendSec}с..." else "Подтвердите на OLED (OK/DN)"
                 bleServiceState.value?.sendPromptPreview(autoSendSec, text)
             }.onFailure { err ->
-                queryStatus = "Ошибка STT: ${err.message}"
+                val shortErr = err.message ?: "Ошибка STT"
+                queryStatus = shortErr
+                bleServiceState.value?.sendDisplayText(shortErr)
             }
         }
     }
@@ -326,33 +344,50 @@ class MainActivity : ComponentActivity() {
         else lastQuestion = "[Голосовой вопрос]"
 
         streamedAnswer = ""
-        queryStatus = "Gemini генерирует ответ..."
+        lastTtftMs = null
+        queryStatus = "Gemini думает..."
         bleServiceState.value?.sendStreamStart(ansId)
 
         lifecycleScope.launch {
             val res = gemini.streamAnswer(
                 apiKey = appSettings.apiKey,
-                model = appSettings.primaryModel,
+                primaryModel = appSettings.primaryModel,
+                fallbackModel = appSettings.fallbackModel,
                 thinkingLevel = appSettings.thinkingLevel,
                 subjectName = subjName,
                 subjectPrompt = subjPrompt,
                 subpromptInstruction = spInstr,
                 questionText = questionText,
                 wavBytes = wavBytes,
+                onStatus = { st -> runOnUiThread { queryStatus = st } },
+                onTtft = { ms -> runOnUiThread { lastTtftMs = ms } },
                 onChunk = { chunk ->
                     runOnUiThread { streamedAnswer += chunk }
                     bleServiceState.value?.sendStreamTextChunk(ansId, chunk)
                 }
             )
-            res.onSuccess {
-                bleServiceState.value?.sendStreamEnd(ansId, ok = true)
-                queryStatus = "Ответ доставлен на OLED"
+            res.onSuccess { sr ->
+                if (sr.isSilence) {
+                    runOnUiThread {
+                        streamedAnswer = "Не расслышал"
+                        queryStatus = "Тишина / CMD:SILENCE"
+                    }
+                    bleServiceState.value?.sendDisplayText("Не расслышал")
+                } else {
+                    bleServiceState.value?.sendStreamEnd(ansId, ok = true)
+                    queryStatus = "Готово (${sr.modelUsed})"
+                }
             }.onFailure { err ->
-                val msg = "Ошибка: ${err.message ?: "сбой сети"}"
-                runOnUiThread { streamedAnswer = msg }
-                bleServiceState.value?.sendStreamTextChunk(ansId, msg)
-                bleServiceState.value?.sendStreamEnd(ansId, ok = false)
-                queryStatus = msg
+                // Never send raw JSON or concatenate onto previous answer
+                val shortErr = err.message ?: "Обрыв сети / VPN"
+                runOnUiThread {
+                    streamedAnswer = shortErr
+                    queryStatus = shortErr
+                }
+                val errId = answerSeq++
+                bleServiceState.value?.sendStreamStart(errId)
+                bleServiceState.value?.sendStreamTextChunk(errId, shortErr)
+                bleServiceState.value?.sendStreamEnd(errId, ok = false)
             }
         }
     }

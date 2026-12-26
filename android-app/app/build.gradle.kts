@@ -62,6 +62,9 @@ dependencies {
     implementation("androidx.room:room-ktx:$roomVersion")
     ksp("androidx.room:room-compiler:$roomVersion")
 
+    // OkHttp 4 for robust real-time SSE streaming over VPN
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
     // Local encrypted storage for Gemini API key & settings
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
 

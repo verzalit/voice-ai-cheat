@@ -9,6 +9,7 @@
 enum class UiScreenMode : uint8_t {
     IDLE = 0,
     RECORDING,
+    WAITING,
     PREVIEW,
     FEED,
     MENU,
@@ -26,6 +27,8 @@ struct UiSnapshot {
     bool voiceSubprompt = false;
 
     const char* contextLabel = nullptr; // e.g. "ФИЗ · Кинематика"
+    const char* waitingLabel = nullptr; // e.g. "Распознаю..." / "Думаю..."
+    uint32_t waitingElapsedMs = 0;
     const char* previewText = nullptr;
     uint8_t previewCountdownSec = 0;
 
@@ -64,6 +67,7 @@ public:
 private:
     void renderIdle(const UiSnapshot& snap);
     void renderRecording(const UiSnapshot& snap);
+    void renderWaiting(const UiSnapshot& snap);
     void renderPreview(const UiSnapshot& snap);
     void renderMenu(const UiSnapshot& snap);
     void renderWrappedBlock(const char* utf8Text, int startY, int maxLines, int lineH);

@@ -9,6 +9,7 @@ import com.voiceaicheat.app.protocol.ProtocolCodec
 data class AppSettings(
     val apiKey: String = "",
     val primaryModel: String = "gemini-4-hydrogen",
+    val fallbackModel: String = "gemini-3.5-flash-lite",
     val sttModel: String = "gemini-3.5-flash-lite",
     val thinkingLevel: String = "LOW", // LOW / MEDIUM / HIGH
     val queryMode: Int = ProtocolCodec.QUERY_MODE_TURBO,
@@ -44,6 +45,7 @@ class SettingsStore(context: Context) {
         return AppSettings(
             apiKey = prefs.getString(KEY_API_KEY, "") ?: "",
             primaryModel = prefs.getString(KEY_PRIMARY_MODEL, "gemini-4-hydrogen") ?: "gemini-4-hydrogen",
+            fallbackModel = prefs.getString(KEY_FALLBACK_MODEL, "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite",
             sttModel = prefs.getString(KEY_STT_MODEL, "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite",
             thinkingLevel = prefs.getString(KEY_THINKING_LEVEL, "LOW") ?: "LOW",
             queryMode = prefs.getInt(KEY_QUERY_MODE, ProtocolCodec.QUERY_MODE_TURBO),
@@ -56,6 +58,7 @@ class SettingsStore(context: Context) {
         prefs.edit()
             .putString(KEY_API_KEY, settings.apiKey.trim())
             .putString(KEY_PRIMARY_MODEL, settings.primaryModel.trim().ifEmpty { "gemini-4-hydrogen" })
+            .putString(KEY_FALLBACK_MODEL, settings.fallbackModel.trim().ifEmpty { "gemini-3.5-flash-lite" })
             .putString(KEY_STT_MODEL, settings.sttModel.trim().ifEmpty { "gemini-3.5-flash-lite" })
             .putString(KEY_THINKING_LEVEL, settings.thinkingLevel.uppercase())
             .putInt(KEY_QUERY_MODE, settings.queryMode)
@@ -67,6 +70,7 @@ class SettingsStore(context: Context) {
     companion object {
         private const val KEY_API_KEY = "gemini_api_key"
         private const val KEY_PRIMARY_MODEL = "primary_model"
+        private const val KEY_FALLBACK_MODEL = "fallback_model"
         private const val KEY_STT_MODEL = "stt_model"
         private const val KEY_THINKING_LEVEL = "thinking_level"
         private const val KEY_QUERY_MODE = "query_mode"

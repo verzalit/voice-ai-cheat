@@ -65,6 +65,9 @@ void UiOled::render(const UiSnapshot& snap, FeedViewer& feed) {
         case UiScreenMode::RECORDING:
             renderRecording(snap);
             break;
+        case UiScreenMode::WAITING:
+            renderWaiting(snap);
+            break;
         case UiScreenMode::PREVIEW:
             renderPreview(snap);
             break;
@@ -168,6 +171,49 @@ void UiOled::renderRecording(const UiSnapshot& snap) {
         ? "REL:STOP   DN:CANCEL"
         : "OK:STOP    DN:CANCEL";
     u8g2.drawUTF8(2, 63, hint);
+}
+
+void UiOled::renderWaiting(const UiSnapshot& snap) {
+    // Context header
+    u8g2.setFont(u8g2_font_5x8_t_cyrillic);
+    if (snap.contextLabel != nullptr && snap.contextLabel[0] != '\0') {
+        u8g2.drawUTF8(2, 8, snap.contextLabel);
+    } else {
+        u8g2.drawUTF8(2, 8, "VOICE AI CHEAT");
+    }
+
+    // Animated label ("Распознаю..." / "Думаю...")
+    const char* base = (snap.waitingLabel && snap.waitingLabel[0] != '\0')
+        ? snap.waitingLabel
+        : "Думаю";
+    const uint8_t dotCount = static_cast<uint8_t>((snap.waitingElapsedMs / 350) % 4);
+    char label[48];
+    const char* dots[] = { "", ".", "..", "..." };
+    snprintf(label, sizeof(label), "%s%s", base, dots[dotCount]);
+
+    u8g2.setFont(u8g2_font_6x13B_t_cyrillic);
+    const int lw = u8g2.getUTF8Width(label);
+    u8g2.drawUTF8((128 - lw) / 2, 28, label);
+
+    // Running timer ("3.2 с")
+    const uint32_t tenths = snap.waitingElapsedMs / 100;
+    char tStr[24];
+    snprintf(tStr, sizeof(tStr), "%lu.%lu с",
+             static_cast<unsigned long>(tenths / 10),
+             static_cast<unsigned long>(tenths % 10));
+    u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+    const int tw = u8g2.getUTF8Width(tStr);
+    u8g2.drawUTF8((128 - tw) / 2, 43, tStr);
+
+    // Subtle moving progress bar
+    const int bx = 14, by = 48, bw = 100, bh = 4;
+    u8g2.drawFrame(bx, by, bw, bh);
+    const int segW = 24;
+    const int pos = static_cast<int>((snap.waitingElapsedMs / 20) % (bw - segW - 2));
+    u8g2.drawBox(bx + 1 + pos, by + 1, segW, bh - 2);
+
+    u8g2.setFont(u8g2_font_5x8_t_cyrillic);
+    u8g2.drawUTF8(2, 63, "DN:Отмена");
 }
 
 void UiOled::renderPreview(const UiSnapshot& snap) {

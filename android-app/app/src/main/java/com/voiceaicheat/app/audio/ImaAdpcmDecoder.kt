@@ -74,6 +74,27 @@ object ImaAdpcmDecoder {
         return predictor to stepIndex
     }
 
+    data class PcmStats(
+        val durationMs: Long,
+        val rms: Double,
+        val peak: Int
+    )
+
+    fun computePcmStats(samples: ShortArray, sampleRate: Int = 16000): PcmStats {
+        if (samples.isEmpty() || sampleRate <= 0) return PcmStats(0L, 0.0, 0)
+        var sumSq = 0.0
+        var peak = 0
+        for (s in samples) {
+            val v = s.toInt()
+            val av = if (v < 0) -v else v
+            if (av > peak) peak = av
+            sumSq += v.toDouble() * v.toDouble()
+        }
+        val rms = kotlin.math.sqrt(sumSq / samples.size.toDouble())
+        val durMs = (samples.size * 1000L) / sampleRate
+        return PcmStats(durMs, rms, peak)
+    }
+
     /**
      * Wrap 16-bit mono PCM samples into a standard 44-byte RIFF/WAV byte array.
      */

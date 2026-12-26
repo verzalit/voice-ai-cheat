@@ -3,45 +3,139 @@ package com.voiceaicheat.app.gemini
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
-import java.net.HttpURLConnection
-import java.net.URL
+import java.io.EOFException
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.util.concurrent.TimeUnit
 
 data class GeneratedSubprompt(
     val shortName: String,
     val instruction: String
 )
 
+data class StreamResult(
+    val fullText: String,
+    val modelUsed: String,
+    val ttftMs: Long,
+    val isSilence: Boolean = false
+)
+
+class GeminiFriendlyException(
+    val shortOledMessage: String,
+    val httpCode: Int? = null,
+    val retryableWithFallback: Boolean = false,
+    cause: Throwable? = null
+) : RuntimeException(shortOledMessage, cause)
+
 /**
- * Direct HTTPS client for Gemini v1beta REST API:
- *   POST https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse
- *
- * Keeps API keys strictly in memory/EncryptedSharedPreferences on device.
+ * Real-time OkHttp 4 SSE client for Gemini v1beta REST API.
+ * - Fresh socket retry over VPN (retryOnConnectionFailure = true)
+ * - Live line-by-line readUtf8Line() streaming (~20-28 byte word-boundary flushes)
+ * - Automatic 1-time fallback on 503/429/timeout/EOF before first token
+ * - Strict human-readable Russian error messages (never raw JSON on OLED)
  */
 class GeminiStreamingClient {
 
+    private val jsonMediaType = "application/json; charset=UTF-8".toMediaType()
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .connectionPool(ConnectionPool(2, 20, TimeUnit.SECONDS))
+        .build()
+
     private val baseSystemRule =
-        "Ты компактная шпаргалка на OLED-экране 128x64. Отвечай на русском языке максимально кратко, точно и по делу, без воды и вступлений. Ключевые термины, формулы и выводы выделяй **жирным**. Не используй Markdown-таблицы и лишние символы."
+        "Ты компактная шпаргалка на OLED-экране 128x64. Отвечай на русском языке максимально кратко, точно и по делу, без воды и вступлений. " +
+            "Ключевые термины, формулы и выводы выделяй **жирным**. Не используй Markdown-таблицы. " +
+            "Если в аудио только тишина, фоновое шипение, клики или неразборчивый шум без осмысленной речи — верни СТРОГО: CMD:SILENCE"
 
     suspend fun streamAnswer(
         apiKey: String,
-        model: String,
+        primaryModel: String,
+        fallbackModel: String,
         thinkingLevel: String,
         subjectName: String?,
         subjectPrompt: String?,
         subpromptInstruction: String?,
         questionText: String? = null,
         wavBytes: ByteArray? = null,
+        onStatus: (String) -> Unit = {},
+        onTtft: (Long) -> Unit = {},
         onChunk: (String) -> Unit
-    ): Result<String> = withContext(Dispatchers.IO) {
+    ): Result<StreamResult> = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) {
-            return@withContext Result.failure(IllegalStateException("Не задан Gemini API-ключ в Настройках"))
+            return@withContext Result.failure(GeminiFriendlyException("Не задан API-ключ"))
         }
 
+        val firstModel = primaryModel.trim().ifEmpty { "gemini-4-hydrogen" }
+        val backupModel = fallbackModel.trim().ifEmpty { "gemini-3.5-flash-lite" }
+
+        val firstAttempt = streamSingleAttempt(
+            apiKey = apiKey,
+            model = firstModel,
+            thinkingLevel = thinkingLevel,
+            subjectName = subjectName,
+            subjectPrompt = subjectPrompt,
+            subpromptInstruction = subpromptInstruction,
+            questionText = questionText,
+            wavBytes = wavBytes,
+            forceCloseSocket = false,
+            onTtft = onTtft,
+            onChunk = onChunk
+        )
+
+        if (firstAttempt.isSuccess) return@withContext firstAttempt
+
+        val err = firstAttempt.exceptionOrNull()
+        val canFallback = (err is GeminiFriendlyException && err.retryableWithFallback) &&
+            !backupModel.equals(firstModel, ignoreCase = true)
+
+        if (!canFallback) return@withContext firstAttempt
+
+        val reasonLabel = when {
+            err is GeminiFriendlyException && err.httpCode != null -> "${err.httpCode}"
+            err?.cause is SocketTimeoutException -> "Таймаут"
+            else -> "Обрыв"
+        }
+        onStatus("$reasonLabel → Fallback ($backupModel)...")
+
+        streamSingleAttempt(
+            apiKey = apiKey,
+            model = backupModel,
+            thinkingLevel = thinkingLevel,
+            subjectName = subjectName,
+            subjectPrompt = subjectPrompt,
+            subpromptInstruction = subpromptInstruction,
+            questionText = questionText,
+            wavBytes = wavBytes,
+            forceCloseSocket = true, // Force fresh TCP/TLS socket after VPN drop
+            onTtft = onTtft,
+            onChunk = onChunk
+        )
+    }
+
+    private fun streamSingleAttempt(
+        apiKey: String,
+        model: String,
+        thinkingLevel: String,
+        subjectName: String?,
+        subjectPrompt: String?,
+        subpromptInstruction: String?,
+        questionText: String?,
+        wavBytes: ByteArray?,
+        forceCloseSocket: Boolean,
+        onTtft: (Long) -> Unit,
+        onChunk: (String) -> Unit
+    ): Result<StreamResult> {
         val systemBuilder = StringBuilder(baseSystemRule)
         if (!subjectName.isNullOrBlank()) systemBuilder.append("\nПредмет: ").append(subjectName)
         if (!subjectPrompt.isNullOrBlank()) systemBuilder.append("\n").append(subjectPrompt)
@@ -53,92 +147,156 @@ class GeminiStreamingClient {
                 .put("mime_type", "audio/wav")
                 .put("data", Base64.encodeToString(wavBytes, Base64.NO_WRAP))
             parts.put(JSONObject().put("inline_data", inline))
-            parts.put(JSONObject().put("text", questionText ?: "Ответь на голосовой вопрос."))
+            parts.put(
+                JSONObject().put(
+                    "text",
+                    questionText ?: "Ответь на голосовой вопрос. Если речи нет — верни СТРОГО: CMD:SILENCE"
+                )
+            )
         } else {
             parts.put(JSONObject().put("text", questionText ?: ""))
         }
 
         val genCfg = JSONObject()
-            .put("thinkingConfig", JSONObject().put("thinkingLevel", thinkingLevel.uppercase()))
+            .put("thinkingConfig", JSONObject().put("thinkingLevel", thinkingLevel.lowercase().let {
+                when (it) {
+                    "medium" -> "MEDIUM"
+                    "high" -> "HIGH"
+                    else -> "LOW"
+                }
+            }))
 
-        val body = JSONObject()
-            .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemBuilder.toString()))))
+        val bodyJson = JSONObject()
+            .put(
+                "system_instruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemBuilder.toString())))
+            )
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
             .put("generationConfig", genCfg)
 
-        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=$apiKey")
-        var conn: HttpURLConnection? = null
-        try {
-            conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                doOutput = true
-                connectTimeout = 15000
-                readTimeout = 45000
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                setRequestProperty("Accept", "text/event-stream")
-            }
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=$apiKey"
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .post(bodyJson.toString().toRequestBody(jsonMediaType))
+            .header("Accept", "text/event-stream")
+            .header("Cache-Control", "no-cache")
+            .header("Accept-Encoding", "identity")
+        if (forceCloseSocket) {
+            reqBuilder.header("Connection", "close")
+        }
 
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write(body.toString())
-            }
+        val startMs = System.currentTimeMillis()
+        var emittedAny = false
+        var ttftMs = 0L
 
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                val errBody = conn.errorStream?.bufferedReader()?.readText()?.take(240) ?: "HTTP $code"
-                return@withContext Result.failure(RuntimeException("Gemini HTTP $code: $errBody"))
-            }
+        return try {
+            client.newCall(reqBuilder.build()).execute().use { response ->
+                if (!response.isSuccessful) {
+                    val rawErr = response.body?.string().orEmpty()
+                    return Result.failure(mapHttpError(response.code, rawErr))
+                }
 
-            val fullText = StringBuilder()
-            val pendingBuf = StringBuilder()
+                val source = response.body?.source()
+                    ?: return Result.failure(GeminiFriendlyException("Пустой ответ сети", retryableWithFallback = true))
 
-            fun flushPending(force: Boolean) {
-                val bytes = pendingBuf.toString().toByteArray(Charsets.UTF_8)
-                if (bytes.isEmpty()) return
-                if (force || bytes.size >= 48) {
-                    val str = pendingBuf.toString()
-                    // Try splitting at last space/newline if not forced so words don't chop mid-stream
-                    val cut = if (!force && str.length > 20) {
-                        maxOf(str.lastIndexOf(' '), str.lastIndexOf('\n'))
+                val fullText = StringBuilder()
+                val pending = StringBuilder()
+                var silenceChecked = false
+
+                fun flushChunk(force: Boolean) {
+                    val raw = pending.toString()
+                    if (raw.isEmpty()) return
+
+                    // Hold tiny prefix until we know it's not CMD:SILENCE
+                    if (!silenceChecked) {
+                        val trimmed = fullText.toString().trim()
+                        if (trimmed.startsWith("CMD:SILENCE")) return
+                        if (trimmed.length < 11 && !force && "CMD:SILENCE".startsWith(trimmed)) return
+                        silenceChecked = true
+                    }
+
+                    val bytes = raw.toByteArray(Charsets.UTF_8)
+                    if (!force && bytes.size < 20) return
+
+                    val cut = if (!force && raw.length > 10) {
+                        maxOf(raw.lastIndexOf(' '), raw.lastIndexOf('\n'))
                     } else {
                         -1
                     }
-                    if (cut > 0) {
-                        onChunk(str.substring(0, cut + 1))
-                        pendingBuf.delete(0, cut + 1)
+                    val toSend = if (cut > 0) {
+                        val part = raw.substring(0, cut + 1)
+                        pending.delete(0, cut + 1)
+                        part
                     } else {
-                        onChunk(str)
-                        pendingBuf.clear()
+                        pending.clear()
+                        raw
+                    }
+
+                    if (toSend.isNotEmpty()) {
+                        if (!emittedAny) {
+                            emittedAny = true
+                            ttftMs = System.currentTimeMillis() - startMs
+                            onTtft(ttftMs)
+                        }
+                        onChunk(toSend)
                     }
                 }
-            }
 
-            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
-                    val l = line ?: continue
-                    if (!l.startsWith("data:")) continue
-                    val jsonStr = l.removePrefix("data:").trim()
-                    if (jsonStr.isEmpty() || jsonStr == "[DONE]") continue
-                    val delta = extractTextFromJson(jsonStr)
+                while (true) {
+                    val line = source.readUtf8Line() ?: break
+                    if (!line.startsWith("data:")) continue
+                    val payload = line.removePrefix("data:").trim()
+                    if (payload.isEmpty() || payload == "[DONE]") continue
+                    val delta = extractTextFromJson(payload)
                     if (delta.isNotEmpty()) {
                         fullText.append(delta)
-                        pendingBuf.append(delta)
-                        flushPending(force = false)
+                        pending.append(delta)
+                        flushChunk(force = false)
                     }
                 }
+
+                val finalText = fullText.toString().trim()
+                if (finalText.isEmpty() && !emittedAny) {
+                    return Result.failure(
+                        GeminiFriendlyException("Обрыв потока ответа", retryableWithFallback = true)
+                    )
+                }
+                if (finalText.contains("CMD:SILENCE")) {
+                    return Result.success(StreamResult("", model, ttftMs, isSilence = true))
+                }
+
+                flushChunk(force = true)
+                Result.success(StreamResult(fullText.toString(), model, ttftMs, isSilence = false))
             }
-            flushPending(force = true)
-            Result.success(fullText.toString())
+        } catch (e: SocketTimeoutException) {
+            Result.failure(
+                GeminiFriendlyException(
+                    "Обрыв сети / таймаут",
+                    retryableWithFallback = !emittedAny,
+                    cause = e
+                )
+            )
+        } catch (e: EOFException) {
+            Result.failure(
+                GeminiFriendlyException(
+                    "Обрыв сети / VPN",
+                    retryableWithFallback = !emittedAny,
+                    cause = e
+                )
+            )
+        } catch (e: IOException) {
+            Result.failure(
+                GeminiFriendlyException(
+                    "Обрыв сети / VPN",
+                    retryableWithFallback = !emittedAny,
+                    cause = e
+                )
+            )
         } catch (e: Exception) {
-            Result.failure(e)
-        } finally {
-            conn?.disconnect()
+            Result.failure(GeminiFriendlyException("Ошибка запроса", cause = e))
         }
     }
 
-    /**
-     * Fast audio transcription tailored to active subject terminology (for VERIFY mode).
-     */
     suspend fun transcribeWhisper(
         apiKey: String,
         sttModel: String,
@@ -146,16 +304,14 @@ class GeminiStreamingClient {
         wavBytes: ByteArray
     ): Result<String> = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) {
-            return@withContext Result.failure(IllegalStateException("Не задан Gemini API-ключ"))
+            return@withContext Result.failure(GeminiFriendlyException("Не задан API-ключ"))
         }
         val hint = if (!subjectName.isNullOrBlank()) "Контекст и термины предмета: $subjectName." else ""
-        val prompt = "Расшифруй речь максимально точно (возможен тихий шёпот). Верни ТОЛЬКО текст вопроса без комментариев. $hint"
+        val prompt = "Расшифруй речь максимально точно (возможен тихий шёпот). Верни ТОЛЬКО текст вопроса без комментариев. $hint " +
+            "Если в аудио только тишина, фоновое шипение, клики или неразборчивый шум без осмысленной речи — верни СТРОГО: CMD:SILENCE"
         callGenerateOnce(apiKey, sttModel, prompt, wavBytes)
     }
 
-    /**
-     * Converts a voice-dictated instruction into a concise subprompt name (<=18 chars) and instruction.
-     */
     suspend fun createSubpromptFromVoice(
         apiKey: String,
         model: String,
@@ -163,19 +319,21 @@ class GeminiStreamingClient {
         wavBytes: ByteArray
     ): Result<GeneratedSubprompt> = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) {
-            return@withContext Result.failure(IllegalStateException("Не задан Gemini API-ключ"))
+            return@withContext Result.failure(GeminiFriendlyException("Не задан API-ключ"))
         }
         val prompt = "На основе голосовой записи сформулируй новый подпромпт для предмета «${subjectName ?: "Общий"}». " +
             "Ответь СТРОГО двумя строками:\n" +
             "1) Короткое название (до 18 символов, без кавычек)\n" +
             "2) Чёткая инструкция для ИИ (1–2 предложения)."
 
-        val raw = callGenerateOnce(apiKey, model, prompt, wavBytes)
-        raw.map { txt ->
-            val lines = txt.lines().map { it.trim().trimStart('1', '2', ')', '.', '-', ' ') }.filter { it.isNotEmpty() }
-            val shortName = (lines.firstOrNull() ?: "Новый подпромпт").take(18)
-            val instruction = lines.drop(1).joinToString(" ").ifBlank { txt.trim() }
-            GeneratedSubprompt(shortName, instruction)
+        callGenerateOnce(apiKey, model, prompt, wavBytes).map { txt ->
+            val lines = txt.lines()
+                .map { it.trim().trimStart('1', '2', ')', '.', '-', ' ') }
+                .filter { it.isNotEmpty() }
+            GeneratedSubprompt(
+                shortName = (lines.firstOrNull() ?: "Новый подпромпт").take(18),
+                instruction = lines.drop(1).joinToString(" ").ifBlank { txt.trim() }
+            )
         }
     }
 
@@ -194,28 +352,47 @@ class GeminiStreamingClient {
         val body = JSONObject()
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
 
-        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=$apiKey")
-        var conn: HttpURLConnection? = null
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=$apiKey"
+        val req = Request.Builder()
+            .url(url)
+            .post(body.toString().toRequestBody(jsonMediaType))
+            .header("Accept-Encoding", "identity")
+            .build()
+
         return try {
-            conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                doOutput = true
-                connectTimeout = 15000
-                readTimeout = 30000
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            client.newCall(req).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return Result.failure(mapHttpError(resp.code, text))
+                }
+                Result.success(extractTextFromJson(text).trim())
             }
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                val errBody = conn.errorStream?.bufferedReader()?.readText()?.take(240) ?: "HTTP $code"
-                return Result.failure(RuntimeException("Gemini HTTP $code: $errBody"))
-            }
-            val resp = conn.inputStream.bufferedReader().readText()
-            Result.success(extractTextFromJson(resp).trim())
+        } catch (e: IOException) {
+            Result.failure(GeminiFriendlyException("Обрыв сети / VPN", retryableWithFallback = true, cause = e))
         } catch (e: Exception) {
-            Result.failure(e)
-        } finally {
-            conn?.disconnect()
+            Result.failure(GeminiFriendlyException("Ошибка запроса", cause = e))
+        }
+    }
+
+    private fun mapHttpError(code: Int, rawBody: String): GeminiFriendlyException {
+        val statusText = try {
+            JSONObject(rawBody).optJSONObject("error")?.optString("status", "").orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+        return when {
+            code == 503 || statusText == "UNAVAILABLE" ->
+                GeminiFriendlyException("Модель перегружена (503)", code, retryableWithFallback = true)
+            code == 429 || statusText == "RESOURCE_EXHAUSTED" ->
+                GeminiFriendlyException("Лимит запросов (429)", code, retryableWithFallback = true)
+            code == 401 || code == 403 || rawBody.contains("API_KEY_INVALID", ignoreCase = true) ->
+                GeminiFriendlyException("Неверный API-ключ", code, retryableWithFallback = false)
+            code == 404 ->
+                GeminiFriendlyException("Модель не найдена (404)", code, retryableWithFallback = true)
+            code == 400 ->
+                GeminiFriendlyException("Ошибка запроса (400)", code, retryableWithFallback = false)
+            else ->
+                GeminiFriendlyException("Ошибка Gemini ($code)", code, retryableWithFallback = code >= 500)
         }
     }
 

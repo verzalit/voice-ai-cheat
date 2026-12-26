@@ -48,6 +48,7 @@ fun HomeScreen(
     activeSubjectId: Int,
     activeSubpromptId: Int,
     queryStatus: String,
+    lastTtftMs: Long?,
     lastQuestion: String,
     streamedAnswer: String,
     onRequestPermissions: () -> Unit,
@@ -123,13 +124,15 @@ fun HomeScreen(
             }
             Spacer(Modifier.height(6.dp))
             Text(
-                "RSSI: ${bleState.rssiDbm?.let { "$it дБм" } ?: "—"}   ·   Пакеты: ${bleState.rxPackets}   ·   SEQ: ${bleState.seqGaps}   ·   CRC: ${bleState.crcErrors}",
+                "RSSI: ${bleState.rssiDbm?.let { "$it дБм" } ?: "—"}   ·   Пакеты: ${bleState.rxPackets}   ·   SEQ: ${bleState.seqGaps} (dup:${bleState.seqDupes})   ·   CRC: ${bleState.crcErrors}",
                 color = GlassColors.TextSecondary,
                 fontSize = 12.sp
             )
-            if (queryStatus.isNotBlank()) {
+            if (queryStatus.isNotBlank() || lastTtftMs != null) {
                 Spacer(Modifier.height(6.dp))
-                Text(queryStatus, color = GlassColors.Cyan, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                val ttftPart = lastTtftMs?.let { "TTFT: ${"%.1f".format(it / 1000.0)} с" }.orEmpty()
+                val statusLine = listOf(queryStatus, ttftPart).filter { it.isNotBlank() }.joinToString("  ·  ")
+                Text(statusLine, color = GlassColors.Cyan, fontSize = 12.sp, fontWeight = FontWeight.Medium)
             }
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

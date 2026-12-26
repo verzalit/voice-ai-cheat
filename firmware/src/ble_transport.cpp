@@ -118,6 +118,10 @@ void BleTransport::handleConnect(uint16_t connHandle) {
     subscribed_ = false;
     mtu_ = 23;
     phyRequested_ = false;
+    if (xSemaphoreTake(txMutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
+        txSeq_ = 0;
+        xSemaphoreGive(txMutex_);
+    }
     Serial.printf("[BLE] Connected (handle=%u)\n", connHandle);
 
     // Request BLE 5.0 2M PHY (peer falls back to 1M if unsupported)
@@ -140,6 +144,10 @@ void BleTransport::handleDisconnect() {
     if (xSemaphoreTake(rxMutex_, pdMS_TO_TICKS(50)) == pdTRUE) {
         parser_.reset();
         xSemaphoreGive(rxMutex_);
+    }
+    if (xSemaphoreTake(txMutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
+        txSeq_ = 0;
+        xSemaphoreGive(txMutex_);
     }
 
     NimBLEDevice::startAdvertising();
@@ -212,19 +220,25 @@ void BleTransport::poll() {
 }
 
 bool BleTransport::sendFrame(proto::PacketType type, const uint8_t* payload, uint16_t len) {
-    if (!connected_ || !subscribed_ || txChar_ == nullptr) {
+    if (txMutex_ == nullptr || txChar_ == nullptr) {
         return false;
     }
-    if (xSemaphoreTake(txMutex_, pdMS_TO_TICKS(50)) != pdTRUE) {
+    // Atomic SEQ assignment + framing + full fragmented notify under single mutex
+    if (xSemaphoreTake(txMutex_, pdMS_TO_TICKS(200)) != pdTRUE) {
         return false;
     }
 
-    const size_t total = proto::buildFrame(type, txSeq_, payload, len, txBuf_, sizeof(txBuf_));
+    if (!connected_ || !subscribed_) {
+        xSemaphoreGive(txMutex_);
+        return false;
+    }
+
+    const uint16_t seq = txSeq_;
+    const size_t total = proto::buildFrame(type, seq, payload, len, txBuf_, sizeof(txBuf_));
     if (total == 0) {
         xSemaphoreGive(txMutex_);
         return false;
     }
-    txSeq_++;
 
     const size_t maxChunk = (mtu_ > 3) ? static_cast<size_t>(mtu_ - 3) : 20U;
     bool ok = true;
@@ -237,7 +251,16 @@ bool BleTransport::sendFrame(proto::PacketType type, const uint8_t* payload, uin
         }
         const size_t chunkLen = ((total - offset) < maxChunk) ? (total - offset) : maxChunk;
         txChar_->setValue(&txBuf_[offset], chunkLen);
-        if (!txChar_->notify()) {
+
+        bool sent = false;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (txChar_->notify()) {
+                sent = true;
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(2));
+        }
+        if (!sent) {
             ok = false;
             break;
         }
@@ -245,6 +268,11 @@ bool BleTransport::sendFrame(proto::PacketType type, const uint8_t* payload, uin
         if (offset < total) {
             vTaskDelay(pdMS_TO_TICKS(2));
         }
+    }
+
+    // Commit SEQ strictly when the frame was delivered to the BLE stack
+    if (ok) {
+        txSeq_ = static_cast<uint16_t>(seq + 1);
     }
 
     xSemaphoreGive(txMutex_);

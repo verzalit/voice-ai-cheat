@@ -1,0 +1,231 @@
+package com.voiceaicheat.app.ui.screens
+
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.voiceaicheat.app.ble.BleConnectionState
+import com.voiceaicheat.app.ble.BleUiState
+import com.voiceaicheat.app.data.AppSettings
+import com.voiceaicheat.app.data.SettingsStore
+import com.voiceaicheat.app.protocol.ProtocolCodec
+import com.voiceaicheat.app.ui.components.GlassCard
+import com.voiceaicheat.app.ui.components.GlassChip
+import com.voiceaicheat.app.ui.components.GlassOutlineButton
+import com.voiceaicheat.app.ui.theme.GlassColors
+import kotlin.math.roundToInt
+
+@Composable
+fun SettingsScreen(
+    settings: AppSettings,
+    bleState: BleUiState,
+    onSaveSettings: (AppSettings) -> Unit,
+    onApplyBoardConfig: (ProtocolCodec.DeviceConfig) -> Unit
+) {
+    var apiKey by remember { mutableStateOf(settings.apiKey) }
+    var showKey by remember { mutableStateOf(false) }
+    var primaryModel by remember { mutableStateOf(settings.primaryModel) }
+    var sttModel by remember { mutableStateOf(settings.sttModel) }
+    var thinkingLevel by remember { mutableStateOf(settings.thinkingLevel) }
+    var queryMode by remember { mutableIntStateOf(settings.queryMode) }
+
+    var recordMode by remember { mutableIntStateOf(bleState.config.recordMode) }
+    var releaseDebounce by remember { mutableFloatStateOf(bleState.config.releaseDebounceMs.toFloat().coerceIn(40f, 200f)) }
+    var contrast by remember { mutableFloatStateOf(bleState.config.oledContrast.toFloat().coerceIn(10f, 255f)) }
+
+    LaunchedEffect(bleState.configSynced, bleState.config) {
+        if (bleState.configSynced) {
+            recordMode = bleState.config.recordMode
+            releaseDebounce = bleState.config.releaseDebounceMs.toFloat().coerceIn(40f, 200f)
+            contrast = bleState.config.oledContrast.toFloat().coerceIn(10f, 255f)
+            queryMode = bleState.config.queryMode
+        }
+    }
+
+    val isReady = bleState.connectionState == BleConnectionState.READY
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(top = 12.dp, bottom = 96.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("Настройки", color = GlassColors.TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+
+        // 1) Gemini API Key & models
+        GlassCard(accentGlow = GlassColors.Violet) {
+            Text("Gemini API (локально)", color = GlassColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = apiKey,
+                onValueChange = { apiKey = it },
+                label = { Text("API Key") },
+                singleLine = true,
+                visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(6.dp))
+            GlassOutlineButton(
+                text = if (showKey) "Скрыть ключ" else "Показать ключ",
+                accent = GlassColors.Violet,
+                height = 34.dp,
+                onClick = { showKey = !showKey }
+            )
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = primaryModel,
+                onValueChange = { primaryModel = it },
+                label = { Text("Primary Model ID") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SettingsStore.MODEL_PRESETS.forEach { preset ->
+                    GlassChip(
+                        label = preset,
+                        selected = primaryModel == preset,
+                        accent = GlassColors.Violet,
+                        onClick = { primaryModel = preset }
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = sttModel,
+                onValueChange = { sttModel = it },
+                label = { Text("STT / Fast Model ID") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(10.dp))
+            Text("thinkingLevel", color = GlassColors.TextSecondary, fontSize = 12.sp)
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SettingsStore.THINKING_LEVELS.forEach { lvl ->
+                    GlassChip(
+                        label = lvl.lowercase(),
+                        selected = thinkingLevel.equals(lvl, ignoreCase = true),
+                        accent = GlassColors.Cyan,
+                        onClick = { thinkingLevel = lvl }
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Text("Режим запроса", color = GlassColors.TextSecondary, fontSize = 12.sp)
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("Турбо", "Проверка", "Авто 2с").forEachIndexed { idx, label ->
+                    GlassChip(
+                        label = label,
+                        selected = queryMode == idx,
+                        accent = GlassColors.Emerald,
+                        onClick = { queryMode = idx }
+                    )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            GlassOutlineButton(
+                text = "Сохранить настройки",
+                accent = GlassColors.Emerald,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    onSaveSettings(
+                        settings.copy(
+                            apiKey = apiKey,
+                            primaryModel = primaryModel,
+                            sttModel = sttModel,
+                            thinkingLevel = thinkingLevel,
+                            queryMode = queryMode
+                        )
+                    )
+                }
+            )
+        }
+
+        // 2) Hardware board settings
+        GlassCard(accentGlow = GlassColors.Cyan) {
+            Text("Плата ESP32-S3 (NVS)", color = GlassColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GlassChip(
+                    label = "Нажатие (Toggle)",
+                    selected = recordMode == ProtocolCodec.RECORD_MODE_TOGGLE,
+                    accent = GlassColors.Cyan,
+                    onClick = { recordMode = ProtocolCodec.RECORD_MODE_TOGGLE },
+                    modifier = Modifier.weight(1f)
+                )
+                GlassChip(
+                    label = "Зажатие (Hold)",
+                    selected = recordMode == ProtocolCodec.RECORD_MODE_HOLD,
+                    accent = GlassColors.Cyan,
+                    onClick = { recordMode = ProtocolCodec.RECORD_MODE_HOLD },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Text("releaseDebounceMs: ${releaseDebounce.roundToInt()} мс", color = GlassColors.TextSecondary, fontSize = 12.sp)
+            Slider(
+                value = releaseDebounce,
+                onValueChange = { releaseDebounce = it },
+                valueRange = 40f..200f,
+                colors = SliderDefaults.colors(thumbColor = GlassColors.Cyan, activeTrackColor = GlassColors.Cyan)
+            )
+            Text("Яркость OLED: ${contrast.roundToInt()}", color = GlassColors.TextSecondary, fontSize = 12.sp)
+            Slider(
+                value = contrast,
+                onValueChange = { contrast = it },
+                valueRange = 10f..255f,
+                colors = SliderDefaults.colors(thumbColor = GlassColors.Violet, activeTrackColor = GlassColors.Violet)
+            )
+            Spacer(Modifier.height(6.dp))
+            GlassOutlineButton(
+                text = "Применить к плате",
+                accent = GlassColors.Cyan,
+                enabled = isReady,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    val cfg = bleState.config.copy(
+                        recordMode = recordMode,
+                        releaseDebounceMs = releaseDebounce.roundToInt(),
+                        oledContrast = contrast.roundToInt(),
+                        queryMode = queryMode
+                    )
+                    onApplyBoardConfig(cfg)
+                }
+            )
+        }
+    }
+}

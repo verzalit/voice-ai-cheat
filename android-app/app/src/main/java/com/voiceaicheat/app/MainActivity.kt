@@ -6,22 +6,52 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.List
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import com.voiceaicheat.app.audio.PhoneMicRecorder
+import com.voiceaicheat.app.ble.BleDeviceEvent
 import com.voiceaicheat.app.ble.BleForegroundService
 import com.voiceaicheat.app.ble.BleUiState
-import com.voiceaicheat.app.ui.Stage1Screen
+import com.voiceaicheat.app.data.AppDatabase
+import com.voiceaicheat.app.data.AppSettings
+import com.voiceaicheat.app.data.SettingsStore
+import com.voiceaicheat.app.data.SubjectEntity
+import com.voiceaicheat.app.data.SubjectWithSubprompts
+import com.voiceaicheat.app.data.SubpromptEntity
+import com.voiceaicheat.app.gemini.GeminiStreamingClient
+import com.voiceaicheat.app.protocol.ProtocolCodec
+import com.voiceaicheat.app.ui.components.AmoledGlassBackdrop
+import com.voiceaicheat.app.ui.components.FloatingGlassNavBar
+import com.voiceaicheat.app.ui.components.GlassNavItem
+import com.voiceaicheat.app.ui.screens.HomeScreen
+import com.voiceaicheat.app.ui.screens.SettingsScreen
+import com.voiceaicheat.app.ui.screens.SubjectsScreen
+import com.voiceaicheat.app.ui.theme.VoiceAiGlassTheme
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -30,13 +60,39 @@ class MainActivity : ComponentActivity() {
     private val fallbackState = MutableStateFlow(BleUiState())
     private val permissionsGranted = mutableStateOf(false)
 
+    private lateinit var settingsStore: SettingsStore
+    private lateinit var db: AppDatabase
+    private val gemini = GeminiStreamingClient()
+    private val phoneMic = PhoneMicRecorder()
+
+    private var appSettings by mutableStateOf(AppSettings())
+    private val subjectsFlow = MutableStateFlow<List<SubjectWithSubprompts>>(emptyList())
+    private var queryStatus by mutableStateOf("")
+    private var lastQuestion by mutableStateOf("")
+    private var streamedAnswer by mutableStateOf("")
+    private var dictatingSubjectId by mutableStateOf<Int?>(null)
+    private var currentTab by mutableIntStateOf(0)
+
+    private var eventCollectorJob: Job? = null
+    private var pendingPreviewWav: ByteArray? = null
+    private var pendingPreviewText: String? = null
+    private var answerSeq = 1L
+
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            bleServiceState.value = (binder as? BleForegroundService.LocalBinder)?.getService()
-            serviceBound = true
+            val svc = (binder as? BleForegroundService.LocalBinder)?.getService()
+            bleServiceState.value = svc
+            serviceBound = (svc != null)
+            eventCollectorJob?.cancel()
+            if (svc != null) {
+                eventCollectorJob = lifecycleScope.launch {
+                    svc.events.collect { ev -> handleDeviceEvent(ev) }
+                }
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            eventCollectorJob?.cancel()
             bleServiceState.value = null
             serviceBound = false
         }
@@ -47,41 +103,135 @@ class MainActivity : ComponentActivity() {
     ) {
         val ok = hasRequiredPermissions()
         permissionsGranted.value = ok
-        if (ok) {
-            startAndBindBleService()
-        }
+        if (ok) startAndBindBleService()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
+        )
         super.onCreate(savedInstanceState)
+
+        settingsStore = SettingsStore(this)
+        appSettings = settingsStore.load()
+        db = AppDatabase.getInstance(this)
+
+        lifecycleScope.launch {
+            db.seedDefaultsIfEmpty()
+            db.contextDao().observeAll().collect { list ->
+                subjectsFlow.value = list
+                // Ensure active subject ID points to a valid record
+                if (list.isNotEmpty() && list.none { it.subject.id == appSettings.activeSubjectId }) {
+                    appSettings = appSettings.copy(
+                        activeSubjectId = list.first().subject.id,
+                        activeSubpromptId = ProtocolCodec.ID_NONE
+                    )
+                    settingsStore.save(appSettings)
+                }
+                syncContextToEsp32()
+            }
+        }
 
         permissionsGranted.value = hasRequiredPermissions()
         if (permissionsGranted.value) {
             startAndBindBleService()
         }
 
+        val navItems = listOf(
+            GlassNavItem("Главная", Icons.Rounded.Home),
+            GlassNavItem("Предметы", Icons.Rounded.List),
+            GlassNavItem("Настройки", Icons.Rounded.Settings)
+        )
+
         setContent {
             val activeService = bleServiceState.value
-            val state by (activeService?.uiState ?: fallbackState).collectAsState()
-            MaterialTheme(colorScheme = darkColorScheme()) {
-                Stage1Screen(
-                    state = state,
-                    permissionsGranted = permissionsGranted.value,
-                    onRequestPermissions = { requestRequiredPermissions() },
-                    onConnect = {
-                        if (!serviceBound) startAndBindBleService()
-                        bleServiceState.value?.startConnection()
-                    },
-                    onDisconnect = { bleServiceState.value?.stopConnection() },
-                    onResetCounters = { bleServiceState.value?.resetCounters() },
-                    onApplyConfig = { cfg -> bleServiceState.value?.sendConfigSet(cfg) },
-                    onSendText = { txt -> bleServiceState.value?.sendDisplayText(txt) }
-                )
+            val bleState by (activeService?.uiState ?: fallbackState).collectAsState()
+            val subjects by subjectsFlow.collectAsState()
+
+            VoiceAiGlassTheme {
+                AmoledGlassBackdrop {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        when (currentTab) {
+                            0 -> HomeScreen(
+                                bleState = bleState,
+                                permissionsGranted = permissionsGranted.value,
+                                subjects = subjects,
+                                activeSubjectId = appSettings.activeSubjectId,
+                                activeSubpromptId = appSettings.activeSubpromptId,
+                                queryStatus = queryStatus,
+                                lastQuestion = lastQuestion,
+                                streamedAnswer = streamedAnswer,
+                                onRequestPermissions = { requestRequiredPermissions() },
+                                onConnect = {
+                                    if (!serviceBound) startAndBindBleService()
+                                    bleServiceState.value?.startConnection()
+                                },
+                                onDisconnect = { bleServiceState.value?.stopConnection() },
+                                onResetCounters = { bleServiceState.value?.resetCounters() },
+                                onSelectContext = { sId, spId ->
+                                    appSettings = appSettings.copy(activeSubjectId = sId, activeSubpromptId = spId)
+                                    settingsStore.save(appSettings)
+                                    bleServiceState.value?.sendContextSelect(sId, spId)
+                                },
+                                onSendTextQuestion = { q -> runStreamQuery(questionText = q, wavBytes = null) }
+                            )
+
+                            1 -> SubjectsScreen(
+                                subjects = subjects,
+                                dictatingSubjectId = dictatingSubjectId,
+                                onSaveSubject = { entity ->
+                                    lifecycleScope.launch {
+                                        if (entity.id == 0) db.contextDao().insertSubject(entity)
+                                        else db.contextDao().updateSubject(entity)
+                                    }
+                                },
+                                onDeleteSubject = { entity ->
+                                    lifecycleScope.launch { db.contextDao().deleteSubject(entity) }
+                                },
+                                onSaveSubprompt = { sp ->
+                                    lifecycleScope.launch {
+                                        if (sp.id == 0) db.contextDao().insertSubprompt(sp)
+                                        else db.contextDao().updateSubprompt(sp)
+                                    }
+                                },
+                                onDeleteSubprompt = { sp ->
+                                    lifecycleScope.launch { db.contextDao().deleteSubprompt(sp) }
+                                },
+                                onToggleDictateSubprompt = { sId, sName -> togglePhoneDictateSubprompt(sId, sName) }
+                            )
+
+                            else -> SettingsScreen(
+                                settings = appSettings,
+                                bleState = bleState,
+                                onSaveSettings = { updated ->
+                                    appSettings = updated
+                                    settingsStore.save(updated)
+                                    queryStatus = "Настройки сохранены"
+                                },
+                                onApplyBoardConfig = { cfg ->
+                                    appSettings = appSettings.copy(queryMode = cfg.queryMode)
+                                    settingsStore.save(appSettings)
+                                    bleServiceState.value?.sendConfigSet(cfg)
+                                    queryStatus = "Конфиг отправлен на плату"
+                                }
+                            )
+                        }
+
+                        FloatingGlassNavBar(
+                            items = navItems,
+                            selectedIndex = currentTab,
+                            onSelect = { currentTab = it },
+                            modifier = Modifier.align(Alignment.BottomCenter)
+                        )
+                    }
+                }
             }
         }
     }
 
     override fun onDestroy() {
+        eventCollectorJob?.cancel()
         if (serviceBound) {
             unbindService(serviceConnection)
             serviceBound = false
@@ -89,21 +239,179 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun requiredPermissions(): Array<String> {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            arrayOf(
-                Manifest.permission.BLUETOOTH_SCAN,
-                Manifest.permission.BLUETOOTH_CONNECT,
-                Manifest.permission.POST_NOTIFICATIONS
-            )
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            arrayOf(
-                Manifest.permission.BLUETOOTH_SCAN,
-                Manifest.permission.BLUETOOTH_CONNECT
-            )
-        } else {
-            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+    private fun handleDeviceEvent(ev: BleDeviceEvent) {
+        when (ev) {
+            BleDeviceEvent.Ready -> syncContextToEsp32()
+
+            is BleDeviceEvent.ContextSelected -> {
+                appSettings = appSettings.copy(activeSubjectId = ev.subjectId, activeSubpromptId = ev.subpromptId)
+                settingsStore.save(appSettings)
+            }
+
+            BleDeviceEvent.AudioCancelled -> {
+                pendingPreviewWav = null
+                pendingPreviewText = null
+                queryStatus = "Запрос отменён (DOWN)"
+            }
+
+            is BleDeviceEvent.PromptConfirmed -> {
+                val wav = pendingPreviewWav
+                val text = pendingPreviewText
+                pendingPreviewWav = null
+                pendingPreviewText = null
+                if (ev.confirmed && !text.isNullOrBlank()) {
+                    runStreamQuery(questionText = text, wavBytes = wav)
+                } else {
+                    queryStatus = "Отправка отменена"
+                }
+            }
+
+            is BleDeviceEvent.AudioRecorded -> {
+                if (ev.asSubpromptSubjectId != null) {
+                    val subjectName = subjectsFlow.value
+                        .firstOrNull { it.subject.id == ev.asSubpromptSubjectId }?.subject?.name
+                    generateSubpromptFromWav(ev.asSubpromptSubjectId, subjectName, ev.wavBytes)
+                } else {
+                    when (appSettings.queryMode) {
+                        ProtocolCodec.QUERY_MODE_VERIFY -> runVerifyMode(ev.wavBytes, autoSendSec = 0)
+                        ProtocolCodec.QUERY_MODE_VERIFY_AUTO_2S -> runVerifyMode(ev.wavBytes, autoSendSec = 2)
+                        else -> runStreamQuery(questionText = null, wavBytes = ev.wavBytes)
+                    }
+                }
+            }
         }
+    }
+
+    private fun syncContextToEsp32() {
+        bleServiceState.value?.sendContextSync(
+            appSettings.activeSubjectId,
+            appSettings.activeSubpromptId,
+            subjectsFlow.value
+        )
+    }
+
+    private fun activeContextInfo(): Triple<String?, String?, String?> {
+        val entry = subjectsFlow.value.firstOrNull { it.subject.id == appSettings.activeSubjectId }
+            ?: subjectsFlow.value.firstOrNull()
+        val sp = entry?.subprompts?.firstOrNull { it.id == appSettings.activeSubpromptId }
+        return Triple(entry?.subject?.name, entry?.subject?.systemPrompt, sp?.instruction)
+    }
+
+    private fun runVerifyMode(wavBytes: ByteArray, autoSendSec: Int) {
+        val (subjName, _, _) = activeContextInfo()
+        queryStatus = "Распознавание речи..."
+        lifecycleScope.launch {
+            val res = gemini.transcribeWhisper(
+                apiKey = appSettings.apiKey,
+                sttModel = appSettings.sttModel,
+                subjectName = subjName,
+                wavBytes = wavBytes
+            )
+            res.onSuccess { text ->
+                pendingPreviewWav = wavBytes
+                pendingPreviewText = text
+                lastQuestion = text
+                queryStatus = if (autoSendSec > 0) "Автоотправка через ${autoSendSec}с..." else "Подтвердите на OLED (OK/DN)"
+                bleServiceState.value?.sendPromptPreview(autoSendSec, text)
+            }.onFailure { err ->
+                queryStatus = "Ошибка STT: ${err.message}"
+            }
+        }
+    }
+
+    private fun runStreamQuery(questionText: String?, wavBytes: ByteArray?) {
+        val (subjName, subjPrompt, spInstr) = activeContextInfo()
+        val ansId = answerSeq++
+        if (!questionText.isNullOrBlank()) lastQuestion = questionText
+        else lastQuestion = "[Голосовой вопрос]"
+
+        streamedAnswer = ""
+        queryStatus = "Gemini генерирует ответ..."
+        bleServiceState.value?.sendStreamStart(ansId)
+
+        lifecycleScope.launch {
+            val res = gemini.streamAnswer(
+                apiKey = appSettings.apiKey,
+                model = appSettings.primaryModel,
+                thinkingLevel = appSettings.thinkingLevel,
+                subjectName = subjName,
+                subjectPrompt = subjPrompt,
+                subpromptInstruction = spInstr,
+                questionText = questionText,
+                wavBytes = wavBytes,
+                onChunk = { chunk ->
+                    runOnUiThread { streamedAnswer += chunk }
+                    bleServiceState.value?.sendStreamTextChunk(ansId, chunk)
+                }
+            )
+            res.onSuccess {
+                bleServiceState.value?.sendStreamEnd(ansId, ok = true)
+                queryStatus = "Ответ доставлен на OLED"
+            }.onFailure { err ->
+                val msg = "Ошибка: ${err.message ?: "сбой сети"}"
+                runOnUiThread { streamedAnswer = msg }
+                bleServiceState.value?.sendStreamTextChunk(ansId, msg)
+                bleServiceState.value?.sendStreamEnd(ansId, ok = false)
+                queryStatus = msg
+            }
+        }
+    }
+
+    private fun generateSubpromptFromWav(subjectId: Int, subjectName: String?, wavBytes: ByteArray) {
+        queryStatus = "Создание подпромпта..."
+        lifecycleScope.launch {
+            val res = gemini.createSubpromptFromVoice(
+                apiKey = appSettings.apiKey,
+                model = appSettings.sttModel,
+                subjectName = subjectName,
+                wavBytes = wavBytes
+            )
+            res.onSuccess { gen ->
+                val newId = db.contextDao().insertSubprompt(
+                    SubpromptEntity(subjectId = subjectId, name = gen.shortName, instruction = gen.instruction)
+                ).toInt()
+                appSettings = appSettings.copy(activeSubjectId = subjectId, activeSubpromptId = newId)
+                settingsStore.save(appSettings)
+                queryStatus = "Создан подпромпт: ${gen.shortName}"
+            }.onFailure { err ->
+                queryStatus = "Ошибка создания: ${err.message}"
+            }
+        }
+    }
+
+    private fun togglePhoneDictateSubprompt(subjectId: Int, subjectName: String) {
+        if (dictatingSubjectId == subjectId) {
+            dictatingSubjectId = null
+            val wav = phoneMic.stopAndBuildWav()
+            if (wav != null) {
+                generateSubpromptFromWav(subjectId, subjectName, wav)
+            }
+        } else {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                requestRequiredPermissions()
+                return
+            }
+            if (phoneMic.start()) {
+                dictatingSubjectId = subjectId
+                queryStatus = "Запись подпромпта..."
+            }
+        }
+    }
+
+    private fun requiredPermissions(): Array<String> {
+        val list = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            list.add(Manifest.permission.BLUETOOTH_SCAN)
+            list.add(Manifest.permission.BLUETOOTH_CONNECT)
+            list.add(Manifest.permission.POST_NOTIFICATIONS)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            list.add(Manifest.permission.BLUETOOTH_SCAN)
+            list.add(Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            list.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        list.add(Manifest.permission.RECORD_AUDIO)
+        return list.toTypedArray()
     }
 
     private fun hasRequiredPermissions(): Boolean {

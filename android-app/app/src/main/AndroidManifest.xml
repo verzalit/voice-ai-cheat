@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- Network for Gemini API -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Optional phone microphone for "Dictate subprompt" -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
     <!-- Legacy Bluetooth permissions (Android 8 - 11) -->
     <uses-permission
         android:name="android.permission.BLUETOOTH"

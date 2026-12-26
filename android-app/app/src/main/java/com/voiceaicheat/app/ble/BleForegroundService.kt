@@ -30,21 +30,28 @@ import android.os.ParcelUuid
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.voiceaicheat.app.audio.ImaAdpcmDecoder
+import com.voiceaicheat.app.data.SubjectWithSubprompts
 import com.voiceaicheat.app.protocol.ProtocolCodec
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.ArrayDeque
 
 enum class BleConnectionState {
-    IDLE,
-    SCANNING,
-    CONNECTING,
-    CONNECTED,
-    READY
+    IDLE, SCANNING, CONNECTING, CONNECTED, READY
+}
+
+sealed class BleDeviceEvent {
+    data class AudioRecorded(val wavBytes: ByteArray, val asSubpromptSubjectId: Int?) : BleDeviceEvent()
+    data object AudioCancelled : BleDeviceEvent()
+    data class ContextSelected(val subjectId: Int, val subpromptId: Int) : BleDeviceEvent()
+    data class PromptConfirmed(val confirmed: Boolean) : BleDeviceEvent()
+    data object Ready : BleDeviceEvent()
 }
 
 data class BleUiState(
@@ -87,6 +94,9 @@ class BleForegroundService : Service() {
     private val _uiState = MutableStateFlow(BleUiState())
     val uiState: StateFlow<BleUiState> = _uiState.asStateFlow()
 
+    private val _events = MutableSharedFlow<BleDeviceEvent>(extraBufferCapacity = 16)
+    val events: SharedFlow<BleDeviceEvent> = _events.asSharedFlow()
+
     private var btAdapter: BluetoothAdapter? = null
     private var scanner: BluetoothLeScanner? = null
     private var gatt: BluetoothGatt? = null
@@ -101,21 +111,18 @@ class BleForegroundService : Service() {
     private var hasLastSeq = false
     private var lastSeq = 0
 
-    // Serialized BLE write queue
     private val txQueue = ArrayDeque<ByteArray>()
     private var txInFlight = false
 
-    // Audio accumulation during active stream
     private val pcmSamples = ArrayList<Short>(16000 * 10)
     private var currentSampleRate = 16000
     private var currentChunks = 0L
     private var currentBytes = 0L
     private var recStartMs = 0L
+    private var pendingSubpromptSubjectId: Int? = null
 
     private val reconnectRunnable = Runnable {
-        if (userWantsConnection && gatt == null) {
-            startScanInternal()
-        }
+        if (userWantsConnection && gatt == null) startScanInternal()
     }
 
     private val rssiPollRunnable = object : Runnable {
@@ -142,38 +149,29 @@ class BleForegroundService : Service() {
             val name = dev.name ?: result.scanRecord?.deviceName ?: ""
             val hasSvc = result.scanRecord?.serviceUuids?.any { it.uuid == BleConstants.SERVICE_UUID } == true
             if (name == BleConstants.DEVICE_NAME || hasSvc) {
-                Log.i(TAG, "Found $name (${dev.address}) RSSI=${result.rssi}")
                 stopScanInternal()
                 connectDevice(dev, result.rssi)
             }
         }
 
         override fun onScanFailed(errorCode: Int) {
-            Log.e(TAG, "Scan failed: $errorCode")
             isScanning = false
             _uiState.update { it.copy(statusText = "Ошибка сканирования ($errorCode)") }
-            if (userWantsConnection) {
-                mainHandler.postDelayed(reconnectRunnable, 2000)
-            }
+            if (userWantsConnection) mainHandler.postDelayed(reconnectRunnable, 2000)
         }
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                Log.i(TAG, "Connected, requesting MTU ${BleConstants.TARGET_MTU}")
                 mainHandler.post {
                     _uiState.update {
-                        it.copy(
-                            connectionState = BleConnectionState.CONNECTING,
-                            statusText = "Запрос MTU..."
-                        )
+                        it.copy(connectionState = BleConnectionState.CONNECTING, statusText = "Запрос MTU...")
                     }
                     updateNotification("Подключение к ${BleConstants.DEVICE_NAME}...")
                 }
                 gatt.requestMtu(BleConstants.TARGET_MTU)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                Log.w(TAG, "Disconnected (status=$status)")
                 cleanupGatt()
                 mainHandler.post {
                     _uiState.update {
@@ -186,9 +184,7 @@ class BleForegroundService : Service() {
                         )
                     }
                     updateNotification(if (userWantsConnection) "Переподключение..." else "Отключено")
-                    if (userWantsConnection) {
-                        mainHandler.postDelayed(reconnectRunnable, 1500)
-                    }
+                    if (userWantsConnection) mainHandler.postDelayed(reconnectRunnable, 1500)
                 }
             }
         }
@@ -198,20 +194,15 @@ class BleForegroundService : Service() {
                 negotiatedMtu = mtu
                 mainHandler.post { _uiState.update { it.copy(mtu = mtu) } }
             }
-            Log.i(TAG, "MTU=$mtu (status=$status), discovering services")
             gatt.discoverServices()
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                Log.e(TAG, "Service discovery failed: $status")
-                return
-            }
+            if (status != BluetoothGatt.GATT_SUCCESS) return
             val service = gatt.getService(BleConstants.SERVICE_UUID)
             val txChar = service?.getCharacteristic(BleConstants.TX_CHAR_UUID)
             rxChar = service?.getCharacteristic(BleConstants.RX_CHAR_UUID)
             if (txChar == null || rxChar == null) {
-                Log.e(TAG, "Required characteristics not found")
                 gatt.disconnect()
                 return
             }
@@ -229,7 +220,6 @@ class BleForegroundService : Service() {
                 }
             }
 
-            // Request BLE 5.0 2M PHY
             gatt.setPreferredPhy(
                 BluetoothDevice.PHY_LE_2M_MASK,
                 BluetoothDevice.PHY_LE_2M_MASK,
@@ -239,7 +229,6 @@ class BleForegroundService : Service() {
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             if (descriptor.uuid == BleConstants.CCCD_UUID && status == BluetoothGatt.GATT_SUCCESS) {
-                Log.i(TAG, "BLE ready (notifications enabled)")
                 mainHandler.post {
                     _uiState.update {
                         it.copy(
@@ -253,6 +242,7 @@ class BleForegroundService : Service() {
                     mainHandler.postDelayed(rssiPollRunnable, 1000)
                 }
                 sendConfigGet()
+                _events.tryEmit(BleDeviceEvent.Ready)
             }
         }
 
@@ -273,17 +263,12 @@ class BleForegroundService : Service() {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
-            if (characteristic.uuid == BleConstants.TX_CHAR_UUID) {
-                handleIncomingBytes(value)
-            }
+            if (characteristic.uuid == BleConstants.TX_CHAR_UUID) handleIncomingBytes(value)
         }
 
         @Deprecated("Deprecated on API 33+")
         @Suppress("DEPRECATION")
-        override fun onCharacteristicChanged(
-            gatt: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic
-        ) {
+        override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
                 characteristic.uuid == BleConstants.TX_CHAR_UUID
             ) {
@@ -291,14 +276,8 @@ class BleForegroundService : Service() {
             }
         }
 
-        override fun onCharacteristicWrite(
-            gatt: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic,
-            status: Int
-        ) {
-            synchronized(txQueue) {
-                txInFlight = false
-            }
+        override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            synchronized(txQueue) { txInFlight = false }
             drainTxQueue()
         }
     }
@@ -313,11 +292,7 @@ class BleForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val notification = buildNotification("Готово к подключению")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            )
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -365,24 +340,53 @@ class BleForegroundService : Service() {
     }
 
     fun sendConfigSet(cfg: ProtocolCodec.DeviceConfig) {
-        val payload = ProtocolCodec.encodeConfigSet(cfg)
-        enqueueFrame(ProtocolCodec.TYPE_CONFIG_SET, payload)
-        _uiState.update { it.copy(lastLog = "Отправлен CONFIG_SET (mode=${cfg.recordMode}, rel=${cfg.releaseDebounceMs}мс)") }
+        enqueueFrame(ProtocolCodec.TYPE_CONFIG_SET, ProtocolCodec.encodeConfigSet(cfg))
     }
 
     fun sendConfigGet() {
         enqueueFrame(ProtocolCodec.TYPE_CONFIG_GET, ByteArray(0))
     }
 
-    fun sendDisplayText(text: String) {
+    fun sendContextSync(activeSubjectId: Int, activeSubpromptId: Int, items: List<SubjectWithSubprompts>) {
+        val payload = ProtocolCodec.encodeContextSync(activeSubjectId, activeSubpromptId, items)
+        enqueueFrame(ProtocolCodec.TYPE_CONTEXT_SYNC, payload)
+    }
+
+    fun sendContextSelect(subjectId: Int, subpromptId: Int) {
+        enqueueFrame(ProtocolCodec.TYPE_CONTEXT_SELECT, ProtocolCodec.encodeContextSelect(subjectId, subpromptId))
+    }
+
+    fun sendPromptPreview(autoSendSec: Int, text: String) {
+        enqueueFrame(ProtocolCodec.TYPE_PROMPT_PREVIEW, ProtocolCodec.encodePromptPreview(autoSendSec, text))
+    }
+
+    fun sendStreamStart(answerId: Long) {
+        enqueueFrame(ProtocolCodec.TYPE_STREAM_START, ProtocolCodec.encodeStreamStart(answerId))
+    }
+
+    fun sendStreamTextChunk(answerId: Long, text: String) {
         val bytes = text.toByteArray(Charsets.UTF_8)
-        val clipped = if (bytes.size > ProtocolCodec.MAX_PAYLOAD_SIZE) {
-            bytes.copyOf(ProtocolCodec.MAX_PAYLOAD_SIZE)
-        } else {
-            bytes
+        val maxData = ProtocolCodec.MAX_PAYLOAD_SIZE - 4
+        var offset = 0
+        while (offset < bytes.size) {
+            var end = (offset + maxData).coerceAtMost(bytes.size)
+            // Avoid splitting UTF-8 multibyte character
+            while (end < bytes.size && (bytes[end].toInt() and 0xC0) == 0x80 && end > offset) {
+                end--
+            }
+            val slice = bytes.copyOfRange(offset, end)
+            enqueueFrame(ProtocolCodec.TYPE_STREAM_TEXT_CHUNK, ProtocolCodec.encodeStreamTextChunk(answerId, slice))
+            offset = end
         }
+    }
+
+    fun sendStreamEnd(answerId: Long, ok: Boolean) {
+        enqueueFrame(ProtocolCodec.TYPE_STREAM_END, ProtocolCodec.encodeStreamEnd(answerId, ok))
+    }
+
+    fun sendDisplayText(text: String) {
+        val clipped = ProtocolCodec.trimUtf8(text, ProtocolCodec.MAX_PAYLOAD_SIZE)
         enqueueFrame(ProtocolCodec.TYPE_DISPLAY_TEXT, clipped)
-        _uiState.update { it.copy(lastLog = "DISPLAY_TEXT (${clipped.size} Б)") }
     }
 
     private fun startScanInternal() {
@@ -391,28 +395,16 @@ class BleForegroundService : Service() {
             _uiState.update { it.copy(statusText = "Bluetooth выключен") }
             return
         }
-        scanner = adapter.bluetoothLeScanner
-        if (scanner == null) {
-            _uiState.update { it.copy(statusText = "BLE-сканер недоступен") }
-            return
-        }
-
+        scanner = adapter.bluetoothLeScanner ?: return
         val filters = listOf(
             ScanFilter.Builder().setDeviceName(BleConstants.DEVICE_NAME).build(),
             ScanFilter.Builder().setServiceUuid(ParcelUuid(BleConstants.SERVICE_UUID)).build()
         )
-        val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .build()
+        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
 
         stopScanInternal()
         isScanning = true
-        _uiState.update {
-            it.copy(
-                connectionState = BleConnectionState.SCANNING,
-                statusText = "Поиск ${BleConstants.DEVICE_NAME}..."
-            )
-        }
+        _uiState.update { it.copy(connectionState = BleConnectionState.SCANNING, statusText = "Поиск ${BleConstants.DEVICE_NAME}...") }
         updateNotification("Поиск ${BleConstants.DEVICE_NAME}...")
         scanner?.startScan(filters, settings, scanCallback)
         mainHandler.postDelayed(scanTimeoutRunnable, 12000)
@@ -421,10 +413,7 @@ class BleForegroundService : Service() {
     private fun stopScanInternal() {
         mainHandler.removeCallbacks(scanTimeoutRunnable)
         if (isScanning) {
-            try {
-                scanner?.stopScan(scanCallback)
-            } catch (_: Exception) {
-            }
+            try { scanner?.stopScan(scanCallback) } catch (_: Exception) {}
             isScanning = false
         }
     }
@@ -460,13 +449,11 @@ class BleForegroundService : Service() {
         }
         parser.reset()
         hasLastSeq = false
-        try {
-            old?.close()
-        } catch (_: Exception) {
-        }
+        try { old?.close() } catch (_: Exception) {}
     }
 
     private fun enqueueFrame(type: Byte, payload: ByteArray) {
+        if (gatt == null || rxChar == null) return
         val frame = ProtocolCodec.buildFrame(type, txSeq, payload)
         txSeq = (txSeq + 1) and 0xFFFF
         val maxChunk = (negotiatedMtu - 3).coerceAtLeast(20)
@@ -490,13 +477,8 @@ class BleForegroundService : Service() {
             chunk = txQueue.removeFirst()
             txInFlight = true
         }
-
         val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            activeGatt.writeCharacteristic(
-                targetChar,
-                chunk,
-                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            ) == BluetoothGatt.GATT_SUCCESS
+            activeGatt.writeCharacteristic(targetChar, chunk, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothGatt.GATT_SUCCESS
         } else {
             @Suppress("DEPRECATION")
             targetChar.value = chunk
@@ -504,11 +486,8 @@ class BleForegroundService : Service() {
             @Suppress("DEPRECATION")
             activeGatt.writeCharacteristic(targetChar)
         }
-
         if (!started) {
-            synchronized(txQueue) {
-                txInFlight = false
-            }
+            synchronized(txQueue) { txInFlight = false }
         }
     }
 
@@ -520,17 +499,12 @@ class BleForegroundService : Service() {
                 val expected = (lastSeq + 1) and 0xFFFF
                 if (frame.seq != expected) {
                     gapDelta = ((frame.seq - expected) and 0xFFFF).toLong()
+                    Log.w(TAG, "SEQ gap: expected=$expected got=${frame.seq} delta=$gapDelta")
                 }
             }
             hasLastSeq = true
             lastSeq = frame.seq
-
-            _uiState.update {
-                it.copy(
-                    rxPackets = it.rxPackets + 1,
-                    seqGaps = it.seqGaps + gapDelta
-                )
-            }
+            _uiState.update { it.copy(rxPackets = it.rxPackets + 1, seqGaps = it.seqGaps + gapDelta) }
             handleFrame(frame)
         }
         if (parser.crcErrors != beforeCrc) {
@@ -540,6 +514,13 @@ class BleForegroundService : Service() {
 
     private fun handleFrame(frame: ProtocolCodec.Frame) {
         when (frame.type) {
+            ProtocolCodec.TYPE_SUBPROMPT_VOICE_START -> {
+                if (frame.payload.size >= 2) {
+                    val sId = (frame.payload[0].toInt() and 0xFF) or ((frame.payload[1].toInt() and 0xFF) shl 8)
+                    pendingSubpromptSubjectId = sId
+                }
+            }
+
             ProtocolCodec.TYPE_AUDIO_START -> {
                 val start = ProtocolCodec.decodeAudioStart(frame.payload) ?: return
                 synchronized(pcmSamples) {
@@ -557,8 +538,7 @@ class BleForegroundService : Service() {
                         recCompressedBytes = 0,
                         recDurationMs = 0,
                         recDroppedChunks = 0,
-                        recCancelled = false,
-                        lastLog = "AUDIO_START (${start.sampleRate}Hz, blk=${start.blockSamples})"
+                        recCancelled = false
                     )
                 }
             }
@@ -569,9 +549,7 @@ class BleForegroundService : Service() {
                 val bytesNow: Long
                 val durNow: Long
                 synchronized(pcmSamples) {
-                    for (s in decoded) {
-                        pcmSamples.add(s)
-                    }
+                    for (s in decoded) pcmSamples.add(s)
                     currentChunks++
                     currentBytes += frame.payload.size
                     chunksNow = currentChunks
@@ -590,6 +568,9 @@ class BleForegroundService : Service() {
 
             ProtocolCodec.TYPE_AUDIO_STOP -> {
                 val stop = ProtocolCodec.decodeAudioStop(frame.payload) ?: return
+                val asSubprompt = pendingSubpromptSubjectId
+                pendingSubpromptSubjectId = null
+                var wavBytes: ByteArray? = null
                 var savedPath: String? = null
                 var savedSize = 0L
 
@@ -601,7 +582,7 @@ class BleForegroundService : Service() {
                         rate = currentSampleRate
                     }
                     if (sampleArray.isNotEmpty()) {
-                        val wavBytes = ImaAdpcmDecoder.pcmToWav(sampleArray, rate)
+                        wavBytes = ImaAdpcmDecoder.pcmToWav(sampleArray, rate)
                         val outFile = File(cacheDir, "last_recording.wav")
                         outFile.writeBytes(wavBytes)
                         savedPath = outFile.absolutePath
@@ -618,24 +599,36 @@ class BleForegroundService : Service() {
                         recDroppedChunks = stop.droppedChunks,
                         recCancelled = stop.cancelled,
                         lastWavPath = savedPath ?: it.lastWavPath,
-                        lastWavSizeBytes = if (savedPath != null) savedSize else it.lastWavSizeBytes,
-                        lastLog = if (stop.cancelled) {
-                            "Запись отменена (DOWN)"
-                        } else {
-                            "AUDIO_STOP: ${stop.totalChunks} чанков, ${stop.durationMs}мс, drop=${stop.droppedChunks}"
-                        }
+                        lastWavSizeBytes = if (savedPath != null) savedSize else it.lastWavSizeBytes
                     )
                 }
+
+                if (wavBytes != null && !stop.cancelled) {
+                    _events.tryEmit(BleDeviceEvent.AudioRecorded(wavBytes, asSubprompt))
+                } else {
+                    _events.tryEmit(BleDeviceEvent.AudioCancelled)
+                }
+            }
+
+            ProtocolCodec.TYPE_AUDIO_CANCEL -> {
+                pendingSubpromptSubjectId = null
+                _uiState.update { it.copy(isRecording = false, recCancelled = true) }
+                _events.tryEmit(BleDeviceEvent.AudioCancelled)
             }
 
             ProtocolCodec.TYPE_CONFIG_STATE -> {
                 val cfg = ProtocolCodec.decodeConfigState(frame.payload) ?: return
-                _uiState.update {
-                    it.copy(
-                        config = cfg,
-                        configSynced = true,
-                        lastLog = "CONFIG_STATE: mode=${cfg.recordMode}, rel=${cfg.releaseDebounceMs}мс"
-                    )
+                _uiState.update { it.copy(config = cfg, configSynced = true) }
+            }
+
+            ProtocolCodec.TYPE_CONTEXT_SELECT -> {
+                val sel = ProtocolCodec.decodeContextSelect(frame.payload) ?: return
+                _events.tryEmit(BleDeviceEvent.ContextSelected(sel.subjectId, sel.subpromptId))
+            }
+
+            ProtocolCodec.TYPE_PROMPT_CONFIRM -> {
+                if (frame.payload.isNotEmpty()) {
+                    _events.tryEmit(BleDeviceEvent.PromptConfirmed(frame.payload[0].toInt() != 0))
                 }
             }
 
@@ -654,12 +647,9 @@ class BleForegroundService : Service() {
 
     private fun createNotificationChannel() {
         val mgr = getSystemService(NotificationManager::class.java)
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "Voice AI Cheat BLE",
-            NotificationManager.IMPORTANCE_LOW
+        mgr.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "Voice AI Cheat BLE", NotificationManager.IMPORTANCE_LOW)
         )
-        mgr.createNotificationChannel(channel)
     }
 
     private fun buildNotification(text: String): Notification {

@@ -1,10 +1,12 @@
 package com.voiceaicheat.app.protocol
 
+import com.voiceaicheat.app.data.SubjectWithSubprompts
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Mirror of firmware/include/protocol.h (v0.2).
+ * Mirror of firmware/include/protocol.h (v0.3).
  * Frame: [MAGIC: 0xAA 0x55][TYPE: 1B][SEQ: 2B LE][LEN: 2B LE][PAYLOAD: LEN B][CRC16-CCITT: 2B LE]
  */
 object ProtocolCodec {
@@ -15,31 +17,40 @@ object ProtocolCodec {
     const val OVERHEAD_SIZE = HEADER_SIZE + CRC_SIZE
     const val MAX_PAYLOAD_SIZE = 512
 
+    const val ID_NONE: Int = 0xFFFF
+
     const val TYPE_AUDIO_START: Byte = 0x01
     const val TYPE_AUDIO_CHUNK: Byte = 0x02
     const val TYPE_AUDIO_STOP: Byte = 0x03
+    const val TYPE_AUDIO_CANCEL: Byte = 0x04
+
     const val TYPE_CONFIG_SET: Byte = 0x10
     const val TYPE_CONFIG_GET: Byte = 0x11
     const val TYPE_CONFIG_STATE: Byte = 0x12
+    const val TYPE_CONTEXT_SYNC: Byte = 0x13
+    const val TYPE_CONTEXT_SELECT: Byte = 0x14
+    const val TYPE_SUBPROMPT_VOICE_START: Byte = 0x15
+
     const val TYPE_DISPLAY_TEXT: Byte = 0x20
+    const val TYPE_PROMPT_PREVIEW: Byte = 0x21
+    const val TYPE_PROMPT_CONFIRM: Byte = 0x22
+    const val TYPE_STREAM_START: Byte = 0x23
+    const val TYPE_STREAM_TEXT_CHUNK: Byte = 0x24
+    const val TYPE_STREAM_BITMAP_RLE: Byte = 0x25
+    const val TYPE_STREAM_END: Byte = 0x26
+
     const val TYPE_TELEMETRY: Byte = 0x30
 
     const val RECORD_MODE_TOGGLE: Int = 0
     const val RECORD_MODE_HOLD: Int = 1
 
-    const val CODEC_IMA_ADPCM: Int = 1
+    const val QUERY_MODE_TURBO: Int = 0
+    const val QUERY_MODE_VERIFY: Int = 1
+    const val QUERY_MODE_VERIFY_AUTO_2S: Int = 2
 
-    data class Frame(
-        val type: Byte,
-        val seq: Int,
-        val payload: ByteArray
-    )
+    data class Frame(val type: Byte, val seq: Int, val payload: ByteArray)
 
-    data class AudioStartPayload(
-        val sampleRate: Int,
-        val codec: Int,
-        val blockSamples: Int
-    )
+    data class AudioStartPayload(val sampleRate: Int, val codec: Int, val blockSamples: Int)
 
     data class AudioStopPayload(
         val totalChunks: Long,
@@ -54,8 +65,11 @@ object ProtocolCodec {
         val pressDebounceMs: Int = 25,
         val releaseDebounceMs: Int = 90,
         val longPressMs: Int = 550,
-        val oledContrast: Int = 180
+        val oledContrast: Int = 180,
+        val queryMode: Int = QUERY_MODE_TURBO
     )
+
+    data class ContextSelectPayload(val subjectId: Int, val subpromptId: Int)
 
     data class TelemetryPayload(
         val uptimeSeconds: Long,
@@ -96,22 +110,111 @@ object ProtocolCodec {
     }
 
     fun encodeConfigSet(cfg: DeviceConfig): ByteArray {
-        val buf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+        val buf = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN)
         buf.put(cfg.recordMode.toByte())
         buf.putShort(cfg.pressDebounceMs.toShort())
         buf.putShort(cfg.releaseDebounceMs.toShort())
         buf.putShort(cfg.longPressMs.toShort())
         buf.put(cfg.oledContrast.toByte())
+        buf.put(cfg.queryMode.toByte())
+        return buf.array()
+    }
+
+    fun encodeContextSelect(subjectId: Int, subpromptId: Int): ByteArray {
+        val buf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putShort((subjectId and 0xFFFF).toShort())
+        buf.putShort((subpromptId and 0xFFFF).toShort())
+        return buf.array()
+    }
+
+    /** Trim UTF-8 string cleanly at codepoint boundary to fit maxBytes. */
+    fun trimUtf8(text: String, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        for (ch in text) {
+            val b = ch.toString().toByteArray(Charsets.UTF_8)
+            if (out.size() + b.size > maxBytes) break
+            out.write(b)
+        }
+        return out.toByteArray()
+    }
+
+    fun encodeContextSync(
+        activeSubjectId: Int,
+        activeSubpromptId: Int,
+        items: List<SubjectWithSubprompts>
+    ): ByteArray {
+        val out = ByteArrayOutputStream()
+        fun writeU16(v: Int) {
+            out.write(v and 0xFF)
+            out.write((v ushr 8) and 0xFF)
+        }
+        writeU16(activeSubjectId)
+        writeU16(activeSubpromptId)
+        val subjects = items.take(12)
+        out.write(subjects.size)
+
+        for (entry in subjects) {
+            val nameBytes = trimUtf8(entry.subject.name, 20)
+            val subs = entry.subprompts.take(12)
+            // Keep total frame <= MAX_PAYLOAD_SIZE
+            if (out.size() + 4 + nameBytes.size > MAX_PAYLOAD_SIZE - 16) break
+            writeU16(entry.subject.id)
+            out.write(nameBytes.size)
+            out.write(nameBytes)
+            val subCountPos = out.size()
+            out.write(0)
+            var writtenSubs = 0
+            for (sp in subs) {
+                val spBytes = trimUtf8(sp.name, 20)
+                if (out.size() + 3 + spBytes.size > MAX_PAYLOAD_SIZE) break
+                writeU16(sp.id)
+                out.write(spBytes.size)
+                out.write(spBytes)
+                writtenSubs++
+            }
+            val arr = out.toByteArray()
+            arr[subCountPos] = writtenSubs.toByte()
+            out.reset()
+            out.write(arr)
+        }
+        return out.toByteArray()
+    }
+
+    fun encodePromptPreview(autoSendSec: Int, text: String): ByteArray {
+        val textBytes = trimUtf8(text, MAX_PAYLOAD_SIZE - 1)
+        val out = ByteArray(1 + textBytes.size)
+        out[0] = (autoSendSec and 0xFF).toByte()
+        System.arraycopy(textBytes, 0, out, 1, textBytes.size)
+        return out
+    }
+
+    fun encodeStreamStart(answerId: Long): ByteArray {
+        return ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(answerId.toInt()).array()
+    }
+
+    fun encodeStreamTextChunk(answerId: Long, utf8Bytes: ByteArray): ByteArray {
+        val clipped = if (utf8Bytes.size > MAX_PAYLOAD_SIZE - 4) {
+            utf8Bytes.copyOf(MAX_PAYLOAD_SIZE - 4)
+        } else {
+            utf8Bytes
+        }
+        val buf = ByteBuffer.allocate(4 + clipped.size).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(answerId.toInt())
+        buf.put(clipped)
+        return buf.array()
+    }
+
+    fun encodeStreamEnd(answerId: Long, ok: Boolean): ByteArray {
+        val buf = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(answerId.toInt())
+        buf.put(if (ok) 0 else 1)
         return buf.array()
     }
 
     fun decodeAudioStart(payload: ByteArray): AudioStartPayload? {
         if (payload.size < 7) return null
         val buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
-        val rate = buf.int
-        val codec = buf.get().toInt() and 0xFF
-        val blockSamples = buf.short.toInt() and 0xFFFF
-        return AudioStartPayload(rate, codec, blockSamples)
+        return AudioStartPayload(buf.int, buf.get().toInt() and 0xFF, buf.short.toInt() and 0xFFFF)
     }
 
     fun decodeAudioStop(payload: ByteArray): AudioStopPayload? {
@@ -133,29 +236,29 @@ object ProtocolCodec {
         val release = buf.short.toInt() and 0xFFFF
         val longMs = buf.short.toInt() and 0xFFFF
         val contrast = buf.get().toInt() and 0xFF
-        return DeviceConfig(mode, press, release, longMs, contrast)
+        val queryMode = if (payload.size >= 9) (buf.get().toInt() and 0xFF) else QUERY_MODE_TURBO
+        return DeviceConfig(mode, press, release, longMs, contrast, queryMode)
+    }
+
+    fun decodeContextSelect(payload: ByteArray): ContextSelectPayload? {
+        if (payload.size < 4) return null
+        val buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+        return ContextSelectPayload(buf.short.toInt() and 0xFFFF, buf.short.toInt() and 0xFFFF)
     }
 
     fun decodeTelemetry(payload: ByteArray): TelemetryPayload? {
         if (payload.size < 10) return null
         val buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
-        val uptime = buf.int.toLong() and 0xFFFFFFFFL
-        val psramFreeKb = buf.int.toLong() and 0xFFFFFFFFL
-        val rssi = buf.get().toInt() // signed byte
-        val state = buf.get().toInt() and 0xFF
-        return TelemetryPayload(uptime, psramFreeKb, rssi, state)
+        return TelemetryPayload(
+            uptimeSeconds = buf.int.toLong() and 0xFFFFFFFFL,
+            psramFreeKb = buf.int.toLong() and 0xFFFFFFFFL,
+            rssiDbm = buf.get().toInt(),
+            state = buf.get().toInt() and 0xFF
+        )
     }
 
     class FrameParser {
-        private enum class State {
-            WAIT_MAGIC_0,
-            WAIT_MAGIC_1,
-            READ_HEADER,
-            READ_PAYLOAD,
-            READ_CRC_0,
-            READ_CRC_1
-        }
-
+        private enum class State { WAIT_MAGIC_0, WAIT_MAGIC_1, READ_HEADER, READ_PAYLOAD, READ_CRC_0, READ_CRC_1 }
         private var state = State.WAIT_MAGIC_0
         private val header = ByteArray(5)
         private var headerPos = 0
@@ -166,8 +269,6 @@ object ProtocolCodec {
 
         var crcErrors: Long = 0L
             private set
-        var lengthErrors: Long = 0L
-            private set
 
         fun reset() {
             state = State.WAIT_MAGIC_0
@@ -177,10 +278,7 @@ object ProtocolCodec {
             crcLow = 0
         }
 
-        fun resetCounters() {
-            crcErrors = 0L
-            lengthErrors = 0L
-        }
+        fun resetCounters() { crcErrors = 0L }
 
         fun feedBytes(data: ByteArray, onFrame: (Frame) -> Unit) {
             for (b in data) {
@@ -190,9 +288,7 @@ object ProtocolCodec {
 
         fun feedByte(byte: Byte): Frame? {
             when (state) {
-                State.WAIT_MAGIC_0 -> {
-                    if (byte == MAGIC_0) state = State.WAIT_MAGIC_1
-                }
+                State.WAIT_MAGIC_0 -> if (byte == MAGIC_0) state = State.WAIT_MAGIC_1
                 State.WAIT_MAGIC_1 -> {
                     if (byte == MAGIC_1) {
                         headerPos = 0
@@ -206,7 +302,6 @@ object ProtocolCodec {
                     if (headerPos >= 5) {
                         expectedLen = (header[3].toInt() and 0xFF) or ((header[4].toInt() and 0xFF) shl 8)
                         if (expectedLen > MAX_PAYLOAD_SIZE) {
-                            lengthErrors++
                             reset()
                             return null
                         }
@@ -216,9 +311,7 @@ object ProtocolCodec {
                 }
                 State.READ_PAYLOAD -> {
                     payload[payloadPos++] = byte
-                    if (payloadPos >= expectedLen) {
-                        state = State.READ_CRC_0
-                    }
+                    if (payloadPos >= expectedLen) state = State.READ_CRC_0
                 }
                 State.READ_CRC_0 -> {
                     crcLow = byte.toInt() and 0xFF
@@ -227,9 +320,7 @@ object ProtocolCodec {
                 State.READ_CRC_1 -> {
                     val rxCrc = crcLow or ((byte.toInt() and 0xFF) shl 8)
                     var calc = crc16Ccitt(header, 0, 5, 0xFFFF)
-                    if (expectedLen > 0) {
-                        calc = crc16Ccitt(payload, 0, expectedLen, calc)
-                    }
+                    if (expectedLen > 0) calc = crc16Ccitt(payload, 0, expectedLen, calc)
                     state = State.WAIT_MAGIC_0
                     if (rxCrc != calc) {
                         crcErrors++
@@ -237,8 +328,7 @@ object ProtocolCodec {
                     }
                     val type = header[0]
                     val seq = (header[1].toInt() and 0xFF) or ((header[2].toInt() and 0xFF) shl 8)
-                    val outPayload = payload.copyOf(expectedLen)
-                    return Frame(type, seq, outPayload)
+                    return Frame(type, seq, payload.copyOf(expectedLen))
                 }
             }
             return null

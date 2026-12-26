@@ -38,9 +38,13 @@ private:
         uint8_t data[proto::AUDIO_CHUNK_PAYLOAD_SIZE];
     };
 
-    static constexpr uint8_t kChunkQueueDepth = 16; // ~480ms buffer against BLE/OLED jitter
-    static constexpr float kSoftGain = 4.0f;        // ~+12 dB boost for quiet speech/whisper
+    static constexpr uint8_t kChunkQueueDepth = 20; // ~600ms buffer against BLE/OLED jitter
     static constexpr float kDcBlockR = 0.969f;      // ~80 Hz high-pass at 16 kHz
+    static constexpr float kAgcTargetRms = 4200.0f; // Target ~-18 dBFS for crisp whisper & speech
+    static constexpr float kAgcMinGain = 0.5f;
+    static constexpr float kAgcMaxGain = 16.0f;     // Up to +24 dB boost for whisper
+    static constexpr float kAgcNoiseFloor = 35.0f;  // Prevent pumping background hiss
+    static constexpr float kAgcDefaultGain = 4.0f;  // Gentle resting gain in silence
 
     static void captureTaskEntry(void* arg);
     void captureTaskLoop();
@@ -59,9 +63,11 @@ private:
     QueueHandle_t chunkQueue_ = nullptr;
     TaskHandle_t captureTask_ = nullptr;
 
-    // DC-blocker state
+    // DC-blocker & soft AGC state
     float dcPrevX_ = 0.0f;
     float dcPrevY_ = 0.0f;
+    float agcEnv_ = 0.0f;
+    float agcGain_ = kAgcDefaultGain;
 
     // IMA-ADPCM step index carried between blocks (each block also carries predictor+step_index)
     int8_t adpcmStepIndex_ = 0;

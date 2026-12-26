@@ -3,39 +3,49 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Unified binary protocol v0.2 (shared/protocol.md)
+// Unified binary protocol v0.3 (shared/protocol.md)
 // Frame layout (Little-Endian):
 //   [MAGIC: 2B = 0xAA 0x55][TYPE: 1B][SEQ: 2B LE][LEN: 2B LE][PAYLOAD: LEN B][CRC16-CCITT: 2B LE]
-// CRC16-CCITT (poly=0x1021, init=0xFFFF) covers [TYPE .. PAYLOAD].
 
 namespace proto {
 
 constexpr uint8_t MAGIC_0 = 0xAA;
 constexpr uint8_t MAGIC_1 = 0x55;
-constexpr size_t HEADER_SIZE = 7;   // MAGIC(2) + TYPE(1) + SEQ(2) + LEN(2)
+constexpr size_t HEADER_SIZE = 7;
 constexpr size_t CRC_SIZE = 2;
 constexpr size_t OVERHEAD_SIZE = HEADER_SIZE + CRC_SIZE;
 constexpr size_t MAX_PAYLOAD_SIZE = 512;
 constexpr size_t MAX_FRAME_SIZE = OVERHEAD_SIZE + MAX_PAYLOAD_SIZE;
 
-// Audio defaults (Stage 1)
+// Audio defaults
 constexpr uint32_t AUDIO_SAMPLE_RATE = 16000;
 constexpr uint8_t AUDIO_CODEC_IMA_ADPCM = 1;
 constexpr uint16_t AUDIO_BLOCK_SAMPLES = 481; // 1 predictor + 480 nibbles (240B) = 30.06ms
-constexpr size_t AUDIO_ADPCM_HEADER_SIZE = 4; // int16 predictor + uint8 step_index + uint8 reserved
-constexpr size_t AUDIO_ADPCM_DATA_BYTES = (AUDIO_BLOCK_SAMPLES - 1) / 2; // 240B
-constexpr size_t AUDIO_CHUNK_PAYLOAD_SIZE = AUDIO_ADPCM_HEADER_SIZE + AUDIO_ADPCM_DATA_BYTES; // 244B
+constexpr size_t AUDIO_ADPCM_HEADER_SIZE = 4;
+constexpr size_t AUDIO_ADPCM_DATA_BYTES = (AUDIO_BLOCK_SAMPLES - 1) / 2;
+constexpr size_t AUDIO_CHUNK_PAYLOAD_SIZE = AUDIO_ADPCM_HEADER_SIZE + AUDIO_ADPCM_DATA_BYTES;
 
-// Packet types
+constexpr uint16_t ID_NONE = 0xFFFF;
+
 enum class PacketType : uint8_t {
-    AUDIO_START  = 0x01,
-    AUDIO_CHUNK  = 0x02,
-    AUDIO_STOP   = 0x03,
-    CONFIG_SET   = 0x10,
-    CONFIG_GET   = 0x11,
-    CONFIG_STATE = 0x12,
-    DISPLAY_TEXT = 0x20,
-    TELEMETRY    = 0x30,
+    AUDIO_START           = 0x01,
+    AUDIO_CHUNK           = 0x02,
+    AUDIO_STOP            = 0x03,
+    AUDIO_CANCEL          = 0x04,
+    CONFIG_SET            = 0x10,
+    CONFIG_GET            = 0x11,
+    CONFIG_STATE          = 0x12,
+    CONTEXT_SYNC          = 0x13,
+    CONTEXT_SELECT        = 0x14,
+    SUBPROMPT_VOICE_START = 0x15,
+    DISPLAY_TEXT          = 0x20,
+    PROMPT_PREVIEW        = 0x21,
+    PROMPT_CONFIRM        = 0x22,
+    STREAM_START          = 0x23,
+    STREAM_TEXT_CHUNK     = 0x24,
+    STREAM_BITMAP_RLE     = 0x25,
+    STREAM_END            = 0x26,
+    TELEMETRY             = 0x30,
 };
 
 enum class RecordMode : uint8_t {
@@ -43,10 +53,18 @@ enum class RecordMode : uint8_t {
     HOLD   = 1,
 };
 
+enum class QueryMode : uint8_t {
+    TURBO          = 0,
+    VERIFY         = 1,
+    VERIFY_AUTO_2S = 2,
+};
+
 enum class DeviceState : uint8_t {
     IDLE         = 0,
     RECORDING    = 1,
-    SHOWING_TEXT = 2,
+    SHOWING_FEED = 2,
+    PREVIEW      = 3,
+    MENU         = 4,
 };
 
 struct DeviceConfig {
@@ -55,6 +73,7 @@ struct DeviceConfig {
     uint16_t releaseDebounceMs = 90;
     uint16_t longPressMs = 550;
     uint8_t oledContrast = 180;
+    uint8_t queryMode = static_cast<uint8_t>(QueryMode::TURBO);
 };
 
 struct ParsedFrame {
@@ -64,7 +83,6 @@ struct ParsedFrame {
     const uint8_t* payload = nullptr;
 };
 
-// Little-Endian helpers
 inline void writeU16LE(uint8_t* dst, uint16_t v) {
     dst[0] = static_cast<uint8_t>(v & 0xFF);
     dst[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
@@ -92,28 +110,25 @@ inline uint32_t readU32LE(const uint8_t* src) {
            (static_cast<uint32_t>(src[3]) << 24);
 }
 
-// CRC16-CCITT (poly 0x1021, init 0xFFFF)
 uint16_t crc16Ccitt(const uint8_t* data, size_t len, uint16_t init = 0xFFFF);
 
-// Build complete frame into outBuf; returns total frame byte length (0 on invalid args/overflow)
 size_t buildFrame(PacketType type, uint16_t seq, const uint8_t* payload, uint16_t len,
                   uint8_t* outBuf, size_t outCap);
 
-// Payload encoders (return written byte count)
 size_t encodeAudioStart(uint32_t sampleRate, uint8_t codec, uint16_t blockSamples, uint8_t out[7]);
 size_t encodeAudioStop(uint32_t totalChunks, uint32_t totalBytes, uint32_t durationMs,
                        uint32_t droppedChunks, bool cancelled, uint8_t out[17]);
-size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[8]);
+size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[9]);
 bool decodeConfigSet(const uint8_t* payload, size_t len, DeviceConfig& outCfg);
+size_t encodeContextSelect(uint16_t subjectId, uint16_t subpromptId, uint8_t out[4]);
+size_t encodeSubpromptVoiceStart(uint16_t subjectId, uint8_t out[2]);
 size_t encodeTelemetry(uint32_t uptimeS, uint32_t psramFreeKb, int8_t rssiDbm,
                        DeviceState state, uint8_t out[10]);
 
-// Streaming byte-by-byte frame parser (resynchronizes on MAGIC 0xAA 0x55)
 class FrameParser {
 public:
     FrameParser() = default;
 
-    // Feed a single byte; returns true when a valid CRC-checked frame is complete
     bool feed(uint8_t byte, ParsedFrame& outFrame);
     void reset();
 
@@ -131,7 +146,7 @@ private:
     };
 
     State state_ = State::WAIT_MAGIC_0;
-    uint8_t header_[5] = {}; // TYPE(1) + SEQ(2) + LEN(2)
+    uint8_t header_[5] = {};
     uint8_t headerPos_ = 0;
     uint16_t expectedLen_ = 0;
     uint16_t payloadPos_ = 0;

@@ -1,0 +1,83 @@
+package com.voiceaicheat.app.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import com.voiceaicheat.app.protocol.ProtocolCodec
+
+data class AppSettings(
+    val apiKey: String = "",
+    val primaryModel: String = "gemini-4-hydrogen",
+    val sttModel: String = "gemini-3.5-flash-lite",
+    val thinkingLevel: String = "LOW", // LOW / MEDIUM / HIGH
+    val queryMode: Int = ProtocolCodec.QUERY_MODE_TURBO,
+    val activeSubjectId: Int = 1,
+    val activeSubpromptId: Int = ProtocolCodec.ID_NONE
+)
+
+/**
+ * Local-only encrypted storage for Gemini API key and app preferences.
+ * Keys never leave the device and are never logged or committed to git.
+ */
+class SettingsStore(context: Context) {
+    private val prefs: SharedPreferences = createPrefs(context)
+
+    private fun createPrefs(context: Context): SharedPreferences {
+        return try {
+            val masterKey = MasterKey.Builder(context)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            EncryptedSharedPreferences.create(
+                context,
+                "voice_ai_secure_prefs",
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+        } catch (_: Exception) {
+            context.getSharedPreferences("voice_ai_prefs_fallback", Context.MODE_PRIVATE)
+        }
+    }
+
+    fun load(): AppSettings {
+        return AppSettings(
+            apiKey = prefs.getString(KEY_API_KEY, "") ?: "",
+            primaryModel = prefs.getString(KEY_PRIMARY_MODEL, "gemini-4-hydrogen") ?: "gemini-4-hydrogen",
+            sttModel = prefs.getString(KEY_STT_MODEL, "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite",
+            thinkingLevel = prefs.getString(KEY_THINKING_LEVEL, "LOW") ?: "LOW",
+            queryMode = prefs.getInt(KEY_QUERY_MODE, ProtocolCodec.QUERY_MODE_TURBO),
+            activeSubjectId = prefs.getInt(KEY_ACTIVE_SUBJECT, 1),
+            activeSubpromptId = prefs.getInt(KEY_ACTIVE_SUBPROMPT, ProtocolCodec.ID_NONE)
+        )
+    }
+
+    fun save(settings: AppSettings) {
+        prefs.edit()
+            .putString(KEY_API_KEY, settings.apiKey.trim())
+            .putString(KEY_PRIMARY_MODEL, settings.primaryModel.trim().ifEmpty { "gemini-4-hydrogen" })
+            .putString(KEY_STT_MODEL, settings.sttModel.trim().ifEmpty { "gemini-3.5-flash-lite" })
+            .putString(KEY_THINKING_LEVEL, settings.thinkingLevel.uppercase())
+            .putInt(KEY_QUERY_MODE, settings.queryMode)
+            .putInt(KEY_ACTIVE_SUBJECT, settings.activeSubjectId)
+            .putInt(KEY_ACTIVE_SUBPROMPT, settings.activeSubpromptId)
+            .apply()
+    }
+
+    companion object {
+        private const val KEY_API_KEY = "gemini_api_key"
+        private const val KEY_PRIMARY_MODEL = "primary_model"
+        private const val KEY_STT_MODEL = "stt_model"
+        private const val KEY_THINKING_LEVEL = "thinking_level"
+        private const val KEY_QUERY_MODE = "query_mode"
+        private const val KEY_ACTIVE_SUBJECT = "active_subject_id"
+        private const val KEY_ACTIVE_SUBPROMPT = "active_subprompt_id"
+
+        val MODEL_PRESETS = listOf(
+            "gemini-4-hydrogen",
+            "gemini-4-helium",
+            "gemini-3.5-flash-lite"
+        )
+        val THINKING_LEVELS = listOf("LOW", "MEDIUM", "HIGH")
+    }
+}

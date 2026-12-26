@@ -8,6 +8,7 @@ constexpr const char* kKeyPressDb   = "press_db";
 constexpr const char* kKeyRelDb     = "rel_db";
 constexpr const char* kKeyLongMs    = "long_ms";
 constexpr const char* kKeyContrast  = "contrast";
+constexpr const char* kKeyQueryMode = "query_mode";
 
 uint16_t clampU16(uint16_t val, uint16_t lo, uint16_t hi) {
     if (val < lo) return lo;
@@ -72,11 +73,15 @@ proto::DeviceConfig ButtonManager::loadDeviceConfig() {
         cfg.releaseDebounceMs = prefs.getUShort(kKeyRelDb, cfg.releaseDebounceMs);
         cfg.longPressMs = prefs.getUShort(kKeyLongMs, cfg.longPressMs);
         cfg.oledContrast = prefs.getUChar(kKeyContrast, cfg.oledContrast);
+        cfg.queryMode = prefs.getUChar(kKeyQueryMode, cfg.queryMode);
         prefs.end();
     }
     cfg.recordMode = (cfg.recordMode == static_cast<uint8_t>(proto::RecordMode::HOLD))
         ? static_cast<uint8_t>(proto::RecordMode::HOLD)
         : static_cast<uint8_t>(proto::RecordMode::TOGGLE);
+    if (cfg.queryMode > static_cast<uint8_t>(proto::QueryMode::VERIFY_AUTO_2S)) {
+        cfg.queryMode = static_cast<uint8_t>(proto::QueryMode::TURBO);
+    }
     cfg.pressDebounceMs = clampU16(cfg.pressDebounceMs, 10, 100);
     cfg.releaseDebounceMs = clampU16(cfg.releaseDebounceMs, 20, 300);
     cfg.longPressMs = clampU16(cfg.longPressMs, 250, 2000);
@@ -102,6 +107,10 @@ bool ButtonManager::saveDeviceConfig(const proto::DeviceConfig& cfg) {
     prefs.putUShort(kKeyRelDb, clean.releaseDebounceMs);
     prefs.putUShort(kKeyLongMs, clean.longPressMs);
     prefs.putUChar(kKeyContrast, clean.oledContrast);
+    clean.queryMode = (clean.queryMode <= static_cast<uint8_t>(proto::QueryMode::VERIFY_AUTO_2S))
+        ? clean.queryMode
+        : static_cast<uint8_t>(proto::QueryMode::TURBO);
+    prefs.putUChar(kKeyQueryMode, clean.queryMode);
     prefs.end();
 
     applyDeviceConfig(clean);

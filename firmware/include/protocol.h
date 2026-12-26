@@ -1,0 +1,144 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+// Unified binary protocol v0.2 (shared/protocol.md)
+// Frame layout (Little-Endian):
+//   [MAGIC: 2B = 0xAA 0x55][TYPE: 1B][SEQ: 2B LE][LEN: 2B LE][PAYLOAD: LEN B][CRC16-CCITT: 2B LE]
+// CRC16-CCITT (poly=0x1021, init=0xFFFF) covers [TYPE .. PAYLOAD].
+
+namespace proto {
+
+constexpr uint8_t MAGIC_0 = 0xAA;
+constexpr uint8_t MAGIC_1 = 0x55;
+constexpr size_t HEADER_SIZE = 7;   // MAGIC(2) + TYPE(1) + SEQ(2) + LEN(2)
+constexpr size_t CRC_SIZE = 2;
+constexpr size_t OVERHEAD_SIZE = HEADER_SIZE + CRC_SIZE;
+constexpr size_t MAX_PAYLOAD_SIZE = 512;
+constexpr size_t MAX_FRAME_SIZE = OVERHEAD_SIZE + MAX_PAYLOAD_SIZE;
+
+// Audio defaults (Stage 1)
+constexpr uint32_t AUDIO_SAMPLE_RATE = 16000;
+constexpr uint8_t AUDIO_CODEC_IMA_ADPCM = 1;
+constexpr uint16_t AUDIO_BLOCK_SAMPLES = 481; // 1 predictor + 480 nibbles (240B) = 30.06ms
+constexpr size_t AUDIO_ADPCM_HEADER_SIZE = 4; // int16 predictor + uint8 step_index + uint8 reserved
+constexpr size_t AUDIO_ADPCM_DATA_BYTES = (AUDIO_BLOCK_SAMPLES - 1) / 2; // 240B
+constexpr size_t AUDIO_CHUNK_PAYLOAD_SIZE = AUDIO_ADPCM_HEADER_SIZE + AUDIO_ADPCM_DATA_BYTES; // 244B
+
+// Packet types
+enum class PacketType : uint8_t {
+    AUDIO_START  = 0x01,
+    AUDIO_CHUNK  = 0x02,
+    AUDIO_STOP   = 0x03,
+    CONFIG_SET   = 0x10,
+    CONFIG_GET   = 0x11,
+    CONFIG_STATE = 0x12,
+    DISPLAY_TEXT = 0x20,
+    TELEMETRY    = 0x30,
+};
+
+enum class RecordMode : uint8_t {
+    TOGGLE = 0,
+    HOLD   = 1,
+};
+
+enum class DeviceState : uint8_t {
+    IDLE         = 0,
+    RECORDING    = 1,
+    SHOWING_TEXT = 2,
+};
+
+struct DeviceConfig {
+    uint8_t recordMode = static_cast<uint8_t>(RecordMode::TOGGLE);
+    uint16_t pressDebounceMs = 25;
+    uint16_t releaseDebounceMs = 90;
+    uint16_t longPressMs = 550;
+    uint8_t oledContrast = 180;
+};
+
+struct ParsedFrame {
+    uint8_t type = 0;
+    uint16_t seq = 0;
+    uint16_t len = 0;
+    const uint8_t* payload = nullptr;
+};
+
+// Little-Endian helpers
+inline void writeU16LE(uint8_t* dst, uint16_t v) {
+    dst[0] = static_cast<uint8_t>(v & 0xFF);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+}
+
+inline void writeI16LE(uint8_t* dst, int16_t v) {
+    writeU16LE(dst, static_cast<uint16_t>(v));
+}
+
+inline void writeU32LE(uint8_t* dst, uint32_t v) {
+    dst[0] = static_cast<uint8_t>(v & 0xFF);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    dst[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+    dst[3] = static_cast<uint8_t>((v >> 24) & 0xFF);
+}
+
+inline uint16_t readU16LE(const uint8_t* src) {
+    return static_cast<uint16_t>(src[0]) | (static_cast<uint16_t>(src[1]) << 8);
+}
+
+inline uint32_t readU32LE(const uint8_t* src) {
+    return static_cast<uint32_t>(src[0]) |
+           (static_cast<uint32_t>(src[1]) << 8) |
+           (static_cast<uint32_t>(src[2]) << 16) |
+           (static_cast<uint32_t>(src[3]) << 24);
+}
+
+// CRC16-CCITT (poly 0x1021, init 0xFFFF)
+uint16_t crc16Ccitt(const uint8_t* data, size_t len, uint16_t init = 0xFFFF);
+
+// Build complete frame into outBuf; returns total frame byte length (0 on invalid args/overflow)
+size_t buildFrame(PacketType type, uint16_t seq, const uint8_t* payload, uint16_t len,
+                  uint8_t* outBuf, size_t outCap);
+
+// Payload encoders (return written byte count)
+size_t encodeAudioStart(uint32_t sampleRate, uint8_t codec, uint16_t blockSamples, uint8_t out[7]);
+size_t encodeAudioStop(uint32_t totalChunks, uint32_t totalBytes, uint32_t durationMs,
+                       uint32_t droppedChunks, bool cancelled, uint8_t out[17]);
+size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[8]);
+bool decodeConfigSet(const uint8_t* payload, size_t len, DeviceConfig& outCfg);
+size_t encodeTelemetry(uint32_t uptimeS, uint32_t psramFreeKb, int8_t rssiDbm,
+                       DeviceState state, uint8_t out[10]);
+
+// Streaming byte-by-byte frame parser (resynchronizes on MAGIC 0xAA 0x55)
+class FrameParser {
+public:
+    FrameParser() = default;
+
+    // Feed a single byte; returns true when a valid CRC-checked frame is complete
+    bool feed(uint8_t byte, ParsedFrame& outFrame);
+    void reset();
+
+    uint32_t getCrcErrors() const { return crcErrors_; }
+    uint32_t getLengthErrors() const { return lengthErrors_; }
+
+private:
+    enum class State : uint8_t {
+        WAIT_MAGIC_0,
+        WAIT_MAGIC_1,
+        READ_HEADER,
+        READ_PAYLOAD,
+        READ_CRC_0,
+        READ_CRC_1,
+    };
+
+    State state_ = State::WAIT_MAGIC_0;
+    uint8_t header_[5] = {}; // TYPE(1) + SEQ(2) + LEN(2)
+    uint8_t headerPos_ = 0;
+    uint16_t expectedLen_ = 0;
+    uint16_t payloadPos_ = 0;
+    uint8_t payload_[MAX_PAYLOAD_SIZE] = {};
+    uint8_t crcLow_ = 0;
+    uint32_t crcErrors_ = 0;
+    uint32_t lengthErrors_ = 0;
+};
+
+} // namespace proto

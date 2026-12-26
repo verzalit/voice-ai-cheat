@@ -1,6 +1,6 @@
-# Voice AI Cheat — Binary Protocol Specification (v0.1)
+# Voice AI Cheat — Binary Protocol Specification (v0.2)
 
-Единый бинарный фрейминг, независимый от транспорта (`TransportInterface`: **BLE GATT** / **Wi-Fi TCP/WebSocket**).
+Единый транспортно-независимый бинарный протокол поверх абстракции `ITransport` (**BLE 5.0 GATT** / будущий **Wi-Fi TCP/WebSocket**).
 
 ---
 
@@ -11,67 +11,98 @@
 | Поле | Размер (байт) | Описание |
 | :--- | :---: | :--- |
 | `MAGIC` | 2 | Маркер начала пакета: `0xAA`, `0x55` |
-| `VERSION` | 1 | Версия протокола (`0x01` для v0.1) |
-| `TYPE` | 1 | Тип пакета (`PacketType`) |
-| `SEQ` | 1 | Порядковый номер пакета (0–255, для трекинга и склейки) |
-| `LEN` | 2 | Длина `PAYLOAD` в байтах (`uint16_t`, Little-Endian) |
-| `PAYLOAD` | `LEN` | Полезная нагрузка (0 .. `MAX_PAYLOAD`) |
-| `CRC16` | 2 | CRC16-CCITT (poly `0x1021`, init `0xFFFF`) по полям `VERSION .. PAYLOAD` |
+| `TYPE` | 1 | Код типа пакета (`PacketType`) |
+| `SEQ` | 2 | Порядковый номер пакета (`uint16_t` LE, 0..65535, wrap-around) |
+| `LEN` | 2 | Длина `PAYLOAD` в байтах (`uint16_t` LE, `0..MAX_PAYLOAD`) |
+| `PAYLOAD` | `LEN` | Полезная нагрузка |
+| `CRC16` | 2 | `CRC16-CCITT` (`poly = 0x1021`, `init = 0xFFFF`, no reflect, xorout `0x0000`) в LE по байтам `TYPE .. PAYLOAD` (`5 + LEN` байт) |
 
-### Ограничения MTU
-- **BLE 5.0 (NimBLE):** фрагментация выполняется на уровне фреймов или чанками по `MTU - 3`.
-- **Wi-Fi:** допускаются крупные фреймы (до 4096 байт payload).
+- Накладные расходы на фрейм: **9 байт** (`2 + 1 + 2 + 2 + 2`).
+- Максимальный `LEN` в Этапе 1: **512 байт** (на Wi-Fi в следующих этапах допускается до 4096 байт).
+- Парсер потоковый (byte-by-byte): корректно склеивает фреймы, фрагментированные по любому `MTU - 3`, и ресинхронизируется по `0xAA 0x55` при ошибках.
 
 ---
 
-## 2. Типы пакетов (`TYPE`)
+## 2. Транспорт BLE 5.0 (GATT)
+
+- **Имя устройства (GAP):** `VoiceAI-Cheat`
+- **Service UUID:** `7a540001-b5a3-f393-e0a9-e50e24dcca9e`
+- **TX Characteristic** (`ESP32 → Phone`, `Notify`): `7a540002-b5a3-f393-e0a9-e50e24dcca9e`
+- **RX Characteristic** (`Phone → ESP32`, `Write` / `Write Without Response`): `7a540003-b5a3-f393-e0a9-e50e24dcca9e`
+- **Целевой MTU:** `517` байт (фрагментация фрейма выполняется чанками по `min(negotiated_mtu - 3, max_chunk)`).
+- **Целевой PHY:** BLE 5.0 `2M PHY` (автоматический fallback на `1M PHY`, если пир не поддерживает).
+- **Реклама:** автоматический перезапуск advertising после разрыва соединения.
+
+---
+
+## 3. Типы пакетов (`TYPE`)
 
 | Код | Название | Направление | Описание |
 | :---: | :--- | :---: | :--- |
-| `0x01` | `AUDIO_CHUNK` | ESP32 → App | Чанк PCM/ADPCM аудио с микрофона INMP441 |
-| `0x02` | `CMD_CONTROL` | Двунаправленный | Команды управления (start/stop записи, кнопка, ping/pong, ACK, выбор транспорта) |
-| `0x03` | `SYNC_INDEX` | App → ESP32 | Синхронизация индексов предметов и подпромптов |
-| `0x04` | `OUTPUT_BLOCK` | App → ESP32 | Гибридный блок ответа: UTF-8 текст + RLE 1-bit картинки (128×64) |
-| `0x05` | `STATUS_REPORT` | ESP32 → App | Телеметрия (заряд АКБ, PSRAM, RSSI, статус кэша LittleFS) |
-| `0xFE` | `ERROR` | Двунаправленный | Код ошибки и опциональное UTF-8 сообщение |
+| `0x01` | `AUDIO_START` | ESP32 → Phone | Начало аудиопотока |
+| `0x02` | `AUDIO_CHUNK` | ESP32 → Phone | Самосинхронизирующийся блок IMA-ADPCM |
+| `0x03` | `AUDIO_STOP` | ESP32 → Phone | Завершение / отмена аудиопотока |
+| `0x10` | `CONFIG_SET` | Phone → ESP32 | Записать конфиг устройства (сохраняется в NVS) |
+| `0x11` | `CONFIG_GET` | Phone → ESP32 | Запросить текущий конфиг устройства |
+| `0x12` | `CONFIG_STATE` | ESP32 → Phone | Текущий конфиг устройства (ответ на `GET` / `SET` и при подключении) |
+| `0x20` | `DISPLAY_TEXT` | Phone → ESP32 | UTF-8 строка для отображения на OLED 128×64 |
+| `0x30` | `TELEMETRY` | ESP32 → Phone | Периодическая телеметрия устройства |
+| `0x40` | `SYNC_INDEX` | Phone → ESP32 | *(Зарезервировано для Этапа 2+)* |
+| `0x41` | `OUTPUT_BLOCK` | Phone → ESP32 | *(Зарезервировано для Этапа 2+: текст + 1-bit RLE)* |
+| `0xFE` | `ERROR` | Двунаправленный | *(Зарезервировано)* |
 
 ---
 
-## 3. Форматы Payload (v0.1 draft)
+## 4. Форматы Payload (Этап 1)
 
-### `0x01` — `AUDIO_CHUNK`
-- `flags` (`uint8_t`): bit0 = `start_of_stream`, bit1 = `end_of_stream`
-- `codec` (`uint8_t`): `0x00` = PCM 16-bit LE 16kHz mono
-- `samples[]`: сырые сэмплы
+### `0x01` — `AUDIO_START` (7 байт)
+| Поле | Тип | Описание |
+| :--- | :--- | :--- |
+| `sample_rate` | `uint32_t` LE | Частота дискретизации (`16000` Гц) |
+| `codec` | `uint8_t` | `1` = IMA-ADPCM (4-bit mono) |
+| `block_samples` | `uint16_t` LE | Число PCM-сэмплов в одном `AUDIO_CHUNK` (по умолчанию `481` ≈ 30.06 мс) |
 
-### `0x02` — `CMD_CONTROL`
-- `cmd_id` (`uint8_t`):
-  - `0x01` `REC_START`
-  - `0x02` `REC_STOP`
-  - `0x03` `PING` / `PONG`
-  - `0x04` `SET_TRANSPORT` (`0x00` = BLE, `0x01` = Wi-Fi)
-  - `0x05` `ACK` (payload: `uint8_t ack_seq`)
-- `arg[]`: опциональные параметры команды
+### `0x02` — `AUDIO_CHUNK` (4 + N байт)
+Самосинхронизирующийся блок IMA-ADPCM — потеря одного пакета не нарушает декодирование остальных.
 
-### `0x03` — `SYNC_INDEX`
-- `count` (`uint16_t`): количество элементов
-- Для каждого элемента:
-  - `id` (`uint16_t`)
-  - `parent_id` (`uint16_t`, `0xFFFF` для корневого предмета)
-  - `name_len` (`uint8_t`)
-  - `name_utf8` (`name_len` байт)
+| Поле | Тип | Описание |
+| :--- | :--- | :--- |
+| `predictor` | `int16_t` LE | Начальный PCM-сэмпл блока (`s[0]`) |
+| `step_index` | `uint8_t` | Индекс таблицы шагов IMA-ADPCM (`0..88`) |
+| `reserved` | `uint8_t` | Зарезервировано (`0x00`) |
+| `adpcm_data` | `uint8_t[N]` | Упакованные 4-битные nibble-коды (по умолчанию `N = 240` байт = 480 сэмплов) |
 
-### `0x04` — `OUTPUT_BLOCK`
-Гибридный блок для последовательной отрисовки на 128×64 OLED:
-- `block_id` (`uint16_t`): ID ответа (для кэширования в LittleFS)
-- `part_idx` (`uint8_t`), `part_total` (`uint8_t`): для пагинации длинных ответов
-- `section_count` (`uint8_t`): количество секций
-- Для каждой секции:
-  - `sec_type` (`uint8_t`):
-    - `0x01` = **UTF-8 текст** (`len: uint16_t`, `bytes[len]`)
-    - `0x02` = **RLE 1-bit картинка** (`width: uint8_t`, `height: uint8_t`, `rle_len: uint16_t`, `rle_data[rle_len]`)
+- Порядок упаковки nibble: **сначала младший** (байт `i` содержит сэмпл `2*i+1` в битах `0..3` и сэмпл `2*i+2` в битах `4..7`).
+- При `block_samples = 481`: `payload = 244` байта, полный фрейм = `253` байта (помещается в одно BLE-уведомление при MTU ≥ 256, ~33.3 пак/с, ~8.4 КБ/с).
 
----
+### `0x03` — `AUDIO_STOP` (17 байт)
+| Поле | Тип | Описание |
+| :--- | :--- | :--- |
+| `total_chunks` | `uint32_t` LE | Количество отправленных `AUDIO_CHUNK` |
+| `total_bytes` | `uint32_t` LE | Суммарный размер payload отправленных `AUDIO_CHUNK` (байт) |
+| `duration_ms` | `uint32_t` LE | Длительность записи в мс |
+| `dropped_chunks` | `uint32_t` LE | Число отброшенных чанков при переполнении очереди |
+| `cancelled` | `uint8_t` | `0` = штатная остановка, `1` = отмена кнопкой `DOWN` |
 
-## 4. Версионирование
-Любые несовместимые изменения структуры фрейма увеличивают `VERSION`.
+### `0x10` `CONFIG_SET` / `0x12` `CONFIG_STATE` (8 байт)
+| Поле | Тип | Описание |
+| :--- | :--- | :--- |
+| `record_mode` | `uint8_t` | `0` = `TOGGLE` (клик старт/стоп), `1` = `HOLD` (удержание) |
+| `press_debounce_ms` | `uint16_t` LE | Антидребезг нажатия (по умолчанию `25` мс) |
+| `release_debounce_ms` | `uint16_t` LE | Антидребезг отпускания (по умолчанию `90` мс) |
+| `long_press_ms` | `uint16_t` LE | Порог долгого нажатия (по умолчанию `550` мс) |
+| `oled_contrast` | `uint8_t` | Контраст SSD1306 (`0..255`, по умолчанию `180`) |
+
+### `0x11` — `CONFIG_GET` (0 байт)
+Пустой payload. Плата отвечает пакетом `0x12 CONFIG_STATE`.
+
+### `0x20` — `DISPLAY_TEXT` (0..512 байт)
+Сырые байты UTF-8 строки (поддерживается кириллица). Плата отображает текст с переносом строк на весь экран 128×64.
+
+### `0x30` — `TELEMETRY` (10 байт)
+| Поле | Тип | Описание |
+| :--- | :--- | :--- |
+| `uptime_s` | `uint32_t` LE | Аптайм ESP32-S3 в секундах |
+| `psram_free_kb` | `uint32_t` LE | Свободная PSRAM в КБ |
+| `rssi_dbm` | `int8_t` | RSSI соединения в дБм (`-128`, если недоступно) |
+| `state` | `uint8_t` | `0` = `IDLE`, `1` = `RECORDING`, `2` = `SHOWING_TEXT` |

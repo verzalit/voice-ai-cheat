@@ -1,0 +1,167 @@
+#include "protocol.h"
+#include <string.h>
+
+namespace proto {
+
+uint16_t crc16Ccitt(const uint8_t* data, size_t len, uint16_t init) {
+    uint16_t crc = init;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= static_cast<uint16_t>(data[i]) << 8;
+        for (uint8_t b = 0; b < 8; ++b) {
+            if (crc & 0x8000) {
+                crc = static_cast<uint16_t>((crc << 1) ^ 0x1021);
+            } else {
+                crc = static_cast<uint16_t>(crc << 1);
+            }
+        }
+    }
+    return crc;
+}
+
+size_t buildFrame(PacketType type, uint16_t seq, const uint8_t* payload, uint16_t len,
+                  uint8_t* outBuf, size_t outCap) {
+    if (outBuf == nullptr) return 0;
+    if (len > MAX_PAYLOAD_SIZE) return 0;
+    if (len > 0 && payload == nullptr) return 0;
+
+    const size_t total = OVERHEAD_SIZE + len;
+    if (outCap < total) return 0;
+
+    outBuf[0] = MAGIC_0;
+    outBuf[1] = MAGIC_1;
+    outBuf[2] = static_cast<uint8_t>(type);
+    writeU16LE(&outBuf[3], seq);
+    writeU16LE(&outBuf[5], len);
+    if (len > 0) {
+        memcpy(&outBuf[7], payload, len);
+    }
+
+    const uint16_t crc = crc16Ccitt(&outBuf[2], 5 + len);
+    writeU16LE(&outBuf[7 + len], crc);
+    return total;
+}
+
+size_t encodeAudioStart(uint32_t sampleRate, uint8_t codec, uint16_t blockSamples, uint8_t out[7]) {
+    writeU32LE(&out[0], sampleRate);
+    out[4] = codec;
+    writeU16LE(&out[5], blockSamples);
+    return 7;
+}
+
+size_t encodeAudioStop(uint32_t totalChunks, uint32_t totalBytes, uint32_t durationMs,
+                       uint32_t droppedChunks, bool cancelled, uint8_t out[17]) {
+    writeU32LE(&out[0], totalChunks);
+    writeU32LE(&out[4], totalBytes);
+    writeU32LE(&out[8], durationMs);
+    writeU32LE(&out[12], droppedChunks);
+    out[16] = cancelled ? 1 : 0;
+    return 17;
+}
+
+size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[8]) {
+    out[0] = cfg.recordMode;
+    writeU16LE(&out[1], cfg.pressDebounceMs);
+    writeU16LE(&out[3], cfg.releaseDebounceMs);
+    writeU16LE(&out[5], cfg.longPressMs);
+    out[7] = cfg.oledContrast;
+    return 8;
+}
+
+bool decodeConfigSet(const uint8_t* payload, size_t len, DeviceConfig& outCfg) {
+    if (payload == nullptr || len < 8) return false;
+    outCfg.recordMode = (payload[0] == static_cast<uint8_t>(RecordMode::HOLD))
+        ? static_cast<uint8_t>(RecordMode::HOLD)
+        : static_cast<uint8_t>(RecordMode::TOGGLE);
+    outCfg.pressDebounceMs = readU16LE(&payload[1]);
+    outCfg.releaseDebounceMs = readU16LE(&payload[3]);
+    outCfg.longPressMs = readU16LE(&payload[5]);
+    outCfg.oledContrast = payload[7];
+    return true;
+}
+
+size_t encodeTelemetry(uint32_t uptimeS, uint32_t psramFreeKb, int8_t rssiDbm,
+                       DeviceState state, uint8_t out[10]) {
+    writeU32LE(&out[0], uptimeS);
+    writeU32LE(&out[4], psramFreeKb);
+    out[8] = static_cast<uint8_t>(rssiDbm);
+    out[9] = static_cast<uint8_t>(state);
+    return 10;
+}
+
+void FrameParser::reset() {
+    state_ = State::WAIT_MAGIC_0;
+    headerPos_ = 0;
+    expectedLen_ = 0;
+    payloadPos_ = 0;
+    crcLow_ = 0;
+}
+
+bool FrameParser::feed(uint8_t byte, ParsedFrame& outFrame) {
+    switch (state_) {
+        case State::WAIT_MAGIC_0:
+            if (byte == MAGIC_0) {
+                state_ = State::WAIT_MAGIC_1;
+            }
+            return false;
+
+        case State::WAIT_MAGIC_1:
+            if (byte == MAGIC_1) {
+                headerPos_ = 0;
+                state_ = State::READ_HEADER;
+            } else if (byte != MAGIC_0) {
+                state_ = State::WAIT_MAGIC_0;
+            }
+            return false;
+
+        case State::READ_HEADER:
+            header_[headerPos_++] = byte;
+            if (headerPos_ >= 5) {
+                expectedLen_ = readU16LE(&header_[3]);
+                if (expectedLen_ > MAX_PAYLOAD_SIZE) {
+                    lengthErrors_++;
+                    reset();
+                    return false;
+                }
+                payloadPos_ = 0;
+                state_ = (expectedLen_ == 0) ? State::READ_CRC_0 : State::READ_PAYLOAD;
+            }
+            return false;
+
+        case State::READ_PAYLOAD:
+            payload_[payloadPos_++] = byte;
+            if (payloadPos_ >= expectedLen_) {
+                state_ = State::READ_CRC_0;
+            }
+            return false;
+
+        case State::READ_CRC_0:
+            crcLow_ = byte;
+            state_ = State::READ_CRC_1;
+            return false;
+
+        case State::READ_CRC_1: {
+            const uint16_t rxCrc = static_cast<uint16_t>(crcLow_) |
+                                   (static_cast<uint16_t>(byte) << 8);
+            uint16_t calc = crc16Ccitt(header_, 5, 0xFFFF);
+            if (expectedLen_ > 0) {
+                calc = crc16Ccitt(payload_, expectedLen_, calc);
+            }
+
+            state_ = State::WAIT_MAGIC_0;
+            if (rxCrc != calc) {
+                crcErrors_++;
+                return false;
+            }
+
+            outFrame.type = header_[0];
+            outFrame.seq = readU16LE(&header_[1]);
+            outFrame.len = expectedLen_;
+            outFrame.payload = (expectedLen_ > 0) ? payload_ : nullptr;
+            return true;
+        }
+    }
+    reset();
+    return false;
+}
+
+} // namespace proto

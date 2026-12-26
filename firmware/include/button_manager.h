@@ -3,8 +3,8 @@
 #include <Arduino.h>
 #include <stdint.h>
 #include "pins.h"
+#include "protocol.h"
 
-// Logical button identifiers matching pins.h
 enum class ButtonId : uint8_t {
     UP = 0,
     OK = 1,
@@ -12,7 +12,6 @@ enum class ButtonId : uint8_t {
     COUNT = 3
 };
 
-// Clean debounced button events
 enum class ButtonEventType : uint8_t {
     NONE = 0,
     PRESSED,
@@ -27,44 +26,37 @@ struct ButtonEvent {
     uint32_t timestampMs = 0;
 };
 
-// Tunable timing configuration (exposed for future sync from Android app)
 struct ButtonConfig {
     uint32_t pollIntervalMs = 10;         // Fixed sampling period
     uint32_t pressDebounceMs = 25;        // Stable LOW required to confirm press
     uint32_t releaseDebounceMs = 90;      // Stable HIGH required to confirm release
     uint32_t postReleaseCooldownMs = 80;  // Ignore repeat press right after release
-    uint32_t longPressMs = 550;           // Continuous hold threshold for LONG_PRESS
+    uint32_t longPressMs = 550;           // Hold threshold for LONG_PRESS
 };
 
-// Helper names for OLED / Serial logging
 const char* buttonIdName(ButtonId id);
 const char* buttonEventName(ButtonEventType type);
-const char* buttonEventShortName(ButtonEventType type);
 
 class ButtonManager {
 public:
     explicit ButtonManager(const ButtonConfig& config = ButtonConfig());
 
-    // Configure GPIO pins as INPUT_PULLUP and reset state
     void begin();
-
-    // Poll hardware buttons at fixed pollIntervalMs step
     void update(uint32_t nowMs);
-
-    // Pop next queued event; returns false if queue is empty
     bool pollEvent(ButtonEvent& outEvent);
-
-    // Debounced held state
     bool isHeld(ButtonId id) const;
 
-    // Diagnostics counters for verifying bounce rejection
     uint32_t getFilteredBounces(ButtonId id) const;
     uint32_t getTotalFilteredBounces() const;
     uint32_t getRawTransitions(ButtonId id) const;
 
-    // Runtime configuration (for future Android app sync)
     const ButtonConfig& getConfig() const { return config_; }
     void setConfig(const ButtonConfig& config) { config_ = config; }
+
+    // Apply & persist DeviceConfig using ESP32 NVS (Preferences)
+    proto::DeviceConfig loadDeviceConfig();
+    bool saveDeviceConfig(const proto::DeviceConfig& cfg);
+    void applyDeviceConfig(const proto::DeviceConfig& cfg);
 
 private:
     static constexpr uint8_t kCount = static_cast<uint8_t>(ButtonId::COUNT);

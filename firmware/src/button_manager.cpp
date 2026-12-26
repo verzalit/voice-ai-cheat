@@ -1,4 +1,20 @@
 #include "button_manager.h"
+#include <Preferences.h>
+
+namespace {
+constexpr const char* kNvsNamespace = "vaicheat";
+constexpr const char* kKeyRecMode   = "rec_mode";
+constexpr const char* kKeyPressDb   = "press_db";
+constexpr const char* kKeyRelDb     = "rel_db";
+constexpr const char* kKeyLongMs    = "long_ms";
+constexpr const char* kKeyContrast  = "contrast";
+
+uint16_t clampU16(uint16_t val, uint16_t lo, uint16_t hi) {
+    if (val < lo) return lo;
+    if (val > hi) return hi;
+    return val;
+}
+} // namespace
 
 const char* buttonIdName(ButtonId id) {
     switch (id) {
@@ -16,16 +32,6 @@ const char* buttonEventName(ButtonEventType type) {
         case ButtonEventType::SHORT_CLICK: return "SHORT_CLICK";
         case ButtonEventType::LONG_PRESS:  return "LONG_PRESS";
         default:                           return "NONE";
-    }
-}
-
-const char* buttonEventShortName(ButtonEventType type) {
-    switch (type) {
-        case ButtonEventType::PRESSED:     return "PRESS";
-        case ButtonEventType::RELEASED:    return "REL";
-        case ButtonEventType::SHORT_CLICK: return "CLICK";
-        case ButtonEventType::LONG_PRESS:  return "HOLD";
-        default:                           return "---";
     }
 }
 
@@ -57,6 +63,57 @@ void ButtonManager::begin() {
     initialized_ = true;
 }
 
+proto::DeviceConfig ButtonManager::loadDeviceConfig() {
+    proto::DeviceConfig cfg;
+    Preferences prefs;
+    if (prefs.begin(kNvsNamespace, true)) {
+        cfg.recordMode = prefs.getUChar(kKeyRecMode, cfg.recordMode);
+        cfg.pressDebounceMs = prefs.getUShort(kKeyPressDb, cfg.pressDebounceMs);
+        cfg.releaseDebounceMs = prefs.getUShort(kKeyRelDb, cfg.releaseDebounceMs);
+        cfg.longPressMs = prefs.getUShort(kKeyLongMs, cfg.longPressMs);
+        cfg.oledContrast = prefs.getUChar(kKeyContrast, cfg.oledContrast);
+        prefs.end();
+    }
+    cfg.recordMode = (cfg.recordMode == static_cast<uint8_t>(proto::RecordMode::HOLD))
+        ? static_cast<uint8_t>(proto::RecordMode::HOLD)
+        : static_cast<uint8_t>(proto::RecordMode::TOGGLE);
+    cfg.pressDebounceMs = clampU16(cfg.pressDebounceMs, 10, 100);
+    cfg.releaseDebounceMs = clampU16(cfg.releaseDebounceMs, 20, 300);
+    cfg.longPressMs = clampU16(cfg.longPressMs, 250, 2000);
+    applyDeviceConfig(cfg);
+    return cfg;
+}
+
+bool ButtonManager::saveDeviceConfig(const proto::DeviceConfig& cfg) {
+    proto::DeviceConfig clean = cfg;
+    clean.recordMode = (clean.recordMode == static_cast<uint8_t>(proto::RecordMode::HOLD))
+        ? static_cast<uint8_t>(proto::RecordMode::HOLD)
+        : static_cast<uint8_t>(proto::RecordMode::TOGGLE);
+    clean.pressDebounceMs = clampU16(clean.pressDebounceMs, 10, 100);
+    clean.releaseDebounceMs = clampU16(clean.releaseDebounceMs, 20, 300);
+    clean.longPressMs = clampU16(clean.longPressMs, 250, 2000);
+
+    Preferences prefs;
+    if (!prefs.begin(kNvsNamespace, false)) {
+        return false;
+    }
+    prefs.putUChar(kKeyRecMode, clean.recordMode);
+    prefs.putUShort(kKeyPressDb, clean.pressDebounceMs);
+    prefs.putUShort(kKeyRelDb, clean.releaseDebounceMs);
+    prefs.putUShort(kKeyLongMs, clean.longPressMs);
+    prefs.putUChar(kKeyContrast, clean.oledContrast);
+    prefs.end();
+
+    applyDeviceConfig(clean);
+    return true;
+}
+
+void ButtonManager::applyDeviceConfig(const proto::DeviceConfig& cfg) {
+    config_.pressDebounceMs = cfg.pressDebounceMs;
+    config_.releaseDebounceMs = cfg.releaseDebounceMs;
+    config_.longPressMs = cfg.longPressMs;
+}
+
 void ButtonManager::update(uint32_t nowMs) {
     if (!initialized_) return;
 
@@ -71,7 +128,6 @@ void ButtonManager::update(uint32_t nowMs) {
 }
 
 void ButtonManager::updateSingle(ButtonId id, ButtonState& s, uint32_t nowMs) {
-    // Active-LOW buttons with INPUT_PULLUP
     const bool rawPressed = (digitalRead(s.pin) == LOW);
     const bool rawChanged = (rawPressed != s.lastRawPressed);
 
@@ -79,17 +135,14 @@ void ButtonManager::updateSingle(ButtonId id, ButtonState& s, uint32_t nowMs) {
         s.rawTransitions++;
     }
 
-    // Expire post-release cooldown window
     if (s.cooldownActive && (nowMs - s.lastReleaseMs) >= config_.postReleaseCooldownMs) {
         s.cooldownActive = false;
         s.cooldownSuppressed = false;
     }
 
     if (!s.stablePressed) {
-        // Currently released: look for stable LOW for pressDebounceMs
         if (rawPressed) {
             if (s.cooldownActive) {
-                // Suppress repeated press during cooldown window
                 if (!s.cooldownSuppressed) {
                     s.cooldownSuppressed = true;
                     s.filteredBounces++;
@@ -108,7 +161,6 @@ void ButtonManager::updateSingle(ButtonId id, ButtonState& s, uint32_t nowMs) {
                 }
             }
         } else {
-            // Raw returned HIGH before pressDebounceMs -> bounce/partial press filtered
             if (s.candidateActive) {
                 s.candidateActive = false;
                 s.filteredBounces++;
@@ -116,7 +168,6 @@ void ButtonManager::updateSingle(ButtonId id, ButtonState& s, uint32_t nowMs) {
             s.cooldownSuppressed = false;
         }
     } else {
-        // Currently held: look for stable HIGH for releaseDebounceMs
         if (!rawPressed) {
             if (!s.candidateActive) {
                 s.candidateActive = true;
@@ -133,13 +184,10 @@ void ButtonManager::updateSingle(ButtonId id, ButtonState& s, uint32_t nowMs) {
                 }
             }
         } else {
-            // Raw dipped back LOW before releaseDebounceMs -> loosening bounce filtered
             if (s.candidateActive) {
                 s.candidateActive = false;
                 s.filteredBounces++;
             }
-
-            // Emit LONG_PRESS only while finger is solidly holding (not releasing)
             if (!s.longPressFired && (nowMs - s.pressStartMs) >= config_.longPressMs) {
                 s.longPressFired = true;
                 pushEvent(id, ButtonEventType::LONG_PRESS, nowMs);
@@ -153,7 +201,6 @@ void ButtonManager::updateSingle(ButtonId id, ButtonState& s, uint32_t nowMs) {
 void ButtonManager::pushEvent(ButtonId id, ButtonEventType type, uint32_t nowMs) {
     const uint8_t nextTail = static_cast<uint8_t>((qTail_ + 1) % kQueueSize);
     if (nextTail == qHead_) {
-        // Queue full: drop oldest event to keep newest transitions
         qHead_ = static_cast<uint8_t>((qHead_ + 1) % kQueueSize);
     }
     queue_[qTail_] = ButtonEvent{id, type, nowMs};
@@ -161,9 +208,7 @@ void ButtonManager::pushEvent(ButtonId id, ButtonEventType type, uint32_t nowMs)
 }
 
 bool ButtonManager::pollEvent(ButtonEvent& outEvent) {
-    if (qHead_ == qTail_) {
-        return false;
-    }
+    if (qHead_ == qTail_) return false;
     outEvent = queue_[qHead_];
     qHead_ = static_cast<uint8_t>((qHead_ + 1) % kQueueSize);
     return true;

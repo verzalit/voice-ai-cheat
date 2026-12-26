@@ -187,6 +187,7 @@ void BleTransport::handleRxData(const uint8_t* data, size_t len) {
         return;
     }
 
+    const uint32_t crcBefore = parser_.getCrcErrors();
     proto::ParsedFrame parsed;
     for (size_t i = 0; i < len; ++i) {
         if (parser_.feed(data[i], parsed)) {
@@ -194,6 +195,7 @@ void BleTransport::handleRxData(const uint8_t* data, size_t len) {
             if (nextTail == rxHead_) {
                 // Drop oldest frame if main loop is momentarily behind
                 rxHead_ = static_cast<uint8_t>((rxHead_ + 1) % kRxQueueDepth);
+                Serial.println("[BLE] RX queue full, dropped oldest frame");
             }
             QueuedFrame& slot = rxQueue_[rxTail_];
             slot.type = parsed.type;
@@ -204,6 +206,10 @@ void BleTransport::handleRxData(const uint8_t* data, size_t len) {
             }
             rxTail_ = nextTail;
         }
+    }
+    if (parser_.getCrcErrors() != crcBefore) {
+        Serial.printf("[BLE] RX CRC FAIL (total=%lu)\n",
+                      static_cast<unsigned long>(parser_.getCrcErrors()));
     }
 
     xSemaphoreGive(rxMutex_);

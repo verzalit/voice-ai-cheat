@@ -73,6 +73,7 @@ class MainActivity : ComponentActivity() {
     private var lastTtftMs by mutableStateOf<Long?>(null)
     private var lastModelUsed by mutableStateOf("")
     private var lastQuestion by mutableStateOf("")
+    private var awaitingConfirm by mutableStateOf(false)
     private var feedItems by mutableStateOf<List<HybridFeedItem>>(emptyList())
     private var dictatingSubjectId by mutableStateOf<Int?>(null)
     private var currentTab by mutableIntStateOf(0)
@@ -166,7 +167,18 @@ class MainActivity : ComponentActivity() {
                                 queryStatus = queryStatus,
                                 modelBadge = formatModelBadge(lastModelUsed, lastTtftMs),
                                 lastQuestion = lastQuestion,
+                                awaitingConfirm = awaitingConfirm,
                                 feedItems = feedItems,
+                                onConfirmPendingQuery = {
+                                    val wav = pendingPreviewWav
+                                    val txt = pendingPreviewText
+                                    pendingPreviewWav = null
+                                    pendingPreviewText = null
+                                    awaitingConfirm = false
+                                    if (!txt.isNullOrBlank()) {
+                                        runStreamQuery(questionText = txt, wavBytes = wav)
+                                    }
+                                },
                                 onRequestPermissions = { requestRequiredPermissions() },
                                 onConnect = {
                                     if (!serviceBound) startAndBindBleService()
@@ -256,6 +268,7 @@ class MainActivity : ComponentActivity() {
             BleDeviceEvent.AudioCancelled -> {
                 pendingPreviewWav = null
                 pendingPreviewText = null
+                awaitingConfirm = false
                 queryStatus = "Запрос отменён (DOWN)"
             }
 
@@ -264,6 +277,7 @@ class MainActivity : ComponentActivity() {
                 val text = pendingPreviewText
                 pendingPreviewWav = null
                 pendingPreviewText = null
+                awaitingConfirm = false
                 if (ev.confirmed && !text.isNullOrBlank()) {
                     runStreamQuery(questionText = text, wavBytes = wav)
                 } else {
@@ -332,6 +346,7 @@ class MainActivity : ComponentActivity() {
                 }
                 pendingPreviewWav = wavBytes
                 pendingPreviewText = text
+                awaitingConfirm = true
                 lastQuestion = text
                 queryStatus = if (autoSendSec > 0) "Автоотправка через ${autoSendSec}с..." else "Подтвердите на OLED (OK/DN)"
                 bleServiceState.value?.sendPromptPreview(autoSendSec, text)
@@ -373,6 +388,7 @@ class MainActivity : ComponentActivity() {
         else lastQuestion = "[Голосовой вопрос]"
 
         feedItems = emptyList()
+        awaitingConfirm = false
         lastTtftMs = null
         lastModelUsed = ""
         queryStatus = "Gemini думает..."

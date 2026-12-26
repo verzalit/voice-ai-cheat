@@ -66,7 +66,9 @@ fun HomeScreen(
     queryStatus: String,
     modelBadge: String,
     lastQuestion: String,
+    awaitingConfirm: Boolean,
     feedItems: List<HybridFeedItem>,
+    onConfirmPendingQuery: () -> Unit,
     onRequestPermissions: () -> Unit,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
@@ -226,7 +228,25 @@ fun HomeScreen(
             Spacer(Modifier.height(8.dp))
 
             if (lastQuestion.isNotBlank()) {
-                Text("Вопрос: $lastQuestion", color = GlassColors.Cyan, fontSize = 13.sp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        "Вопрос: $lastQuestion",
+                        color = GlassColors.Cyan,
+                        fontSize = 13.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (awaitingConfirm) {
+                        GlassOutlineButton(
+                            text = "Отпр. в ИИ",
+                            accent = GlassColors.Emerald,
+                            height = 32.dp,
+                            onClick = onConfirmPendingQuery
+                        )
+                    }
+                }
                 Spacer(Modifier.height(6.dp))
             }
 

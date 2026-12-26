@@ -9,9 +9,10 @@
 #include "ui_oled.h"
 
 namespace {
-constexpr uint32_t OLED_REFRESH_MS = 50;
-constexpr uint32_t TELEMETRY_MS    = 1000;
-constexpr uint32_t SERIAL_MS       = 1500;
+constexpr uint32_t OLED_REFRESH_MS    = 50;
+constexpr uint32_t TELEMETRY_MS       = 1000;
+constexpr uint32_t SERIAL_MS          = 1500;
+constexpr uint32_t WAITING_TIMEOUT_MS = 30000; // 30s safety timeout against silent drop
 constexpr size_t MAX_SUBJECTS      = 12;
 constexpr size_t MAX_SUBPROMPTS    = 12;
 constexpr size_t MAX_NAME_LEN      = 24;
@@ -64,10 +65,30 @@ uint32_t lastOledMs = 0;
 uint32_t lastTelemetryMs = 0;
 uint32_t lastSerialMs = 0;
 
+const char* uiModeName(UiScreenMode m) {
+    switch (m) {
+        case UiScreenMode::IDLE:       return "IDLE";
+        case UiScreenMode::RECORDING:  return "REC";
+        case UiScreenMode::WAITING:    return "WAITING";
+        case UiScreenMode::PREVIEW:    return "PREVIEW";
+        case UiScreenMode::FEED:       return "FEED";
+        case UiScreenMode::MENU:       return "MENU";
+        case UiScreenMode::BOSS_BLANK: return "BOSS";
+        default:                       return "?";
+    }
+}
+
+void setScreenMode(UiScreenMode next) {
+    if (screenMode != next) {
+        Serial.printf("[UI] %s -> %s\n", uiModeName(screenMode), uiModeName(next));
+        screenMode = next;
+    }
+}
+
 void enterWaiting(const char* label) {
     snprintf(waitingLabel, sizeof(waitingLabel), "%s", label ? label : "Думаю");
     waitingStartMs = millis();
-    screenMode = UiScreenMode::WAITING;
+    setScreenMode(UiScreenMode::WAITING);
     oled.setPowerSave(false);
     oledDirty = true;
 }
@@ -241,13 +262,18 @@ void startVoiceRecording(bool asSubprompt) {
         transport.sendFrame(proto::PacketType::SUBPROMPT_VOICE_START, p, 2);
     }
     if (audio.startRecording()) {
-        screenMode = UiScreenMode::RECORDING;
+        setScreenMode(UiScreenMode::RECORDING);
         oledDirty = true;
     }
 }
 
 void handleIncomingFrame(const proto::ParsedFrame& frame) {
     const auto type = static_cast<proto::PacketType>(frame.type);
+    Serial.printf("[RX] TYPE=0x%02X SEQ=%u LEN=%u CRC=OK (mode=%s)\n",
+                  static_cast<unsigned>(frame.type),
+                  static_cast<unsigned>(frame.seq),
+                  static_cast<unsigned>(frame.len),
+                  uiModeName(screenMode));
     switch (type) {
         case proto::PacketType::CONFIG_SET: {
             proto::DeviceConfig incoming = deviceCfg;
@@ -283,7 +309,7 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
         case proto::PacketType::DISPLAY_TEXT:
             if (frame.len == 0 || !frame.payload) {
                 feed.clear(0);
-                screenMode = UiScreenMode::IDLE;
+                setScreenMode(UiScreenMode::IDLE);
             } else {
                 char tmp[proto::MAX_PAYLOAD_SIZE + 1];
                 const size_t cpy = (frame.len < proto::MAX_PAYLOAD_SIZE) ? frame.len : proto::MAX_PAYLOAD_SIZE;
@@ -291,16 +317,19 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
                 tmp[cpy] = '\0';
                 feed.setPlainText(tmp);
                 feed.setStreaming(false);
-                screenMode = UiScreenMode::FEED;
+                previewAccepted = false;
+                setScreenMode(UiScreenMode::FEED);
                 oled.setPowerSave(false);
             }
             oledDirty = true;
             break;
 
         case proto::PacketType::PROMPT_PREVIEW:
-            // Ignore stale/duplicate preview packets once user already confirmed or stream started
-            if (previewAccepted || screenMode == UiScreenMode::WAITING || feed.isStreaming()) {
-                Serial.println("[OLED] Ignored stale PROMPT_PREVIEW");
+            // Only ignore duplicate preview if user ALREADY confirmed or answer stream is active.
+            // WAITING ("Распознаю...") MUST accept PROMPT_PREVIEW!
+            if (previewAccepted || feed.isStreaming()) {
+                Serial.printf("[OLED] Ignored duplicate PROMPT_PREVIEW (accepted=%d streaming=%d)\n",
+                              previewAccepted ? 1 : 0, feed.isStreaming() ? 1 : 0);
                 break;
             }
             if (frame.len >= 1 && frame.payload) {
@@ -310,9 +339,10 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
                 if (cpy > 0) memcpy(previewBuf, &frame.payload[1], cpy);
                 previewBuf[cpy] = '\0';
                 previewStartMs = millis();
-                screenMode = UiScreenMode::PREVIEW;
+                setScreenMode(UiScreenMode::PREVIEW);
                 oled.setPowerSave(false);
                 oledDirty = true;
+                Serial.printf("[PREVIEW] auto=%us text=\"%s\"\n", previewAutoSec, previewBuf);
             }
             break;
 
@@ -324,12 +354,7 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
                 feed.setStreaming(true);
                 Serial.printf("[FEED] START id=%lu\n", static_cast<unsigned long>(ansId));
                 // Keep WAITING visible until the very first text/bitmap chunk arrives
-                if (screenMode != UiScreenMode::WAITING) {
-                    enterWaiting("Думаю");
-                } else {
-                    snprintf(waitingLabel, sizeof(waitingLabel), "Думаю");
-                    oledDirty = true;
-                }
+                enterWaiting("Думаю");
             }
             break;
 
@@ -337,7 +362,7 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
             if (frame.len > 4 && frame.payload) {
                 const uint32_t ansId = proto::readU32LE(frame.payload);
                 feed.appendText(ansId, reinterpret_cast<const char*>(&frame.payload[4]), frame.len - 4);
-                screenMode = UiScreenMode::FEED;
+                setScreenMode(UiScreenMode::FEED);
                 oled.setPowerSave(false);
                 oledDirty = true;
             }
@@ -352,7 +377,7 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
                 const uint16_t rleLen = proto::readU16LE(&frame.payload[8]);
                 if (10U + rleLen <= frame.len) {
                     if (feed.appendBitmapRle(ansId, blockIdx, w, h, &frame.payload[10], rleLen)) {
-                        screenMode = UiScreenMode::FEED;
+                        setScreenMode(UiScreenMode::FEED);
                         oled.setPowerSave(false);
                         oledDirty = true;
                     }
@@ -493,6 +518,7 @@ void handleButtonEvents() {
                     const bool wasSubprompt = voiceSubpromptPending;
                     audio.stopRecording(false);
                     voiceSubpromptPending = false;
+                    previewAccepted = false;
                     if (wasSubprompt || deviceCfg.queryMode != static_cast<uint8_t>(proto::QueryMode::TURBO)) {
                         enterWaiting("Распознаю");
                     } else {
@@ -506,8 +532,9 @@ void handleButtonEvents() {
         // Waiting screen cancellation via DOWN
         if (screenMode == UiScreenMode::WAITING) {
             if (ev.button == ButtonId::DOWN && ev.type == ButtonEventType::SHORT_CLICK) {
+                previewAccepted = false;
                 transport.sendFrame(proto::PacketType::AUDIO_CANCEL, nullptr, 0);
-                screenMode = feed.hasContent() ? UiScreenMode::FEED : UiScreenMode::IDLE;
+                setScreenMode(feed.hasContent() ? UiScreenMode::FEED : UiScreenMode::IDLE);
             }
             continue;
         }
@@ -620,6 +647,16 @@ void loop() {
         oledDirty = true;
     }
     prevSubscribed = subNow;
+
+    // Safety timeout on WAITING so screen never spins forever
+    if (screenMode == UiScreenMode::WAITING && (now - waitingStartMs >= WAITING_TIMEOUT_MS)) {
+        Serial.println("[UI] WAITING timeout (30s) -> showing timeout notice");
+        previewAccepted = false;
+        feed.setStreaming(false);
+        feed.setPlainText("Таймаут ответа");
+        setScreenMode(UiScreenMode::FEED);
+        oledDirty = true;
+    }
 
     // Preview auto-send countdown
     uint8_t previewCountdown = 0;

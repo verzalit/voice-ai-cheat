@@ -120,6 +120,19 @@ class BleForegroundService : Service() {
 
     private val txQueue = ArrayDeque<ByteArray>()
     private var txInFlight = false
+    private val txWatchdogRunnable = Runnable {
+        val hadStall: Boolean
+        synchronized(txQueue) {
+            hadStall = txInFlight
+            if (txInFlight) {
+                txInFlight = false
+            }
+        }
+        if (hadStall) {
+            Log.w(DIAG_TAG, "TX WATCHDOG: onCharacteristicWrite timeout (600ms), forcing txInFlight=false")
+            drainTxQueue()
+        }
+    }
 
     private val pcmSamples = ArrayList<Short>(16000 * 10)
     private var currentSampleRate = 16000
@@ -246,6 +259,7 @@ class BleForegroundService : Service() {
                     }
                     updateNotification("Подключено (MTU $negotiatedMtu)")
                     mainHandler.removeCallbacks(rssiPollRunnable)
+        mainHandler.removeCallbacks(txWatchdogRunnable)
                     mainHandler.postDelayed(rssiPollRunnable, 1000)
                 }
                 sendConfigGet()
@@ -284,6 +298,8 @@ class BleForegroundService : Service() {
         }
 
         override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            mainHandler.removeCallbacks(txWatchdogRunnable)
+            Log.d(DIAG_TAG, "onCharacteristicWrite status=$status")
             synchronized(txQueue) { txInFlight = false }
             drainTxQueue()
         }
@@ -327,6 +343,7 @@ class BleForegroundService : Service() {
         userWantsConnection = false
         mainHandler.removeCallbacks(reconnectRunnable)
         mainHandler.removeCallbacks(rssiPollRunnable)
+        mainHandler.removeCallbacks(txWatchdogRunnable)
         stopScanInternal()
         disconnectInternal()
         _uiState.update {
@@ -461,6 +478,7 @@ class BleForegroundService : Service() {
 
     private fun cleanupGatt() {
         mainHandler.removeCallbacks(rssiPollRunnable)
+        mainHandler.removeCallbacks(txWatchdogRunnable)
         val old = gatt
         gatt = null
         rxChar = null
@@ -477,18 +495,28 @@ class BleForegroundService : Service() {
     }
 
     private fun enqueueFrame(type: Byte, payload: ByteArray) {
-        if (gatt == null || rxChar == null) return
+        if (gatt == null || rxChar == null) {
+            Log.w(DIAG_TAG, "TX skip TYPE=0x%02X len=${payload.size} (not connected)".format(type.toInt() and 0xFF))
+            return
+        }
         val maxChunk = (negotiatedMtu - 3).coerceAtLeast(20)
+        val seqUsed: Int
+        val parts: Int
         synchronized(txQueue) {
+            seqUsed = txSeq
             val frame = ProtocolCodec.buildFrame(type, txSeq, payload)
             txSeq = (txSeq + 1) and 0xFFFF
             var offset = 0
+            var count = 0
             while (offset < frame.size) {
                 val end = (offset + maxChunk).coerceAtMost(frame.size)
                 txQueue.addLast(frame.copyOfRange(offset, end))
                 offset = end
+                count++
             }
+            parts = count
         }
+        Log.i(DIAG_TAG, "TX ENQ TYPE=0x%02X SEQ=$seqUsed payload=${payload.size}B parts=$parts".format(type.toInt() and 0xFF))
         drainTxQueue()
     }
 
@@ -496,22 +524,34 @@ class BleForegroundService : Service() {
         val activeGatt = gatt ?: return
         val targetChar = rxChar ?: return
         val chunk: ByteArray
+        val remaining: Int
         synchronized(txQueue) {
             if (txInFlight || txQueue.isEmpty()) return
             chunk = txQueue.removeFirst()
             txInFlight = true
+            remaining = txQueue.size
         }
+        mainHandler.removeCallbacks(txWatchdogRunnable)
+        mainHandler.postDelayed(txWatchdogRunnable, TX_WATCHDOG_MS)
+
+        val statusCode: Int
         val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            activeGatt.writeCharacteristic(targetChar, chunk, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothGatt.GATT_SUCCESS
+            statusCode = activeGatt.writeCharacteristic(targetChar, chunk, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+            statusCode == BluetoothGatt.GATT_SUCCESS
         } else {
             @Suppress("DEPRECATION")
             targetChar.value = chunk
             targetChar.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
             @Suppress("DEPRECATION")
-            activeGatt.writeCharacteristic(targetChar)
+            val ok = activeGatt.writeCharacteristic(targetChar)
+            statusCode = if (ok) BluetoothGatt.GATT_SUCCESS else -1
+            ok
         }
+        Log.d(DIAG_TAG, "writeCharacteristic chunk=${chunk.size}B rem=$remaining started=$started code=$statusCode")
         if (!started) {
+            mainHandler.removeCallbacks(txWatchdogRunnable)
             synchronized(txQueue) { txInFlight = false }
+            mainHandler.postDelayed({ drainTxQueue() }, 30)
         }
     }
 
@@ -709,6 +749,8 @@ class BleForegroundService : Service() {
 
     companion object {
         private const val TAG = "BleForegroundService"
+        private const val DIAG_TAG = "VoiceAICheat"
+        private const val TX_WATCHDOG_MS = 600L
         private const val CHANNEL_ID = "voice_ai_ble_channel"
         private const val NOTIFICATION_ID = 1001
     }

@@ -15,7 +15,7 @@ object ProtocolCodec {
     const val HEADER_SIZE = 7
     const val CRC_SIZE = 2
     const val OVERHEAD_SIZE = HEADER_SIZE + CRC_SIZE
-    const val MAX_PAYLOAD_SIZE = 512
+    const val MAX_PAYLOAD_SIZE = 1500
 
     const val ID_NONE: Int = 0xFFFF
 
@@ -48,6 +48,9 @@ object ProtocolCodec {
     const val QUERY_MODE_VERIFY: Int = 1
     const val QUERY_MODE_VERIFY_AUTO_2S: Int = 2
 
+    const val MIC_SENS_WHISPER: Int = 0
+    const val MIC_SENS_NORMAL: Int = 1
+
     data class Frame(val type: Byte, val seq: Int, val payload: ByteArray)
 
     data class AudioStartPayload(val sampleRate: Int, val codec: Int, val blockSamples: Int)
@@ -66,7 +69,8 @@ object ProtocolCodec {
         val releaseDebounceMs: Int = 90,
         val longPressMs: Int = 550,
         val oledContrast: Int = 180,
-        val queryMode: Int = QUERY_MODE_TURBO
+        val queryMode: Int = QUERY_MODE_TURBO,
+        val micSensitivity: Int = MIC_SENS_WHISPER
     )
 
     data class ContextSelectPayload(val subjectId: Int, val subpromptId: Int)
@@ -110,13 +114,14 @@ object ProtocolCodec {
     }
 
     fun encodeConfigSet(cfg: DeviceConfig): ByteArray {
-        val buf = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN)
+        val buf = ByteBuffer.allocate(10).order(ByteOrder.LITTLE_ENDIAN)
         buf.put(cfg.recordMode.toByte())
         buf.putShort(cfg.pressDebounceMs.toShort())
         buf.putShort(cfg.releaseDebounceMs.toShort())
         buf.putShort(cfg.longPressMs.toShort())
         buf.put(cfg.oledContrast.toByte())
         buf.put(cfg.queryMode.toByte())
+        buf.put(cfg.micSensitivity.toByte())
         return buf.array()
     }
 
@@ -204,6 +209,25 @@ object ProtocolCodec {
         return buf.array()
     }
 
+    fun encodeStreamBitmapRle(
+        answerId: Long,
+        blockIdx: Int,
+        width: Int,
+        height: Int,
+        rleBytes: ByteArray
+    ): ByteArray {
+        val maxRle = MAX_PAYLOAD_SIZE - 10
+        val clipped = if (rleBytes.size > maxRle) rleBytes.copyOf(maxRle) else rleBytes
+        val buf = ByteBuffer.allocate(10 + clipped.size).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(answerId.toInt())
+        buf.putShort((blockIdx and 0xFFFF).toShort())
+        buf.put((width and 0xFF).toByte())
+        buf.put((height and 0xFF).toByte())
+        buf.putShort((clipped.size and 0xFFFF).toShort())
+        buf.put(clipped)
+        return buf.array()
+    }
+
     fun encodeStreamEnd(answerId: Long, ok: Boolean): ByteArray {
         val buf = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN)
         buf.putInt(answerId.toInt())
@@ -237,7 +261,8 @@ object ProtocolCodec {
         val longMs = buf.short.toInt() and 0xFFFF
         val contrast = buf.get().toInt() and 0xFF
         val queryMode = if (payload.size >= 9) (buf.get().toInt() and 0xFF) else QUERY_MODE_TURBO
-        return DeviceConfig(mode, press, release, longMs, contrast, queryMode)
+        val micSens = if (payload.size >= 10) (buf.get().toInt() and 0xFF) else MIC_SENS_WHISPER
+        return DeviceConfig(mode, press, release, longMs, contrast, queryMode, micSens)
     }
 
     fun decodeContextSelect(payload: ByteArray): ContextSelectPayload? {

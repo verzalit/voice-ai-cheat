@@ -55,7 +55,10 @@ class GeminiStreamingClient {
 
     private val baseSystemRule =
         "Ты компактная шпаргалка на OLED-экране 128x64. Отвечай на русском языке максимально кратко, точно и по делу, без воды и вступлений. " +
-            "Ключевые термины, формулы и выводы выделяй **жирным**. Не используй Markdown-таблицы. " +
+            "Ключевые термины и выводы выделяй **жирным**. Не используй Markdown-таблицы. " +
+            "Для формул в точных науках используй LaTeX отдельной строкой (\\frac, \\sqrt, ^{}, _{}, \\begin{cases}...\\end{cases}, \\begin{bmatrix}...\\end{bmatrix}). " +
+            "Для таблицы значений выведи две строки: 'x: -2 | -1 | 0 | 1 | 2' и 'y: 4 | 1 | 0 | 1 | 4'. " +
+            "Для графика функции выведи отдельной строкой: 'PLOT: выражение @ xmin, xmax' (до 2 функций через ';'). " +
             "Если в аудио только тишина, фоновое шипение, клики или неразборчивый шум без осмысленной речи — верни СТРОГО: CMD:SILENCE"
 
     suspend fun streamAnswer(
@@ -89,6 +92,7 @@ class GeminiStreamingClient {
             questionText = questionText,
             wavBytes = wavBytes,
             forceCloseSocket = false,
+            ttftWatchdogMs = if (!backupModel.equals(firstModel, ignoreCase = true)) 9000L else 0L,
             onTtft = onTtft,
             onChunk = onChunk
         )
@@ -102,8 +106,9 @@ class GeminiStreamingClient {
         if (!canFallback) return@withContext firstAttempt
 
         val reasonLabel = when {
-            err is GeminiFriendlyException && err.httpCode != null -> "${err.httpCode}"
-            err?.cause is SocketTimeoutException -> "Таймаут"
+            err.httpCode != null -> "${err.httpCode}"
+            err.shortOledMessage.contains("TTFT", ignoreCase = true) -> "9с TTFT"
+            err.cause is SocketTimeoutException -> "Таймаут"
             else -> "Обрыв"
         }
         onStatus("$reasonLabel → Fallback ($backupModel)...")
@@ -118,6 +123,7 @@ class GeminiStreamingClient {
             questionText = questionText,
             wavBytes = wavBytes,
             forceCloseSocket = true, // Force fresh TCP/TLS socket after VPN drop
+            ttftWatchdogMs = 0L,
             onTtft = onTtft,
             onChunk = onChunk
         )
@@ -133,6 +139,7 @@ class GeminiStreamingClient {
         questionText: String?,
         wavBytes: ByteArray?,
         forceCloseSocket: Boolean,
+        ttftWatchdogMs: Long,
         onTtft: (Long) -> Unit,
         onChunk: (String) -> Unit
     ): Result<StreamResult> {
@@ -188,9 +195,23 @@ class GeminiStreamingClient {
         val startMs = System.currentTimeMillis()
         var emittedAny = false
         var ttftMs = 0L
+        val watchdogTriggered = java.util.concurrent.atomic.AtomicBoolean(false)
+        val call = client.newCall(reqBuilder.build())
+        val watchdogTimer = if (ttftWatchdogMs > 0L) {
+            java.util.Timer(true).apply {
+                schedule(object : java.util.TimerTask() {
+                    override fun run() {
+                        if (!emittedAny) {
+                            watchdogTriggered.set(true)
+                            call.cancel()
+                        }
+                    }
+                }, ttftWatchdogMs)
+            }
+        } else null
 
         return try {
-            client.newCall(reqBuilder.build()).execute().use { response ->
+            call.execute().use { response ->
                 if (!response.isSuccessful) {
                     val rawErr = response.body?.string().orEmpty()
                     return Result.failure(mapHttpError(response.code, rawErr))
@@ -235,6 +256,7 @@ class GeminiStreamingClient {
                     if (toSend.isNotEmpty()) {
                         if (!emittedAny) {
                             emittedAny = true
+                            watchdogTimer?.cancel()
                             ttftMs = System.currentTimeMillis() - startMs
                             onTtft(ttftMs)
                         }
@@ -285,15 +307,19 @@ class GeminiStreamingClient {
                 )
             )
         } catch (e: IOException) {
-            Result.failure(
-                GeminiFriendlyException(
-                    "Обрыв сети / VPN",
-                    retryableWithFallback = !emittedAny,
-                    cause = e
+            if (watchdogTriggered.get()) {
+                Result.failure(
+                    GeminiFriendlyException("TTFT таймаут (>9с)", retryableWithFallback = true, cause = e)
                 )
-            )
+            } else {
+                Result.failure(
+                    GeminiFriendlyException("Обрыв сети / VPN", retryableWithFallback = !emittedAny, cause = e)
+                )
+            }
         } catch (e: Exception) {
             Result.failure(GeminiFriendlyException("Ошибка запроса", cause = e))
+        } finally {
+            watchdogTimer?.cancel()
         }
     }
 

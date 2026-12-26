@@ -24,6 +24,9 @@ public:
     // Drain queued ADPCM chunks and transmit over ITransport (call from main loop)
     void poll();
 
+    void setMicSensitivity(proto::MicSensitivity sens) { sensitivity_ = sens; }
+    proto::MicSensitivity getMicSensitivity() const { return sensitivity_; }
+
     // Live telemetry
     bool isI2sOk() const { return i2sOk_; }
     float getMicRms() const { return currentRms_; }
@@ -42,8 +45,9 @@ private:
     static constexpr float kDcBlockR = 0.969f;      // ~80 Hz high-pass at 16 kHz
     static constexpr float kAgcTargetRms = 4200.0f; // Target ~-18 dBFS for crisp whisper & speech
     static constexpr float kAgcMinGain = 0.5f;
-    static constexpr float kAgcMaxGain = 12.0f;     // Up to +21.5 dB boost for whisper
-    static constexpr float kAgcNoiseFloor = 220.0f; // Above INMP441 self-noise/hiss
+    static constexpr float kAgcMaxGain = 14.0f;     // Up to +23 dB boost for whisper
+    static constexpr float kAgcNoiseFloorWhisper = 110.0f;
+    static constexpr float kAgcNoiseFloorNormal  = 220.0f;
     static constexpr float kAgcSilenceGain = 1.0f;  // Drop gain to 1x in silence (never pump hiss)
 
     static void captureTaskEntry(void* arg);
@@ -63,6 +67,7 @@ private:
     QueueHandle_t chunkQueue_ = nullptr;
     TaskHandle_t captureTask_ = nullptr;
 
+    volatile proto::MicSensitivity sensitivity_ = proto::MicSensitivity::WHISPER;
     // DC-blocker & soft AGC state
     float dcPrevX_ = 0.0f;
     float dcPrevY_ = 0.0f;

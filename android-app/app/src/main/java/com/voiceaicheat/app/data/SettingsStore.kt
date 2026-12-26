@@ -13,6 +13,7 @@ data class AppSettings(
     val sttModel: String = "gemini-3.5-flash-lite",
     val thinkingLevel: String = "LOW", // LOW / MEDIUM / HIGH
     val queryMode: Int = ProtocolCodec.QUERY_MODE_TURBO,
+    val micSensitivity: Int = ProtocolCodec.MIC_SENS_WHISPER,
     val activeSubjectId: Int = 1,
     val activeSubpromptId: Int = ProtocolCodec.ID_NONE
 )
@@ -49,6 +50,7 @@ class SettingsStore(context: Context) {
             sttModel = prefs.getString(KEY_STT_MODEL, "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite",
             thinkingLevel = prefs.getString(KEY_THINKING_LEVEL, "LOW") ?: "LOW",
             queryMode = prefs.getInt(KEY_QUERY_MODE, ProtocolCodec.QUERY_MODE_TURBO),
+            micSensitivity = prefs.getInt(KEY_MIC_SENS, ProtocolCodec.MIC_SENS_WHISPER),
             activeSubjectId = prefs.getInt(KEY_ACTIVE_SUBJECT, 1),
             activeSubpromptId = prefs.getInt(KEY_ACTIVE_SUBPROMPT, ProtocolCodec.ID_NONE)
         )
@@ -62,6 +64,7 @@ class SettingsStore(context: Context) {
             .putString(KEY_STT_MODEL, settings.sttModel.trim().ifEmpty { "gemini-3.5-flash-lite" })
             .putString(KEY_THINKING_LEVEL, settings.thinkingLevel.uppercase())
             .putInt(KEY_QUERY_MODE, settings.queryMode)
+            .putInt(KEY_MIC_SENS, settings.micSensitivity)
             .putInt(KEY_ACTIVE_SUBJECT, settings.activeSubjectId)
             .putInt(KEY_ACTIVE_SUBPROMPT, settings.activeSubpromptId)
             .apply()
@@ -74,6 +77,7 @@ class SettingsStore(context: Context) {
         private const val KEY_STT_MODEL = "stt_model"
         private const val KEY_THINKING_LEVEL = "thinking_level"
         private const val KEY_QUERY_MODE = "query_mode"
+        private const val KEY_MIC_SENS = "mic_sensitivity"
         private const val KEY_ACTIVE_SUBJECT = "active_subject_id"
         private const val KEY_ACTIVE_SUBPROMPT = "active_subprompt_id"
 

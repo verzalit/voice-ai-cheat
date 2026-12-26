@@ -14,7 +14,7 @@ constexpr uint8_t MAGIC_1 = 0x55;
 constexpr size_t HEADER_SIZE = 7;
 constexpr size_t CRC_SIZE = 2;
 constexpr size_t OVERHEAD_SIZE = HEADER_SIZE + CRC_SIZE;
-constexpr size_t MAX_PAYLOAD_SIZE = 512;
+constexpr size_t MAX_PAYLOAD_SIZE = 1500; // Fits RLE 1-bit XBM formulas & plots
 constexpr size_t MAX_FRAME_SIZE = OVERHEAD_SIZE + MAX_PAYLOAD_SIZE;
 
 // Audio defaults
@@ -67,6 +67,11 @@ enum class DeviceState : uint8_t {
     MENU         = 4,
 };
 
+enum class MicSensitivity : uint8_t {
+    WHISPER = 0, // Lower noise floor (~110) for very quiet whisper
+    NORMAL  = 1, // Higher noise floor (~220) for normal speech
+};
+
 struct DeviceConfig {
     uint8_t recordMode = static_cast<uint8_t>(RecordMode::TOGGLE);
     uint16_t pressDebounceMs = 25;
@@ -74,6 +79,7 @@ struct DeviceConfig {
     uint16_t longPressMs = 550;
     uint8_t oledContrast = 180;
     uint8_t queryMode = static_cast<uint8_t>(QueryMode::TURBO);
+    uint8_t micSensitivity = static_cast<uint8_t>(MicSensitivity::WHISPER);
 };
 
 struct ParsedFrame {
@@ -118,7 +124,7 @@ size_t buildFrame(PacketType type, uint16_t seq, const uint8_t* payload, uint16_
 size_t encodeAudioStart(uint32_t sampleRate, uint8_t codec, uint16_t blockSamples, uint8_t out[7]);
 size_t encodeAudioStop(uint32_t totalChunks, uint32_t totalBytes, uint32_t durationMs,
                        uint32_t droppedChunks, bool cancelled, uint8_t out[17]);
-size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[9]);
+size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[10]);
 bool decodeConfigSet(const uint8_t* payload, size_t len, DeviceConfig& outCfg);
 size_t encodeContextSelect(uint16_t subjectId, uint16_t subpromptId, uint8_t out[4]);
 size_t encodeSubpromptVoiceStart(uint16_t subjectId, uint8_t out[2]);

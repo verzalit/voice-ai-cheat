@@ -216,7 +216,10 @@ int16_t AudioStreamer::processSample(int32_t rawWord) {
     agcEnv_ += envCoef * (absVal - agcEnv_);
 
     float desiredGain = kAgcSilenceGain;
-    if (agcEnv_ > kAgcNoiseFloor) {
+    const float noiseFloor = (sensitivity_ == proto::MicSensitivity::WHISPER)
+        ? kAgcNoiseFloorWhisper
+        : kAgcNoiseFloorNormal;
+    if (agcEnv_ > noiseFloor) {
         desiredGain = kAgcTargetRms / agcEnv_;
     }
     if (desiredGain < kAgcMinGain) desiredGain = kAgcMinGain;

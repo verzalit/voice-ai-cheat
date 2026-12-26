@@ -58,14 +58,15 @@ size_t encodeAudioStop(uint32_t totalChunks, uint32_t totalBytes, uint32_t durat
     return 17;
 }
 
-size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[9]) {
+size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[10]) {
     out[0] = cfg.recordMode;
     writeU16LE(&out[1], cfg.pressDebounceMs);
     writeU16LE(&out[3], cfg.releaseDebounceMs);
     writeU16LE(&out[5], cfg.longPressMs);
     out[7] = cfg.oledContrast;
     out[8] = cfg.queryMode;
-    return 9;
+    out[9] = cfg.micSensitivity;
+    return 10;
 }
 
 bool decodeConfigSet(const uint8_t* payload, size_t len, DeviceConfig& outCfg) {
@@ -80,6 +81,11 @@ bool decodeConfigSet(const uint8_t* payload, size_t len, DeviceConfig& outCfg) {
     if (len >= 9) {
         const uint8_t qm = payload[8];
         outCfg.queryMode = (qm <= static_cast<uint8_t>(QueryMode::VERIFY_AUTO_2S)) ? qm : 0;
+    }
+    if (len >= 10) {
+        outCfg.micSensitivity = (payload[9] == static_cast<uint8_t>(MicSensitivity::NORMAL))
+            ? static_cast<uint8_t>(MicSensitivity::NORMAL)
+            : static_cast<uint8_t>(MicSensitivity::WHISPER);
     }
     return true;
 }

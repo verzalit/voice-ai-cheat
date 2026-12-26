@@ -57,12 +57,14 @@ fun SettingsScreen(
     var queryMode by remember { mutableIntStateOf(settings.queryMode) }
 
     var recordMode by remember { mutableIntStateOf(bleState.config.recordMode) }
+    var micSensitivity by remember { mutableIntStateOf(settings.micSensitivity) }
     var releaseDebounce by remember { mutableFloatStateOf(bleState.config.releaseDebounceMs.toFloat().coerceIn(40f, 200f)) }
     var contrast by remember { mutableFloatStateOf(bleState.config.oledContrast.toFloat().coerceIn(10f, 255f)) }
 
     LaunchedEffect(bleState.configSynced, bleState.config) {
         if (bleState.configSynced) {
             recordMode = bleState.config.recordMode
+            micSensitivity = bleState.config.micSensitivity
             releaseDebounce = bleState.config.releaseDebounceMs.toFloat().coerceIn(40f, 200f)
             contrast = bleState.config.oledContrast.toFloat().coerceIn(10f, 255f)
             queryMode = bleState.config.queryMode
@@ -178,7 +180,8 @@ fun SettingsScreen(
                             fallbackModel = fallbackModel,
                             sttModel = sttModel,
                             thinkingLevel = thinkingLevel,
-                            queryMode = queryMode
+                            queryMode = queryMode,
+                            micSensitivity = micSensitivity
                         )
                     )
                 }
@@ -202,6 +205,25 @@ fun SettingsScreen(
                     selected = recordMode == ProtocolCodec.RECORD_MODE_HOLD,
                     accent = GlassColors.Cyan,
                     onClick = { recordMode = ProtocolCodec.RECORD_MODE_HOLD },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Text("Чувствительность микрофона", color = GlassColors.TextSecondary, fontSize = 12.sp)
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GlassChip(
+                    label = "Шёпот",
+                    selected = micSensitivity == ProtocolCodec.MIC_SENS_WHISPER,
+                    accent = GlassColors.Emerald,
+                    onClick = { micSensitivity = ProtocolCodec.MIC_SENS_WHISPER },
+                    modifier = Modifier.weight(1f)
+                )
+                GlassChip(
+                    label = "Обычный",
+                    selected = micSensitivity == ProtocolCodec.MIC_SENS_NORMAL,
+                    accent = GlassColors.Emerald,
+                    onClick = { micSensitivity = ProtocolCodec.MIC_SENS_NORMAL },
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -231,7 +253,8 @@ fun SettingsScreen(
                         recordMode = recordMode,
                         releaseDebounceMs = releaseDebounce.roundToInt(),
                         oledContrast = contrast.roundToInt(),
-                        queryMode = queryMode
+                        queryMode = queryMode,
+                        micSensitivity = micSensitivity
                     )
                     onApplyBoardConfig(cfg)
                 }

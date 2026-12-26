@@ -11,129 +11,263 @@ size_t utf8CharLen(const char* p) {
     if ((c & 0xF8) == 0xF0) return 4;
     return 1;
 }
+
+void* allocPool(size_t bytes, bool& usedPsram) {
+    void* p = ps_malloc(bytes);
+    if (p) {
+        usedPsram = true;
+        return p;
+    }
+    return malloc(bytes);
+}
 } // namespace
 
-FeedViewer::FeedViewer() {
+FeedViewer::FeedViewer() = default;
+
+FeedViewer::~FeedViewer() {
+    free(rawText_);
+    free(spanText_);
+    free(bmpPool_);
+    free(entries_);
+    free(lines_);
+    free(spans_);
+}
+
+bool FeedViewer::begin() {
+    if (initialized_) return true;
+    bool psramHit = false;
+    rawText_  = static_cast<char*>(allocPool(RAW_TEXT_POOL_SIZE, psramHit));
+    spanText_ = static_cast<char*>(allocPool(SPAN_TEXT_POOL_SIZE, psramHit));
+    bmpPool_  = static_cast<uint8_t*>(allocPool(BMP_POOL_SIZE, psramHit));
+    entries_  = static_cast<FeedEntry*>(allocPool(sizeof(FeedEntry) * MAX_ENTRIES, psramHit));
+    lines_    = static_cast<FeedLine*>(allocPool(sizeof(FeedLine) * MAX_LINES, psramHit));
+    spans_    = static_cast<FeedSpan*>(allocPool(sizeof(FeedSpan) * MAX_SPANS, psramHit));
+    usingPsram_ = psramHit;
+
+    if (!rawText_ || !spanText_ || !bmpPool_ || !entries_ || !lines_ || !spans_) {
+        Serial.println("[FEED] Pool allocation FAILED");
+        return false;
+    }
+    initialized_ = true;
     clear(0);
+    Serial.printf("[FEED] Pool ready in %s (~%lu KB)\n",
+                  usingPsram_ ? "PSRAM" : "SRAM",
+                  static_cast<unsigned long>((RAW_TEXT_POOL_SIZE + SPAN_TEXT_POOL_SIZE + BMP_POOL_SIZE +
+                                              sizeof(FeedEntry) * MAX_ENTRIES +
+                                              sizeof(FeedLine) * MAX_LINES +
+                                              sizeof(FeedSpan) * MAX_SPANS) / 1024));
+    return true;
 }
 
 void FeedViewer::clear(uint32_t answerId) {
     answerId_ = answerId;
-    textBuf_[0] = '\0';
-    textLen_ = 0;
-    blockCount_ = 0;
+    rawTextLen_ = 0;
+    spanTextLen_ = 0;
+    bmpPoolLen_ = 0;
+    entryCount_ = 0;
+    lineCount_ = 0;
+    spanCount_ = 0;
     targetScrollY_ = 0;
     currentScrollY_ = 0;
     dirtyLayout_ = true;
 }
 
 void FeedViewer::appendText(uint32_t answerId, const char* utf8, size_t len) {
-    if (utf8 == nullptr || len == 0) return;
-    if (answerId != 0 && answerId != answerId_) {
+    if (!initialized_ || utf8 == nullptr || len == 0) return;
+
+    // Ignore stale packets from an older answer — NEVER wipe current answer!
+    if (answerId != 0 && answerId_ != 0 && answerId < answerId_) {
+        Serial.printf("[FEED] Ignored stale text chunk id=%lu < active=%lu\n",
+                      static_cast<unsigned long>(answerId),
+                      static_cast<unsigned long>(answerId_));
+        return;
+    }
+    if (answerId != 0 && answerId_ == 0) {
+        answerId_ = answerId;
+    } else if (answerId > answerId_) {
         clear(answerId);
     }
-    const size_t avail = (textLen_ < MAX_TEXT_BYTES) ? (MAX_TEXT_BYTES - textLen_) : 0;
-    if (avail == 0) return;
 
+    const size_t avail = (rawTextLen_ < RAW_TEXT_POOL_SIZE) ? (RAW_TEXT_POOL_SIZE - rawTextLen_) : 0;
+    if (avail == 0) return;
     const size_t copyLen = (len < avail) ? len : avail;
-    memcpy(&textBuf_[textLen_], utf8, copyLen);
-    textLen_ += copyLen;
-    textBuf_[textLen_] = '\0';
+    const uint32_t startOff = static_cast<uint32_t>(rawTextLen_);
+    memcpy(&rawText_[rawTextLen_], utf8, copyLen);
+    rawTextLen_ += copyLen;
+
+    // Coalesce with previous entry if it is TEXT_SEG (preserves inline text & bold across chunks!)
+    if (entryCount_ > 0 && entries_[entryCount_ - 1].type == FeedItemType::TEXT_SEG) {
+        entries_[entryCount_ - 1].textLen += static_cast<uint32_t>(copyLen);
+    } else if (entryCount_ < MAX_ENTRIES) {
+        FeedEntry& e = entries_[entryCount_++];
+        e.type = FeedItemType::TEXT_SEG;
+        e.textOffset = startOff;
+        e.textLen = static_cast<uint32_t>(copyLen);
+    }
+
     dirtyLayout_ = true;
 }
 
 void FeedViewer::setPlainText(const char* utf8) {
     clear(0);
     if (utf8 == nullptr) return;
-    const size_t len = strlen(utf8);
-    appendText(0, utf8, len);
+    appendText(0, utf8, strlen(utf8));
 }
 
-void FeedViewer::pushSpan(FeedBlock& blk, const char* str, size_t len, bool bold) {
-    if (len == 0) return;
-    if (blk.spanCount > 0 && blk.spans[blk.spanCount - 1].bold == bold) {
-        FeedTextSpan& last = blk.spans[blk.spanCount - 1];
-        const size_t cur = strlen(last.text);
-        if (cur + len < sizeof(last.text)) {
-            memcpy(&last.text[cur], str, len);
-            last.text[cur + len] = '\0';
+size_t FeedViewer::decodePackBits(const uint8_t* src, size_t srcLen, uint8_t* dst, size_t dstCap) {
+    size_t si = 0;
+    size_t di = 0;
+    while (si < srcLen && di < dstCap) {
+        const uint8_t ctrl = src[si++];
+        if (ctrl & 0x80) {
+            const size_t run = static_cast<size_t>(ctrl & 0x7F) + 1;
+            if (si >= srcLen) break;
+            const uint8_t val = src[si++];
+            const size_t count = (di + run <= dstCap) ? run : (dstCap - di);
+            memset(&dst[di], val, count);
+            di += count;
+        } else {
+            const size_t lit = static_cast<size_t>(ctrl) + 1;
+            const size_t count = (si + lit <= srcLen) ? lit : (srcLen - si);
+            const size_t clamped = (di + count <= dstCap) ? count : (dstCap - di);
+            if (clamped > 0) memcpy(&dst[di], &src[si], clamped);
+            si += count;
+            di += clamped;
+        }
+    }
+    return di;
+}
+
+bool FeedViewer::appendBitmapRle(uint32_t answerId, uint16_t blockIdx, uint8_t width, uint8_t height,
+                                 const uint8_t* rleData, size_t rleLen) {
+    if (!initialized_ || !rleData || rleLen == 0) return false;
+    if (width == 0 || height == 0 || width > 124 || height > 64) return false;
+    if (entryCount_ >= MAX_ENTRIES) return false;
+
+    if (answerId != 0 && answerId_ != 0 && answerId < answerId_) return false;
+    if (answerId > answerId_) clear(answerId);
+
+    const size_t rowBytes = (static_cast<size_t>(width) + 7) / 8;
+    const size_t expectedBytes = rowBytes * static_cast<size_t>(height);
+    if (bmpPoolLen_ + expectedBytes > BMP_POOL_SIZE) {
+        Serial.println("[FEED] BMP pool full");
+        return false;
+    }
+
+    uint8_t* dst = &bmpPool_[bmpPoolLen_];
+    const size_t decoded = decodePackBits(rleData, rleLen, dst, expectedBytes);
+    if (decoded == 0) return false;
+    if (decoded < expectedBytes) {
+        memset(&dst[decoded], 0, expectedBytes - decoded);
+    }
+
+    FeedEntry& e = entries_[entryCount_++];
+    e.type = FeedItemType::BITMAP_XBM;
+    e.bmpWidth = width;
+    e.bmpHeight = height;
+    e.bmpOffset = static_cast<uint32_t>(bmpPoolLen_);
+    e.bmpLen = static_cast<uint32_t>(expectedBytes);
+    bmpPoolLen_ += expectedBytes;
+    dirtyLayout_ = true;
+
+    Serial.printf("[FEED] BMP id=%lu idx=%u %ux%u rle=%uB->%uB\n",
+                  static_cast<unsigned long>(answerId),
+                  blockIdx, width, height,
+                  static_cast<unsigned>(rleLen),
+                  static_cast<unsigned>(expectedBytes));
+    return true;
+}
+
+void FeedViewer::pushSpan(FeedLine& line, const char* str, size_t len, bool bold) {
+    if (len == 0 || spanCount_ >= MAX_SPANS) return;
+
+    // Coalesce with previous span if same bold flag and contiguous in spanText_
+    if (line.spanCount > 0) {
+        FeedSpan& last = spans_[line.spanStart + line.spanCount - 1];
+        if (last.bold == bold &&
+            (last.textOffset + last.textLen == spanTextLen_) &&
+            (spanTextLen_ + len <= SPAN_TEXT_POOL_SIZE)) {
+            memcpy(&spanText_[spanTextLen_], str, len);
+            spanTextLen_ += len;
+            last.textLen += static_cast<uint16_t>(len);
             return;
         }
     }
-    if (blk.spanCount >= 4) return;
-    FeedTextSpan& s = blk.spans[blk.spanCount++];
-    const size_t cpy = (len < sizeof(s.text) - 1) ? len : (sizeof(s.text) - 1);
-    memcpy(s.text, str, cpy);
-    s.text[cpy] = '\0';
-    s.bold = bold;
+
+    if (spanTextLen_ + len > SPAN_TEXT_POOL_SIZE) return;
+    FeedSpan& sp = spans_[spanCount_++];
+    sp.textOffset = static_cast<uint32_t>(spanTextLen_);
+    sp.textLen = static_cast<uint16_t>(len);
+    sp.bold = bold;
+    memcpy(&spanText_[spanTextLen_], str, len);
+    spanTextLen_ += len;
+    line.spanCount++;
 }
 
-void FeedViewer::rebuildLines(U8G2& u8g2) {
-    u8g2.setFont(u8g2_font_6x12_t_cyrillic);
-    blockCount_ = 0;
+void FeedViewer::layoutTextEntry(U8G2& u8g2, const FeedEntry& e) {
+    const char* p = &rawText_[e.textOffset];
+    const char* end = p + e.textLen;
 
-    if (textLen_ == 0) {
-        dirtyLayout_ = false;
-        return;
-    }
-
-    FeedBlock cur;
-    cur.type = FeedBlockType::TEXT_LINE;
+    FeedLine cur;
+    cur.type = 0;
     cur.heightPx = LINE_HEIGHT;
+    cur.spanStart = static_cast<uint16_t>(spanCount_);
     cur.spanCount = 0;
     int curX = 0;
     bool inBold = false;
 
-    char wordBuf[64];
+    char wordBuf[128];
     size_t wordLen = 0;
     bool wordBold = false;
 
     auto flushLine = [&]() {
-        if (blockCount_ < MAX_BLOCKS) {
-            blocks_[blockCount_++] = cur;
+        if (lineCount_ < MAX_LINES) {
+            lines_[lineCount_++] = cur;
         }
-        cur = FeedBlock();
-        cur.type = FeedBlockType::TEXT_LINE;
+        cur = FeedLine();
+        cur.type = 0;
         cur.heightPx = LINE_HEIGHT;
+        cur.spanStart = static_cast<uint16_t>(spanCount_);
         cur.spanCount = 0;
         curX = 0;
     };
 
+    auto measureStr = [&](const char* s, size_t n, bool bold) -> int {
+        char tmp[132];
+        const size_t c = (n < sizeof(tmp) - 1) ? n : (sizeof(tmp) - 1);
+        memcpy(tmp, s, c);
+        tmp[c] = '\0';
+        return u8g2.getUTF8Width(tmp) + (bold ? 1 : 0);
+    };
+
     auto flushWord = [&]() {
         if (wordLen == 0) return;
-        wordBuf[wordLen] = '\0';
-        const int w = u8g2.getUTF8Width(wordBuf) + (wordBold ? 1 : 0);
-
+        const int w = measureStr(wordBuf, wordLen, wordBold);
         if (curX > 0 && curX + w > CONTENT_W) {
             flushLine();
         }
-
         if (w <= CONTENT_W) {
             pushSpan(cur, wordBuf, wordLen, wordBold);
             curX += w;
         } else {
-            // Word wider than line -> break by UTF-8 character
             size_t i = 0;
             while (i < wordLen) {
                 const size_t clen = utf8CharLen(&wordBuf[i]);
-                char ch[8] = {};
-                memcpy(ch, &wordBuf[i], clen);
-                const int cw = u8g2.getUTF8Width(ch) + (wordBold ? 1 : 0);
+                const size_t step = (i + clen <= wordLen) ? clen : (wordLen - i);
+                const int cw = measureStr(&wordBuf[i], step, wordBold);
                 if (curX > 0 && curX + cw > CONTENT_W) {
                     flushLine();
                 }
-                pushSpan(cur, ch, clen, wordBold);
+                pushSpan(cur, &wordBuf[i], step, wordBold);
                 curX += cw;
-                i += clen;
+                i += step;
             }
         }
         wordLen = 0;
     };
 
-    const char* p = textBuf_;
-    while (*p != '\0' && blockCount_ < MAX_BLOCKS) {
-        // Toggle bold on **
-        if (p[0] == '*' && p[1] == '*') {
+    while (p < end && lineCount_ < MAX_LINES) {
+        if ((p + 1 < end) && p[0] == '*' && p[1] == '*') {
             flushWord();
             inBold = !inBold;
             wordBold = inBold;
@@ -165,20 +299,44 @@ void FeedViewer::rebuildLines(U8G2& u8g2) {
             wordBold = inBold;
         }
         const size_t clen = utf8CharLen(p);
-        if (wordLen + clen < sizeof(wordBuf) - 1) {
-            memcpy(&wordBuf[wordLen], p, clen);
-            wordLen += clen;
-            p += clen;
+        const size_t step = (p + clen <= end) ? clen : static_cast<size_t>(end - p);
+        if (wordLen + step < sizeof(wordBuf) - 1) {
+            memcpy(&wordBuf[wordLen], p, step);
+            wordLen += step;
+            p += step;
         } else {
             flushWord();
         }
     }
 
     flushWord();
-    if (cur.spanCount > 0 && blockCount_ < MAX_BLOCKS) {
-        blocks_[blockCount_++] = cur;
+    if (cur.spanCount > 0 && lineCount_ < MAX_LINES) {
+        lines_[lineCount_++] = cur;
+    }
+}
+
+void FeedViewer::rebuildLayout(U8G2& u8g2) {
+    u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+    lineCount_ = 0;
+    spanCount_ = 0;
+    spanTextLen_ = 0;
+
+    for (size_t i = 0; i < entryCount_ && lineCount_ < MAX_LINES; ++i) {
+        const FeedEntry& e = entries_[i];
+        if (e.type == FeedItemType::TEXT_SEG) {
+            layoutTextEntry(u8g2, e);
+        } else {
+            FeedLine l;
+            l.type = 1;
+            l.heightPx = static_cast<uint8_t>(e.bmpHeight + BMP_PAD_Y);
+            l.bmpWidth = e.bmpWidth;
+            l.bmpHeight = e.bmpHeight;
+            l.bmpOffset = e.bmpOffset;
+            lines_[lineCount_++] = l;
+        }
     }
 
+    // Clamp scroll WITHOUT ever jumping away from top during streaming
     const int maxY = maxScrollY();
     if (targetScrollY_ > maxY) targetScrollY_ = maxY;
     if (currentScrollY_ > maxY) currentScrollY_ = maxY;
@@ -187,8 +345,8 @@ void FeedViewer::rebuildLines(U8G2& u8g2) {
 
 int FeedViewer::totalContentHeight() const {
     int total = 0;
-    for (size_t i = 0; i < blockCount_; ++i) {
-        total += blocks_[i].heightPx;
+    for (size_t i = 0; i < lineCount_; ++i) {
+        total += lines_[i].heightPx;
     }
     return total;
 }
@@ -198,8 +356,8 @@ int FeedViewer::maxScrollY() const {
     return (total > SCREEN_H) ? (total - SCREEN_H) : 0;
 }
 
-void FeedViewer::scrollLines(int deltaLines) {
-    targetScrollY_ += deltaLines * LINE_HEIGHT;
+void FeedViewer::scrollPixels(int deltaPx) {
+    targetScrollY_ += deltaPx;
     if (targetScrollY_ < 0) targetScrollY_ = 0;
     const int maxY = maxScrollY();
     if (targetScrollY_ > maxY) targetScrollY_ = maxY;
@@ -220,38 +378,62 @@ bool FeedViewer::tickAnimation() {
 }
 
 void FeedViewer::render(U8G2& u8g2) {
+    if (!initialized_) return;
     if (dirtyLayout_) {
-        rebuildLines(u8g2);
+        rebuildLayout(u8g2);
     }
 
     u8g2.setFont(u8g2_font_6x12_t_cyrillic);
     u8g2.setDrawColor(1);
 
+    // Explicit clip window keeps scrolled bitmaps & text clean inside 0..123 x 0..63
+    u8g2.setClipWindow(0, 0, CONTENT_W, SCREEN_H);
+
     int y = -currentScrollY_;
-    for (size_t i = 0; i < blockCount_; ++i) {
-        const FeedBlock& blk = blocks_[i];
-        if (y + blk.heightPx >= 0 && y < SCREEN_H) {
-            if (blk.type == FeedBlockType::TEXT_LINE) {
+    char spanBuf[192];
+    for (size_t i = 0; i < lineCount_; ++i) {
+        const FeedLine& l = lines_[i];
+        if (y + l.heightPx > 0 && y < SCREEN_H) {
+            if (l.type == 0) {
                 int x = 1;
-                const int baseline = y + LINE_HEIGHT - 1;
-                for (uint8_t s = 0; s < blk.spanCount; ++s) {
-                    const FeedTextSpan& sp = blk.spans[s];
-                    u8g2.drawUTF8(x, baseline, sp.text);
-                    if (sp.bold) {
-                        u8g2.drawUTF8(x + 1, baseline, sp.text);
-                        x += u8g2.getUTF8Width(sp.text) + 1;
-                    } else {
-                        x += u8g2.getUTF8Width(sp.text);
+                const int baseline = y + LINE_HEIGHT - 2;
+                for (uint8_t s = 0; s < l.spanCount; ++s) {
+                    const FeedSpan& sp = spans_[l.spanStart + s];
+                    size_t off = 0;
+                    while (off < sp.textLen) {
+                        size_t chunk = sp.textLen - off;
+                        if (chunk >= sizeof(spanBuf)) chunk = sizeof(spanBuf) - 1;
+                        // Avoid splitting UTF-8 codepoint across temporary draw buffer
+                        while (chunk < (sp.textLen - off) &&
+                               chunk > 1 &&
+                               ((static_cast<uint8_t>(spanText_[sp.textOffset + off + chunk]) & 0xC0) == 0x80)) {
+                            chunk--;
+                        }
+                        memcpy(spanBuf, &spanText_[sp.textOffset + off], chunk);
+                        spanBuf[chunk] = '\0';
+                        u8g2.drawUTF8(x, baseline, spanBuf);
+                        if (sp.bold) {
+                            u8g2.drawUTF8(x + 1, baseline, spanBuf);
+                            x += u8g2.getUTF8Width(spanBuf) + 1;
+                        } else {
+                            x += u8g2.getUTF8Width(spanBuf);
+                        }
+                        off += chunk;
                     }
                 }
+            } else {
+                const int xCentered = (CONTENT_W - static_cast<int>(l.bmpWidth)) / 2;
+                const uint8_t* ptr = &bmpPool_[l.bmpOffset];
+                u8g2.drawXBM(xCentered > 0 ? xCentered : 0, y + 1, l.bmpWidth, l.bmpHeight, ptr);
             }
-            // Stage 2.2: FeedBlockType::BITMAP_RLE renderer attaches here
         }
-        y += blk.heightPx;
-        if (y > SCREEN_H) break;
+        y += l.heightPx;
+        if (y >= SCREEN_H) break;
     }
 
-    // 2px vertical scrollbar on the right edge (full 64px height)
+    u8g2.setMaxClipWindow();
+
+    // 2px vertical scrollbar on right edge across full 64px height
     const int totalH = totalContentHeight();
     if (totalH > SCREEN_H) {
         const int trackX = SCREEN_W - 2;

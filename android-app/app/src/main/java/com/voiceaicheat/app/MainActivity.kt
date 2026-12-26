@@ -42,10 +42,12 @@ import com.voiceaicheat.app.data.SubjectWithSubprompts
 import com.voiceaicheat.app.data.SubpromptEntity
 import com.voiceaicheat.app.gemini.GeminiStreamingClient
 import com.voiceaicheat.app.protocol.ProtocolCodec
+import com.voiceaicheat.app.render.HybridStreamDispatcher
 import com.voiceaicheat.app.ui.components.AmoledGlassBackdrop
 import com.voiceaicheat.app.ui.components.FloatingGlassNavBar
 import com.voiceaicheat.app.ui.components.GlassNavItem
 import com.voiceaicheat.app.ui.screens.HomeScreen
+import com.voiceaicheat.app.ui.screens.HybridFeedItem
 import com.voiceaicheat.app.ui.screens.SettingsScreen
 import com.voiceaicheat.app.ui.screens.SubjectsScreen
 import com.voiceaicheat.app.ui.theme.VoiceAiGlassTheme
@@ -69,8 +71,9 @@ class MainActivity : ComponentActivity() {
     private val subjectsFlow = MutableStateFlow<List<SubjectWithSubprompts>>(emptyList())
     private var queryStatus by mutableStateOf("")
     private var lastTtftMs by mutableStateOf<Long?>(null)
+    private var lastModelUsed by mutableStateOf("")
     private var lastQuestion by mutableStateOf("")
-    private var streamedAnswer by mutableStateOf("")
+    private var feedItems by mutableStateOf<List<HybridFeedItem>>(emptyList())
     private var dictatingSubjectId by mutableStateOf<Int?>(null)
     private var currentTab by mutableIntStateOf(0)
 
@@ -161,9 +164,9 @@ class MainActivity : ComponentActivity() {
                                 activeSubjectId = appSettings.activeSubjectId,
                                 activeSubpromptId = appSettings.activeSubpromptId,
                                 queryStatus = queryStatus,
-                                lastTtftMs = lastTtftMs,
+                                modelBadge = formatModelBadge(lastModelUsed, lastTtftMs),
                                 lastQuestion = lastQuestion,
-                                streamedAnswer = streamedAnswer,
+                                feedItems = feedItems,
                                 onRequestPermissions = { requestRequiredPermissions() },
                                 onConnect = {
                                     if (!serviceBound) startAndBindBleService()
@@ -269,11 +272,14 @@ class MainActivity : ComponentActivity() {
             }
 
             is BleDeviceEvent.AudioRecorded -> {
-                // Pre-flight silence gate: skip Gemini API if clip is too short or silent
-                if (ev.stats.durationMs < 500L || ev.stats.rms < 180.0) {
+                // Dynamic silence gate tuned by Whisper vs Normal sensitivity
+                val isWhisper = (appSettings.micSensitivity == ProtocolCodec.MIC_SENS_WHISPER)
+                val minDurMs = if (isWhisper) 350L else 500L
+                val minRms = if (isWhisper) 65.0 else 180.0
+                if (ev.stats.durationMs < minDurMs || ev.stats.rms < minRms) {
                     val msg = "Тишина / Не расслышал"
                     queryStatus = "$msg (${ev.stats.durationMs}мс, RMS=${ev.stats.rms.toInt()})"
-                    streamedAnswer = ""
+                    feedItems = emptyList()
                     bleServiceState.value?.sendDisplayText(msg)
                     return
                 }
@@ -337,16 +343,55 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun appendFeedText(chunk: String) {
+        val current = feedItems.toMutableList()
+        if (current.isNotEmpty() && current.last() is HybridFeedItem.TextBlock) {
+            val prev = current.removeAt(current.lastIndex) as HybridFeedItem.TextBlock
+            current.add(HybridFeedItem.TextBlock(prev.text + chunk))
+        } else {
+            current.add(HybridFeedItem.TextBlock(chunk))
+        }
+        feedItems = current
+    }
+
+    private fun formatModelBadge(model: String, ttftMs: Long?): String {
+        if (model.isBlank() && ttftMs == null) return ""
+        val shortName = when {
+            model.contains("flash-lite", ignoreCase = true) -> "flash-lite"
+            model.contains("hydrogen", ignoreCase = true) -> "hydrogen"
+            model.contains("helium", ignoreCase = true) -> "helium"
+            else -> model.removePrefix("gemini-").take(14)
+        }
+        val t = ttftMs?.let { "${"%.1f".format(it / 1000.0)}с" }.orEmpty()
+        return listOf(shortName, t).filter { it.isNotBlank() }.joinToString(" · ")
+    }
+
     private fun runStreamQuery(questionText: String?, wavBytes: ByteArray?) {
         val (subjName, subjPrompt, spInstr) = activeContextInfo()
         val ansId = answerSeq++
         if (!questionText.isNullOrBlank()) lastQuestion = questionText
         else lastQuestion = "[Голосовой вопрос]"
 
-        streamedAnswer = ""
+        feedItems = emptyList()
         lastTtftMs = null
+        lastModelUsed = ""
         queryStatus = "Gemini думает..."
         bleServiceState.value?.sendStreamStart(ansId)
+
+        var bitmapIdx = 0
+        val dispatcher = HybridStreamDispatcher(
+            onText = { txt ->
+                runOnUiThread { appendFeedText(txt) }
+                bleServiceState.value?.sendStreamTextChunk(ansId, txt)
+            },
+            onBitmap = { bmp, enc, label ->
+                val idx = bitmapIdx++
+                runOnUiThread {
+                    feedItems = feedItems + HybridFeedItem.BitmapBlock(bmp, label, enc.rleBytes.size)
+                }
+                bleServiceState.value?.sendStreamBitmapRle(ansId, idx, enc.width, enc.height, enc.rleBytes)
+            }
+        )
 
         lifecycleScope.launch {
             val res = gemini.streamAnswer(
@@ -361,27 +406,26 @@ class MainActivity : ComponentActivity() {
                 wavBytes = wavBytes,
                 onStatus = { st -> runOnUiThread { queryStatus = st } },
                 onTtft = { ms -> runOnUiThread { lastTtftMs = ms } },
-                onChunk = { chunk ->
-                    runOnUiThread { streamedAnswer += chunk }
-                    bleServiceState.value?.sendStreamTextChunk(ansId, chunk)
-                }
+                onChunk = { chunk -> dispatcher.feedDelta(chunk) }
             )
             res.onSuccess { sr ->
                 if (sr.isSilence) {
                     runOnUiThread {
-                        streamedAnswer = "Не расслышал"
+                        feedItems = listOf(HybridFeedItem.TextBlock("Не расслышал"))
                         queryStatus = "Тишина / CMD:SILENCE"
                     }
                     bleServiceState.value?.sendDisplayText("Не расслышал")
                 } else {
+                    dispatcher.finish()
+                    runOnUiThread { lastModelUsed = sr.modelUsed }
                     bleServiceState.value?.sendStreamEnd(ansId, ok = true)
-                    queryStatus = "Готово (${sr.modelUsed})"
+                    queryStatus = "Готово"
                 }
             }.onFailure { err ->
                 // Never send raw JSON or concatenate onto previous answer
                 val shortErr = err.message ?: "Обрыв сети / VPN"
                 runOnUiThread {
-                    streamedAnswer = shortErr
+                    feedItems = listOf(HybridFeedItem.TextBlock(shortErr))
                     queryStatus = shortErr
                 }
                 val errId = answerSeq++

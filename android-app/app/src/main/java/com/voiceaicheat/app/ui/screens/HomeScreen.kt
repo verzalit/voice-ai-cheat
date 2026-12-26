@@ -1,6 +1,10 @@
 package com.voiceaicheat.app.ui.screens
 
+import android.graphics.Bitmap
 import android.media.MediaPlayer
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -12,7 +16,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -25,6 +31,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -40,6 +51,11 @@ import com.voiceaicheat.app.ui.components.GlassChip
 import com.voiceaicheat.app.ui.components.GlassOutlineButton
 import com.voiceaicheat.app.ui.theme.GlassColors
 
+sealed class HybridFeedItem {
+    data class TextBlock(val text: String) : HybridFeedItem()
+    data class BitmapBlock(val bitmap: Bitmap, val label: String, val rleBytes: Int) : HybridFeedItem()
+}
+
 @Composable
 fun HomeScreen(
     bleState: BleUiState,
@@ -48,9 +64,9 @@ fun HomeScreen(
     activeSubjectId: Int,
     activeSubpromptId: Int,
     queryStatus: String,
-    lastTtftMs: Long?,
+    modelBadge: String,
     lastQuestion: String,
-    streamedAnswer: String,
+    feedItems: List<HybridFeedItem>,
     onRequestPermissions: () -> Unit,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
@@ -99,11 +115,7 @@ fun HomeScreen(
                     style = MaterialTheme.typography.bodySmall
                 )
                 Spacer(Modifier.height(10.dp))
-                GlassOutlineButton(
-                    text = "Выдать разрешения",
-                    accent = GlassColors.Coral,
-                    onClick = onRequestPermissions
-                )
+                GlassOutlineButton(text = "Выдать разрешения", accent = GlassColors.Coral, onClick = onRequestPermissions)
             }
         }
 
@@ -128,11 +140,9 @@ fun HomeScreen(
                 color = GlassColors.TextSecondary,
                 fontSize = 12.sp
             )
-            if (queryStatus.isNotBlank() || lastTtftMs != null) {
+            if (queryStatus.isNotBlank()) {
                 Spacer(Modifier.height(6.dp))
-                val ttftPart = lastTtftMs?.let { "TTFT: ${"%.1f".format(it / 1000.0)} с" }.orEmpty()
-                val statusLine = listOf(queryStatus, ttftPart).filter { it.isNotBlank() }.joinToString("  ·  ")
-                Text(statusLine, color = GlassColors.Cyan, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Text(queryStatus, color = GlassColors.Cyan, fontSize = 12.sp, fontWeight = FontWeight.Medium)
             }
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -192,28 +202,75 @@ fun HomeScreen(
             }
         }
 
-        // 3) Live dialog feed + quick text question + replay button
+        // 3) Hybrid OLED Feed preview (text + 2x crisp 1-bit formulas/plots)
         GlassCard(contentPadding = PaddingValues(16.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("Лента ответа", color = GlassColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                Text(
-                    if (bleState.isRecording) "REC ${bleState.recChunks} ч." else "${"%.1f".format(bleState.recDurationMs / 1000.0)} с",
-                    color = if (bleState.isRecording) GlassColors.Coral else GlassColors.TextMuted,
-                    fontSize = 12.sp
-                )
+                if (modelBadge.isNotBlank()) {
+                    Text(
+                        modelBadge,
+                        color = GlassColors.Emerald,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
+            Spacer(Modifier.height(4.dp))
+            val rmsInfo = bleState.lastRecordedRms?.let { " · RMS ${it.toInt()}" }.orEmpty()
+            Text(
+                if (bleState.isRecording) "REC ${bleState.recChunks} ч."
+                else "Последнее аудио: ${"%.1f".format(bleState.recDurationMs / 1000.0)} с$rmsInfo",
+                color = if (bleState.isRecording) GlassColors.Coral else GlassColors.TextMuted,
+                fontSize = 11.sp
+            )
             Spacer(Modifier.height(8.dp))
+
             if (lastQuestion.isNotBlank()) {
                 Text("Вопрос: $lastQuestion", color = GlassColors.Cyan, fontSize = 13.sp)
                 Spacer(Modifier.height(6.dp))
             }
-            if (streamedAnswer.isNotBlank()) {
-                Text(
-                    text = renderBoldMarkup(streamedAnswer),
-                    color = GlassColors.TextPrimary,
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp
-                )
+
+            if (feedItems.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    feedItems.forEach { item ->
+                        when (item) {
+                            is HybridFeedItem.TextBlock -> {
+                                if (item.text.isNotEmpty()) {
+                                    Text(
+                                        text = renderBoldMarkup(item.text),
+                                        color = GlassColors.TextPrimary,
+                                        fontSize = 14.sp,
+                                        lineHeight = 20.sp
+                                    )
+                                }
+                            }
+                            is HybridFeedItem.BitmapBlock -> {
+                                Column(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color.Black)
+                                        .border(1.dp, GlassColors.HighlightMid, RoundedCornerShape(8.dp))
+                                        .padding(6.dp)
+                                ) {
+                                    Image(
+                                        bitmap = item.bitmap.asImageBitmap(),
+                                        contentDescription = item.label,
+                                        filterQuality = FilterQuality.None, // Exact 1:1 OLED pixel crispness
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .width((item.bitmap.width * 2).dp)
+                                            .height((item.bitmap.height * 2).dp)
+                                    )
+                                    Text(
+                                        "OLED ${item.bitmap.width}×${item.bitmap.height} · RLE ${item.rleBytes} Б",
+                                        color = GlassColors.TextMuted,
+                                        fontSize = 10.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
                 Text(
                     "Нажмите OK на устройстве или введите вопрос ниже.",
@@ -221,6 +278,7 @@ fun HomeScreen(
                     fontSize = 13.sp
                 )
             }
+
             Spacer(Modifier.height(10.dp))
             GlassOutlineButton(
                 text = if (isPlaying) "Воспроизводится..." else "Прослушать запись",

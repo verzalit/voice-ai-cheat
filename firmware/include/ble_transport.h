@@ -31,7 +31,6 @@ public:
     uint32_t getCrcErrors() const { return parser_.getCrcErrors(); }
     uint32_t getTxSeq() const { return txSeq_; }
 
-    // Internal hooks invoked by NimBLE callbacks
     void handleConnect(uint16_t connHandle);
     void handleDisconnect();
     void handleMtuChange(uint16_t mtu);
@@ -46,7 +45,7 @@ private:
         uint8_t payload[proto::MAX_PAYLOAD_SIZE];
     };
 
-    static constexpr uint8_t kRxQueueDepth = 6;
+    static constexpr uint8_t kRxQueueDepth = 8;
 
     NimBLEServer* server_ = nullptr;
     NimBLECharacteristic* txChar_ = nullptr;
@@ -64,7 +63,7 @@ private:
 
     proto::FrameParser parser_;
     SemaphoreHandle_t rxMutex_ = nullptr;
-    QueuedFrame rxQueue_[kRxQueueDepth];
+    QueuedFrame* rxQueue_ = nullptr; // Allocated in PSRAM to keep internal SRAM free
     uint8_t rxHead_ = 0;
     uint8_t rxTail_ = 0;
 

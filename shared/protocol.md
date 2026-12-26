@@ -1,4 +1,4 @@
-# Voice AI Cheat — Binary Protocol Specification (v0.3)
+# Voice AI Cheat — Binary Protocol Specification (v0.4)
 
 Единый транспортно-независимый бинарный протокол поверх абстракции `ITransport` (**BLE 5.0 GATT** / будущий **Wi-Fi TCP/WebSocket**).
 
@@ -13,11 +13,11 @@
 | `MAGIC` | 2 | Маркер начала пакета: `0xAA`, `0x55` |
 | `TYPE` | 1 | Код типа пакета (`PacketType`) |
 | `SEQ` | 2 | Монотонный порядковый номер (`uint16_t` LE, 0..65535, атомарно под `txMutex_`, инкремент только после успешной отправки) |
-| `LEN` | 2 | Длина `PAYLOAD` в байтах (`uint16_t` LE, `0..512`) |
+| `LEN` | 2 | Длина `PAYLOAD` в байтах (`uint16_t` LE, `0..1500`) |
 | `PAYLOAD` | `LEN` | Полезная нагрузка |
 | `CRC16` | 2 | `CRC16-CCITT` (`poly = 0x1021`, `init = 0xFFFF`) LE по байтам `TYPE .. PAYLOAD` |
 
-- Overhead: **9 байт**. Максимальный `PAYLOAD` (BLE Stage 2.1): **512 байт**.
+- Overhead: **9 байт**. Максимальный `PAYLOAD` (Stage 2.2): **1500 байт** (длинные фреймы автоматически фрагментируются по `MTU - 3`).
 
 ---
 
@@ -36,35 +36,29 @@
 | Код | Название | Направление | Описание |
 | :---: | :--- | :---: | :--- |
 | `0x01` | `AUDIO_START` | ESP32 → Phone | Начало аудиопотока (`sample_rate`, `codec`, `block_samples`) |
-| `0x02` | `AUDIO_CHUNK` | ESP32 → Phone | Самосинхронизирующийся блок IMA-ADPCM (`predictor`, `step_index`, `0x00`, nibbles) |
+| `0x02` | `AUDIO_CHUNK` | ESP32 → Phone | Самосинхронизирующийся блок IMA-ADPCM |
 | `0x03` | `AUDIO_STOP` | ESP32 → Phone | Завершение потока (`total_chunks`, `total_bytes`, `duration_ms`, `dropped_chunks`, `cancelled`) |
-| `0x04` | `AUDIO_CANCEL` | ESP32 → Phone | Отмена текущей записи или этапа `PROMPT_PREVIEW` |
-| `0x10` | `CONFIG_SET` | Phone → ESP32 | Записать конфиг устройства (сохраняется в NVS) |
-| `0x11` | `CONFIG_GET` | Phone → ESP32 | Запросить текущий конфиг устройства |
-| `0x12` | `CONFIG_STATE` | ESP32 → Phone | Текущий конфиг устройства |
-| `0x13` | `CONTEXT_SYNC` | Phone → ESP32 | Компактный индекс предметов/подпромптов (ID + UTF-8 имя ≤ 20Б) |
+| `0x04` | `AUDIO_CANCEL` | ESP32 → Phone | Отмена записи или ожидания |
+| `0x10` | `CONFIG_SET` | Phone → ESP32 | Записать конфиг (сохраняется в NVS) |
+| `0x11` | `CONFIG_GET` | Phone → ESP32 | Запросить текущий конфиг |
+| `0x12` | `CONFIG_STATE` | ESP32 → Phone | Текущий конфиг (10 байт, обратная совместимость с 8/9 Б) |
+| `0x13` | `CONTEXT_SYNC` | Phone → ESP32 | Компактный индекс предметов/подпромптов (ID + имя ≤ 20 Б) |
 | `0x14` | `CONTEXT_SELECT` | ESP32 ↔ Phone | Смена активного `subject_id` / `subprompt_id` |
 | `0x15` | `SUBPROMPT_VOICE_START` | ESP32 → Phone | Следующая запись создаёт новый подпромпт в активном предмете |
 | `0x20` | `DISPLAY_TEXT` | Phone → ESP32 | Прямой вывод UTF-8 текста на OLED |
-| `0x21` | `PROMPT_PREVIEW` | Phone → ESP32 | Распознанный вопрос для режима «Проверка» (`auto_send_sec` + UTF-8) |
-| `0x22` | `PROMPT_CONFIRM` | ESP32 → Phone | Решение по `PROMPT_PREVIEW`: `1=CONFIRM`, `0=CANCEL` |
-| `0x23` | `STREAM_START` | Phone → ESP32 | Начать новый потоковый ответ (`answer_id`) |
-| `0x24` | `STREAM_TEXT_CHUNK` | Phone → ESP32 | Чанк ответа (`answer_id` + UTF-8 с `**жирным**`) |
-| `0x25` | `STREAM_BITMAP_RLE` | Phone → ESP32 | Задел Stage 2.2: `answer_id`, `width`, `height`, RLE 1-bit XBM |
-| `0x26` | `STREAM_END` | Phone → ESP32 | Завершение потокового ответа (`answer_id`, `status`) |
+| `0x21` | `PROMPT_PREVIEW` | Phone → ESP32 | Распознанный вопрос для «Проверки» (`auto_send_sec` + UTF-8) |
+| `0x22` | `PROMPT_CONFIRM` | ESP32 → Phone | `1=CONFIRM`, `0=CANCEL` |
+| `0x23` | `STREAM_START` | Phone → ESP32 | Начать новый ответ (`answer_id: u32`) |
+| `0x24` | `STREAM_TEXT_CHUNK` | Phone → ESP32 | Чанк текста (`answer_id: u32` + UTF-8 с `**жирным**`) |
+| `0x25` | `STREAM_BITMAP_RLE` | Phone → ESP32 | 1-bit XBM изображение (формула/таблица/график) в PackBits RLE |
+| `0x26` | `STREAM_END` | Phone → ESP32 | Завершение ответа (`answer_id: u32`, `status: u8`) |
 | `0x30` | `TELEMETRY` | ESP32 → Phone | Телеметрия (`uptime_s`, `psram_free_kb`, `rssi_dbm`, `state`) |
 
 ---
 
-## 4. Форматы Payload
+## 4. Новые / обновлённые поля v0.4
 
-### Аудио (`0x01`–`0x04`)
-- `0x01 AUDIO_START` (7Б): `sample_rate: u32`, `codec: u8` (`1=IMA-ADPCM`), `block_samples: u16` (`481`).
-- `0x02 AUDIO_CHUNK` (4+N Б): `predictor: i16` (сэмпл `s[0]`, **не дублируется в nibble**), `step_index: u8` (`0..88`, непрерывный между чанками одной записи), `reserved: u8` (`0`), `adpcm_data[N]` (low nibble first, `N=240` → 480 сэмплов).
-- `0x03 AUDIO_STOP` (17Б): `total_chunks: u32`, `total_bytes: u32`, `duration_ms: u32`, `dropped_chunks: u32`, `cancelled: u8`.
-- `0x04 AUDIO_CANCEL` (0Б): пустой payload.
-
-### Конфиг (`0x10` / `0x12`, 9Б — обратная совместимость с 8Б)
+### `0x10 CONFIG_SET` / `0x12 CONFIG_STATE` (10 байт)
 | Поле | Тип | Описание |
 | :--- | :--- | :--- |
 | `record_mode` | `u8` | `0=TOGGLE`, `1=HOLD` |
@@ -73,21 +67,19 @@
 | `long_press_ms` | `u16` | Порог долгого нажатия (default `550`) |
 | `oled_contrast` | `u8` | Контраст OLED (`0..255`, default `180`) |
 | `query_mode` | `u8` | `0=TURBO`, `1=VERIFY`, `2=VERIFY_AUTO_2S` |
+| `mic_sensitivity` | `u8` | `0=WHISPER` (default, noise floor ~110), `1=NORMAL` (noise floor ~220) |
 
-### Контекст (`0x13`–`0x15`)
-- `0x13 CONTEXT_SYNC`: `active_subject_id: u16`, `active_subprompt_id: u16` (`0xFFFF` = нет), `subject_count: u8`, далее для каждого предмета: `subject_id: u16`, `name_len: u8` (≤20), `name_utf8[name_len]`, `subprompt_count: u8`, для каждого подпромпта: `subprompt_id: u16`, `name_len: u8` (≤20), `name_utf8[name_len]`. Тексты промптов хранятся только на смартфоне.
-- `0x14 CONTEXT_SELECT` (4Б): `subject_id: u16`, `subprompt_id: u16` (`0xFFFF` = нет).
-- `0x15 SUBPROMPT_VOICE_START` (2Б): `subject_id: u16`.
+### `0x25 STREAM_BITMAP_RLE` (10 + `rle_len` байт, до 1500 Б)
+| Поле | Тип | Описание |
+| :--- | :--- | :--- |
+| `answer_id` | `u32` LE | ID активного ответа |
+| `block_idx` | `u16` LE | Порядковый индекс блока внутри ответа |
+| `width` | `u8` | Ширина битмапа (`1..124` px) |
+| `height` | `u8` | Высота битмапа (`1..64` px) |
+| `rle_len` | `u16` LE | Длина сжатых RLE-данных в байтах |
+| `rle_data` | `u8[rle_len]` | **PackBits RLE** поверх 1-bit XBM (LSB first, stride = `(width + 7) / 8`) |
 
-### Проверка вопроса (`0x21`–`0x22`)
-- `0x21 PROMPT_PREVIEW`: `auto_send_sec: u8` (`0` = ждать OK, `2` = автоотправка через 2с), `text_utf8[]`.
-- `0x22 PROMPT_CONFIRM` (1Б): `action: u8` (`1=CONFIRM`, `0=CANCEL`).
-
-### Потоковый ответ (`0x23`–`0x26`)
-- `0x23 STREAM_START` (4Б): `answer_id: u32`.
-- `0x24 STREAM_TEXT_CHUNK`: `answer_id: u32`, `text_utf8[]` (поддерживает разметку `**жирный**`).
-- `0x25 STREAM_BITMAP_RLE`: `answer_id: u32`, `width: u8`, `height: u8`, `rle_xbm[]` (Stage 2.2).
-- `0x26 STREAM_END` (5Б): `answer_id: u32`, `status: u8` (`0=OK`, `1=ERR`).
-
-### Телеметрия (`0x30`, 10Б)
-- `uptime_s: u32`, `psram_free_kb: u32`, `rssi_dbm: i8` (`-128` если нет), `state: u8` (`0=IDLE`, `1=RECORDING`, `2=SHOWING_FEED`, `3=PREVIEW`, `4=MENU`).
+- Формат **PackBits RLE**: управляющий байт `ctrl`:
+  - Если `(ctrl & 0x80) != 0`: повторить следующий байт `(ctrl & 0x7F) + 1` раз (run 1..128).
+  - Иначе: скопировать следующие `(ctrl + 1)` литеральных байт (literal 1..128).
+- На ESP32 битмап декодируется напрямую в пул **PSRAM** (128 КБ) и рисуется через `u8g2.drawXBM(xCentered, y, w, h, ptr)` с отступом `2 px`.

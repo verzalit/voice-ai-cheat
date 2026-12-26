@@ -84,6 +84,7 @@ data class BleUiState(
     val recCancelled: Boolean = false,
     val lastWavPath: String? = null,
     val lastWavSizeBytes: Long = 0,
+    val lastRecordedRms: Double? = null,
     val lastLog: String = ""
 )
 
@@ -390,6 +391,17 @@ class BleForegroundService : Service() {
         }
     }
 
+    fun sendStreamBitmapRle(
+        answerId: Long,
+        blockIdx: Int,
+        width: Int,
+        height: Int,
+        rleBytes: ByteArray
+    ) {
+        val payload = ProtocolCodec.encodeStreamBitmapRle(answerId, blockIdx, width, height, rleBytes)
+        enqueueFrame(ProtocolCodec.TYPE_STREAM_BITMAP_RLE, payload)
+    }
+
     fun sendStreamEnd(answerId: Long, ok: Boolean) {
         enqueueFrame(ProtocolCodec.TYPE_STREAM_END, ProtocolCodec.encodeStreamEnd(answerId, ok))
     }
@@ -466,10 +478,10 @@ class BleForegroundService : Service() {
 
     private fun enqueueFrame(type: Byte, payload: ByteArray) {
         if (gatt == null || rxChar == null) return
-        val frame = ProtocolCodec.buildFrame(type, txSeq, payload)
-        txSeq = (txSeq + 1) and 0xFFFF
         val maxChunk = (negotiatedMtu - 3).coerceAtLeast(20)
         synchronized(txQueue) {
+            val frame = ProtocolCodec.buildFrame(type, txSeq, payload)
+            txSeq = (txSeq + 1) and 0xFFFF
             var offset = 0
             while (offset < frame.size) {
                 val end = (offset + maxChunk).coerceAtMost(frame.size)
@@ -627,7 +639,8 @@ class BleForegroundService : Service() {
                         recDroppedChunks = stop.droppedChunks,
                         recCancelled = stop.cancelled,
                         lastWavPath = savedPath ?: it.lastWavPath,
-                        lastWavSizeBytes = if (savedPath != null) savedSize else it.lastWavSizeBytes
+                        lastWavSizeBytes = if (savedPath != null) savedSize else it.lastWavSizeBytes,
+                        lastRecordedRms = if (savedPath != null) pcmStats.rms else it.lastRecordedRms
                     )
                 }
 

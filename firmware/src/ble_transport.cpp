@@ -69,6 +69,16 @@ bool BleTransport::begin() {
         return false;
     }
 
+    rxQueue_ = static_cast<QueuedFrame*>(ps_malloc(sizeof(QueuedFrame) * kRxQueueDepth));
+    if (!rxQueue_) {
+        rxQueue_ = static_cast<QueuedFrame*>(malloc(sizeof(QueuedFrame) * kRxQueueDepth));
+    }
+    if (!rxQueue_) {
+        Serial.println("[BLE] Failed to allocate RX queue");
+        return false;
+    }
+    memset(rxQueue_, 0, sizeof(QueuedFrame) * kRxQueueDepth);
+
     NimBLEDevice::init(ble_cfg::DEVICE_NAME);
     NimBLEDevice::setMTU(ble_cfg::TARGET_MTU);
     NimBLEDevice::setPower(ESP_PWR_LVL_P9);
@@ -171,7 +181,7 @@ void BleTransport::handleSubscribe(uint16_t subValue) {
 }
 
 void BleTransport::handleRxData(const uint8_t* data, size_t len) {
-    if (!data || len == 0) return;
+    if (!data || len == 0 || !rxQueue_) return;
 
     if (xSemaphoreTake(rxMutex_, pdMS_TO_TICKS(50)) != pdTRUE) {
         return;
@@ -200,6 +210,7 @@ void BleTransport::handleRxData(const uint8_t* data, size_t len) {
 }
 
 void BleTransport::poll() {
+    if (!rxQueue_) return;
     while (true) {
         QueuedFrame frame;
         bool hasFrame = false;

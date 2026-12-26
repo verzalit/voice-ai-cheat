@@ -47,6 +47,7 @@ char contextLabel[64] = "";
 char previewBuf[proto::MAX_PAYLOAD_SIZE + 1] = {};
 uint8_t previewAutoSec = 0;
 uint32_t previewStartMs = 0;
+bool previewAccepted = false;
 bool voiceSubpromptPending = false;
 char waitingLabel[32] = "Думаю";
 uint32_t waitingStartMs = 0;
@@ -99,7 +100,7 @@ void refreshContextLabel() {
 }
 
 void sendConfigState() {
-    uint8_t payload[9];
+    uint8_t payload[10];
     const size_t len = proto::encodeConfigState(deviceCfg, payload);
     transport.sendFrame(proto::PacketType::CONFIG_STATE, payload, static_cast<uint16_t>(len));
 }
@@ -233,6 +234,7 @@ void buildMenuItems(uint8_t& outCount) {
 
 void startVoiceRecording(bool asSubprompt) {
     voiceSubpromptPending = asSubprompt;
+    previewAccepted = false;
     if (asSubprompt) {
         uint8_t p[2];
         proto::encodeSubpromptVoiceStart(activeSubjectId, p);
@@ -253,6 +255,7 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
                 if (buttons.saveDeviceConfig(incoming)) {
                     deviceCfg = buttons.loadDeviceConfig();
                     oled.setContrast(deviceCfg.oledContrast);
+                    audio.setMicSensitivity(static_cast<proto::MicSensitivity>(deviceCfg.micSensitivity));
                     oledDirty = true;
                     sendConfigState();
                 }
@@ -295,6 +298,11 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
             break;
 
         case proto::PacketType::PROMPT_PREVIEW:
+            // Ignore stale/duplicate preview packets once user already confirmed or stream started
+            if (previewAccepted || screenMode == UiScreenMode::WAITING || feed.isStreaming()) {
+                Serial.println("[OLED] Ignored stale PROMPT_PREVIEW");
+                break;
+            }
             if (frame.len >= 1 && frame.payload) {
                 previewAutoSec = frame.payload[0];
                 const size_t textLen = frame.len - 1;
@@ -311,9 +319,11 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
         case proto::PacketType::STREAM_START:
             if (frame.len >= 4 && frame.payload) {
                 const uint32_t ansId = proto::readU32LE(frame.payload);
+                previewAccepted = true;
                 feed.clear(ansId);
                 feed.setStreaming(true);
-                // Keep WAITING visible until the very first text chunk arrives (no black screen)
+                Serial.printf("[FEED] START id=%lu\n", static_cast<unsigned long>(ansId));
+                // Keep WAITING visible until the very first text/bitmap chunk arrives
                 if (screenMode != UiScreenMode::WAITING) {
                     enterWaiting("Думаю");
                 } else {
@@ -334,11 +344,25 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
             break;
 
         case proto::PacketType::STREAM_BITMAP_RLE:
-            // Stage 2.2 slot: bitmap RLE block decoded here
+            if (frame.len >= 10 && frame.payload) {
+                const uint32_t ansId = proto::readU32LE(&frame.payload[0]);
+                const uint16_t blockIdx = proto::readU16LE(&frame.payload[4]);
+                const uint8_t w = frame.payload[6];
+                const uint8_t h = frame.payload[7];
+                const uint16_t rleLen = proto::readU16LE(&frame.payload[8]);
+                if (10U + rleLen <= frame.len) {
+                    if (feed.appendBitmapRle(ansId, blockIdx, w, h, &frame.payload[10], rleLen)) {
+                        screenMode = UiScreenMode::FEED;
+                        oled.setPowerSave(false);
+                        oledDirty = true;
+                    }
+                }
+            }
             break;
 
         case proto::PacketType::STREAM_END:
             feed.setStreaming(false);
+            previewAccepted = false;
             oledDirty = true;
             break;
 
@@ -491,10 +515,12 @@ void handleButtonEvents() {
         // Prompt preview confirmation
         if (screenMode == UiScreenMode::PREVIEW) {
             if (ev.button == ButtonId::OK && ev.type == ButtonEventType::SHORT_CLICK) {
+                previewAccepted = true;
                 uint8_t act = 1;
                 transport.sendFrame(proto::PacketType::PROMPT_CONFIRM, &act, 1);
                 enterWaiting("Думаю");
             } else if (ev.button == ButtonId::DOWN && ev.type == ButtonEventType::SHORT_CLICK) {
+                previewAccepted = false;
                 uint8_t act = 0;
                 transport.sendFrame(proto::PacketType::PROMPT_CONFIRM, &act, 1);
                 transport.sendFrame(proto::PacketType::AUDIO_CANCEL, nullptr, 0);
@@ -526,14 +552,14 @@ void handleButtonEvents() {
             continue;
         }
 
-        // Scrolling on FEED
+        // Smooth pixel scrolling on FEED (16px step per click)
         if (screenMode == UiScreenMode::FEED) {
             if (ev.button == ButtonId::UP && ev.type == ButtonEventType::SHORT_CLICK) {
-                feed.scrollLines(-2);
+                feed.scrollPixels(-16);
                 continue;
             }
             if (ev.button == ButtonId::DOWN && ev.type == ButtonEventType::SHORT_CLICK) {
-                feed.scrollLines(2);
+                feed.scrollPixels(16);
                 continue;
             }
         }
@@ -559,17 +585,21 @@ void setup() {
     buttons.begin();
     deviceCfg = buttons.loadDeviceConfig();
 
+    const bool feedOk = feed.begin();
     const bool i2cOk = oled.begin(deviceCfg.oledContrast);
+    audio.setMicSensitivity(static_cast<proto::MicSensitivity>(deviceCfg.micSensitivity));
     const bool i2sOk = audio.begin();
 
     transport.onFrameReceived(handleIncomingFrame);
     const bool bleOk = transport.begin();
 
-    Serial.println("=== Voice AI Cheat: Stage 2.1 Firmware ===");
-    Serial.printf("I2C:%s I2S:%s BLE:%s PSRAM_FREE:%luKB\n",
+    Serial.println("=== Voice AI Cheat: Stage 2.2 Firmware ===");
+    Serial.printf("I2C:%s I2S:%s BLE:%s FEED:%s(%s) PSRAM_FREE:%luKB\n",
                   i2cOk ? "OK" : "ER",
                   i2sOk ? "OK" : "ER",
                   bleOk ? "OK" : "ER",
+                  feedOk ? "OK" : "ER",
+                  feed.isUsingPsram() ? "PSRAM" : "SRAM",
                   static_cast<unsigned long>(ESP.getFreePsram() / 1024));
 }
 
@@ -596,6 +626,7 @@ void loop() {
     if (screenMode == UiScreenMode::PREVIEW && previewAutoSec > 0) {
         const uint32_t elapsedSec = (now - previewStartMs) / 1000;
         if (elapsedSec >= previewAutoSec) {
+            previewAccepted = true;
             uint8_t act = 1;
             transport.sendFrame(proto::PacketType::PROMPT_CONFIRM, &act, 1);
             enterWaiting("Думаю");

@@ -9,6 +9,7 @@ constexpr const char* kKeyRelDb     = "rel_db";
 constexpr const char* kKeyLongMs    = "long_ms";
 constexpr const char* kKeyContrast  = "contrast";
 constexpr const char* kKeyQueryMode = "query_mode";
+constexpr const char* kKeyMicSens   = "mic_sens";
 
 uint16_t clampU16(uint16_t val, uint16_t lo, uint16_t hi) {
     if (val < lo) return lo;
@@ -74,6 +75,7 @@ proto::DeviceConfig ButtonManager::loadDeviceConfig() {
         cfg.longPressMs = prefs.getUShort(kKeyLongMs, cfg.longPressMs);
         cfg.oledContrast = prefs.getUChar(kKeyContrast, cfg.oledContrast);
         cfg.queryMode = prefs.getUChar(kKeyQueryMode, cfg.queryMode);
+        cfg.micSensitivity = prefs.getUChar(kKeyMicSens, cfg.micSensitivity);
         prefs.end();
     }
     cfg.recordMode = (cfg.recordMode == static_cast<uint8_t>(proto::RecordMode::HOLD))
@@ -85,6 +87,9 @@ proto::DeviceConfig ButtonManager::loadDeviceConfig() {
     cfg.pressDebounceMs = clampU16(cfg.pressDebounceMs, 10, 100);
     cfg.releaseDebounceMs = clampU16(cfg.releaseDebounceMs, 20, 300);
     cfg.longPressMs = clampU16(cfg.longPressMs, 250, 2000);
+    cfg.micSensitivity = (cfg.micSensitivity == static_cast<uint8_t>(proto::MicSensitivity::NORMAL))
+        ? static_cast<uint8_t>(proto::MicSensitivity::NORMAL)
+        : static_cast<uint8_t>(proto::MicSensitivity::WHISPER);
     applyDeviceConfig(cfg);
     return cfg;
 }
@@ -111,6 +116,10 @@ bool ButtonManager::saveDeviceConfig(const proto::DeviceConfig& cfg) {
         ? clean.queryMode
         : static_cast<uint8_t>(proto::QueryMode::TURBO);
     prefs.putUChar(kKeyQueryMode, clean.queryMode);
+    clean.micSensitivity = (clean.micSensitivity == static_cast<uint8_t>(proto::MicSensitivity::NORMAL))
+        ? static_cast<uint8_t>(proto::MicSensitivity::NORMAL)
+        : static_cast<uint8_t>(proto::MicSensitivity::WHISPER);
+    prefs.putUChar(kKeyMicSens, clean.micSensitivity);
     prefs.end();
 
     applyDeviceConfig(clean);

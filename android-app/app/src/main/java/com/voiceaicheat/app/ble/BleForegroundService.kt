@@ -48,7 +48,8 @@ enum class BleConnectionState {
 
 sealed class BleDeviceEvent {
     data class AudioRecorded(
-        val wavBytes: ByteArray,
+        val rawSamples: ShortArray,
+        val sampleRate: Int,
         val stats: ImaAdpcmDecoder.PcmStats,
         val asSubpromptSubjectId: Int?
     ) : BleDeviceEvent()
@@ -648,8 +649,9 @@ class BleForegroundService : Service() {
                 val stop = ProtocolCodec.decodeAudioStop(frame.payload) ?: return
                 val asSubprompt = pendingSubpromptSubjectId
                 pendingSubpromptSubjectId = null
-                var wavBytes: ByteArray? = null
-                var pcmStats = ImaAdpcmDecoder.PcmStats(0L, 0.0, 0)
+                var rawSamplesOut: ShortArray? = null
+                var rateOut = 16000
+                var pcmStats = ImaAdpcmDecoder.PcmStats(0L, 0.0, 0, 0)
                 var savedPath: String? = null
                 var savedSize = 0L
 
@@ -661,8 +663,10 @@ class BleForegroundService : Service() {
                         rate = currentSampleRate
                     }
                     if (sampleArray.isNotEmpty()) {
+                        rawSamplesOut = sampleArray
+                        rateOut = rate
                         pcmStats = ImaAdpcmDecoder.computePcmStats(sampleArray, rate)
-                        wavBytes = ImaAdpcmDecoder.pcmToWav(sampleArray, rate)
+                        val wavBytes = ImaAdpcmDecoder.pcmToWav(sampleArray, rate)
                         val outFile = File(cacheDir, "last_recording.wav")
                         outFile.writeBytes(wavBytes)
                         savedPath = outFile.absolutePath
@@ -684,8 +688,8 @@ class BleForegroundService : Service() {
                     )
                 }
 
-                if (wavBytes != null && !stop.cancelled) {
-                    _events.tryEmit(BleDeviceEvent.AudioRecorded(wavBytes, pcmStats, asSubprompt))
+                if (rawSamplesOut != null && !stop.cancelled) {
+                    _events.tryEmit(BleDeviceEvent.AudioRecorded(rawSamplesOut, rateOut, pcmStats, asSubprompt))
                 } else {
                     _events.tryEmit(BleDeviceEvent.AudioCancelled)
                 }

@@ -17,21 +17,27 @@ import kotlin.math.sqrt
 import kotlin.math.tan
 
 /**
- * Renders compact 1-bit monochrome coordinate tables and function plots (<=124x58)
- * with a safe recursive-descent expression parser (no eval).
+ * Renders V1-grade open coordinate tables (no outer frame) and clean function plots
+ * (no unreadable corner numeric labels) using DejaVuSans.ttf with anti-aliased rasterization
+ * thresholded cleanly to 1-bit XBM.
  */
 object PlotAndTableRenderer {
 
-    private fun crispPaint(sizePx: Float = 9f): Paint = Paint().apply {
+    private fun textPaint(sizePx: Float): Paint = Paint().apply {
         color = Color.WHITE
-        isAntiAlias = false
-        isFilterBitmap = false
-        strokeWidth = 1f
+        typeface = RenderFonts.dejavu
+        isAntiAlias = true
         textSize = sizePx
         style = Paint.Style.FILL
     }
 
-    /** Safe math expression evaluator supporting +, -, *, /, ^, sin, cos, tan, sqrt, cbrt, abs, ln, log, exp, pi, e. */
+    private fun linePaint(): Paint = Paint().apply {
+        color = Color.WHITE
+        isAntiAlias = false
+        strokeWidth = 1f
+        style = Paint.Style.STROKE
+    }
+
     fun evalExpression(expr: String, xValue: Double): Double {
         val cleaned = expr.lowercase()
             .replace("−", "-")
@@ -47,12 +53,7 @@ object PlotAndTableRenderer {
 
     private class ExprParser(private val s: String, private val x: Double) {
         private var pos = 0
-
-        fun parse(): Double {
-            val v = parseAddSub()
-            return v
-        }
-
+        fun parse(): Double = parseAddSub()
         private fun peek(): Char = if (pos < s.length) s[pos] else '\u0000'
 
         private fun parseAddSub(): Double {
@@ -78,7 +79,6 @@ object PlotAndTableRenderer {
                         left = if (abs(r) < 1e-12) Double.NaN else left / r
                     }
                     else -> {
-                        // Implicit multiplication: e.g. 2x or 2sin(x)
                         val c = peek()
                         if (c == '(' || c == 'x' || c.isLetter()) {
                             left *= parsePower()
@@ -95,18 +95,15 @@ object PlotAndTableRenderer {
             var base = parseUnary()
             if (peek() == '^') {
                 pos++
-                val expVal = parsePower()
-                base = base.pow(expVal)
+                base = base.pow(parsePower())
             }
             return base
         }
 
-        private fun parseUnary(): Double {
-            return when (peek()) {
-                '+' -> { pos++; parseUnary() }
-                '-' -> { pos++; -parseUnary() }
-                else -> parsePrimary()
-            }
+        private fun parseUnary(): Double = when (peek()) {
+            '+' -> { pos++; parseUnary() }
+            '-' -> { pos++; -parseUnary() }
+            else -> parsePrimary()
         }
 
         private fun parsePrimary(): Double {
@@ -130,7 +127,6 @@ object PlotAndTableRenderer {
                 if (name == "x") return x
                 if (name == "pi") return Math.PI
                 if (name == "e") return Math.E
-                // Handle single-letter implicit mul like "xsin(x)"
                 val arg = if (peek() == '(') {
                     pos++
                     val a = parseAddSub()
@@ -158,62 +154,68 @@ object PlotAndTableRenderer {
     }
 
     /**
-     * Parse and render coordinate table:
-     *   x: -2 | -1 | 0 | 1 | 2
-     *   y: 4  | 1  | 0 | 1 | 4
+     * V1-style open coordinate table (x: ... / y: ...):
+     * - NO outer rectangle frame!
+     * - Only 1 thin horizontal divider between row x and row y, and 1px vertical column dividers.
      */
-    fun renderTable(rowX: String, rowY: String, maxWidth: Int = 124): Bitmap? {
+    fun renderTable(rowX: String, rowY: String, maxWidth: Int = 122): Bitmap? {
         val xCells = rowX.substringAfter(':').split('|').map { it.trim() }.filter { it.isNotEmpty() }
         val yCells = rowY.substringAfter(':').split('|').map { it.trim() }.filter { it.isNotEmpty() }
         val cols = minOf(xCells.size, yCells.size)
         if (cols < 2) return null
 
-        val paint = crispPaint(9f)
-        val colWidths = IntArray(cols + 1)
-        colWidths[0] = (paint.measureText("x") + 8).roundToInt().coerceAtLeast(14)
-        for (i in 0 until cols) {
-            val mw = maxOf(paint.measureText(xCells[i]), paint.measureText(yCells[i]))
-            colWidths[i + 1] = (mw + 6).roundToInt().coerceAtLeast(16)
-        }
-
-        var totalW = colWidths.sum() + 1
-        if (totalW > maxWidth) {
-            val scale = (maxWidth - 1).toFloat() / totalW.toFloat()
-            for (i in colWidths.indices) {
-                colWidths[i] = (colWidths[i] * scale).roundToInt().coerceAtLeast(10)
+        var fontSize = 11f
+        lateinit var colWidths: IntArray
+        for (candidate in listOf(11f, 10f, 9f)) {
+            fontSize = candidate
+            val p = textPaint(candidate)
+            colWidths = IntArray(cols + 1)
+            colWidths[0] = (p.measureText("x") + 6f).roundToInt().coerceAtLeast(11)
+            for (i in 0 until cols) {
+                val mw = maxOf(p.measureText(xCells[i]), p.measureText(yCells[i]))
+                colWidths[i + 1] = (mw + 6f).roundToInt().coerceAtLeast(14)
             }
-            totalW = (colWidths.sum() + 1).coerceAtMost(maxWidth)
+            if (colWidths.sum() + cols <= maxWidth) break
         }
 
-        val rowH = 13
+        val totalW = (colWidths.sum() + cols).coerceAtMost(maxWidth)
+        val p = textPaint(fontSize)
+        val rowH = (fontSize + 3f).roundToInt().coerceAtLeast(12)
         val totalH = rowH * 2 + 1
         val bmp = Bitmap.createBitmap(totalW, totalH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         canvas.drawColor(Color.BLACK)
 
-        val linePaint = crispPaint().apply { style = Paint.Style.STROKE }
-        canvas.drawRect(0f, 0f, (totalW - 1).toFloat(), (totalH - 1).toFloat(), linePaint)
-        canvas.drawLine(0f, rowH.toFloat(), (totalW - 1).toFloat(), rowH.toFloat(), linePaint)
+        val lp = linePaint()
+        // Single horizontal divider between x and y rows (NO outer border!)
+        canvas.drawLine(0f, rowH.toFloat(), (totalW - 1).toFloat(), rowH.toFloat(), lp)
 
+        val fm = p.fontMetrics
+        val baselineOffset = (rowH - (fm.descent + fm.ascent)) / 2f
         var cx = 0
         for (i in 0..cols) {
             val cw = colWidths[i]
-            if (i > 0) canvas.drawLine(cx.toFloat(), 0f, cx.toFloat(), (totalH - 1).toFloat(), linePaint)
+            if (i > 0) {
+                // Single vertical divider between columns
+                canvas.drawLine(cx.toFloat(), 0f, cx.toFloat(), (totalH - 1).toFloat(), lp)
+                cx += 1
+            }
             val tx = if (i == 0) "x" else xCells[i - 1]
             val ty = if (i == 0) "y" else yCells[i - 1]
-            val txOff = cx + (cw - paint.measureText(tx)) / 2f
-            val tyOff = cx + (cw - paint.measureText(ty)) / 2f
-            canvas.drawText(tx, txOff, 10f, paint)
-            canvas.drawText(ty, tyOff, (rowH + 10).toFloat(), paint)
+            canvas.drawText(tx, cx + (cw - p.measureText(tx)) / 2f, baselineOffset, p)
+            canvas.drawText(ty, cx + (cw - p.measureText(ty)) / 2f, rowH + 1 + baselineOffset, p)
             cx += cw
         }
         return bmp
     }
 
     /**
-     * Render PLOT directive: "PLOT: expr1; expr2 @ xmin, xmax"
+     * Clean V1-style function plot (122x54 px):
+     * - Dashed axes (3px step) with crisp 1px arrowheads & short 3px X ticks
+     * - Smooth 1px curve(s) + 3x3 integer-x markers
+     * - ZERO corner numeric labels (coordinates live in the clean table above!)
      */
-    fun renderPlot(directive: String, width: Int = 124, height: Int = 56): Bitmap? {
+    fun renderPlot(directive: String, width: Int = 122, height: Int = 54): Bitmap? {
         val body = directive.removePrefix("PLOT:").removePrefix("plot:").trim()
         val atIdx = body.lastIndexOf('@')
         val exprPart = if (atIdx >= 0) body.substring(0, atIdx).trim() else body
@@ -229,10 +231,10 @@ object PlotAndTableRenderer {
             .take(2)
         if (exprs.isEmpty()) return null
 
-        val padL = 6
-        val padR = 6
-        val padT = 6
-        val padB = 8
+        val padL = 4
+        val padR = 4
+        val padT = 4
+        val padB = 4
         val plotW = width - padL - padR
         val plotH = height - padT - padB
 
@@ -249,7 +251,6 @@ object PlotAndTableRenderer {
         var yMin = finiteYs.minOrNull() ?: -5.0
         var yMax = finiteYs.maxOrNull() ?: 5.0
         if (abs(yMax - yMin) < 1e-6) { yMin -= 1.0; yMax += 1.0 }
-        // Include 0 axis gently when nearby
         if (yMin > 0 && yMin < (yMax - yMin) * 0.5) yMin = 0.0
         if (yMax < 0 && -yMax < (yMax - yMin) * 0.5) yMax = 0.0
 
@@ -257,47 +258,48 @@ object PlotAndTableRenderer {
         val canvas = Canvas(bmp)
         canvas.drawColor(Color.BLACK)
 
-        val p = crispPaint(8f)
+        val lp = linePaint()
+        val fillP = Paint(lp).apply { style = Paint.Style.FILL }
 
         fun mapX(xv: Double): Int = (padL + ((xv - xMin) / (xMax - xMin)) * (plotW - 1)).roundToInt()
         fun mapY(yv: Double): Int = (padT + ((yMax - yv) / (yMax - yMin)) * (plotH - 1)).roundToInt()
 
-        // Dashed axes with arrowheads
+        // Dashed X axis + 1px arrow + short 3px ticks
         if (yMin <= 0.0 && yMax >= 0.0) {
-            val ay = mapY(0.0)
+            val ay = mapY(0.0).coerceIn(padT, height - padB - 1)
             for (x in padL until width - padR step 3) {
-                canvas.drawPoint(x.toFloat(), ay.toFloat(), p)
+                canvas.drawPoint(x.toFloat(), ay.toFloat(), lp)
             }
-            // Arrow on right
-            canvas.drawLine((width - padR - 3).toFloat(), (ay - 2).toFloat(), (width - padR).toFloat(), ay.toFloat(), p)
-            canvas.drawLine((width - padR - 3).toFloat(), (ay + 2).toFloat(), (width - padR).toFloat(), ay.toFloat(), p)
-            // Integer X ticks
+            val rightX = width - padR - 1
+            canvas.drawLine((rightX - 3).toFloat(), (ay - 2).toFloat(), rightX.toFloat(), ay.toFloat(), lp)
+            canvas.drawLine((rightX - 3).toFloat(), (ay + 2).toFloat(), rightX.toFloat(), ay.toFloat(), lp)
             var ix = kotlin.math.ceil(xMin).toInt()
             while (ix <= kotlin.math.floor(xMax).toInt()) {
                 val tx = mapX(ix.toDouble())
-                if (tx in padL until (width - padR)) {
-                    canvas.drawLine(tx.toFloat(), (ay - 1).toFloat(), tx.toFloat(), (ay + 1).toFloat(), p)
+                if (tx in padL until rightX - 2) {
+                    canvas.drawLine(tx.toFloat(), (ay - 1).toFloat(), tx.toFloat(), (ay + 1).toFloat(), lp)
                 }
                 ix++
             }
         }
+
+        // Dashed Y axis + 1px arrow
         if (xMin <= 0.0 && xMax >= 0.0) {
-            val ax = mapX(0.0)
+            val ax = mapX(0.0).coerceIn(padL, width - padR - 1)
             for (y in padT until height - padB step 3) {
-                canvas.drawPoint(ax.toFloat(), y.toFloat(), p)
+                canvas.drawPoint(ax.toFloat(), y.toFloat(), lp)
             }
-            // Arrow on top
-            canvas.drawLine((ax - 2).toFloat(), (padT + 3).toFloat(), ax.toFloat(), padT.toFloat(), p)
-            canvas.drawLine((ax + 2).toFloat(), (padT + 3).toFloat(), ax.toFloat(), padT.toFloat(), p)
+            canvas.drawLine((ax - 2).toFloat(), (padT + 3).toFloat(), ax.toFloat(), padT.toFloat(), lp)
+            canvas.drawLine((ax + 2).toFloat(), (padT + 3).toFloat(), ax.toFloat(), padT.toFloat(), lp)
         }
 
-        // Draw curves (1st solid, 2nd dashed-thick) + integer-x dot markers
+        // Continuous curves + 3x3 integer-x markers
         samplesPerCurve.forEachIndexed { idx, ys ->
             var prevPx = -1
             var prevPy = -1
             for (px in 0 until plotW) {
                 val yv = ys[px]
-                if (!yv.isFinite() || yv < yMin - (yMax - yMin) * 0.2 || yv > yMax + (yMax - yMin) * 0.2) {
+                if (!yv.isFinite() || yv < yMin - (yMax - yMin) * 0.25 || yv > yMax + (yMax - yMin) * 0.25) {
                     prevPx = -1
                     continue
                 }
@@ -305,16 +307,15 @@ object PlotAndTableRenderer {
                 val sy = mapY(yv).coerceIn(padT, height - padB - 1)
                 if (idx == 0 || (px % 2 == 0)) {
                     if (prevPx >= 0 && abs(sy - prevPy) < plotH * 0.75f) {
-                        canvas.drawLine(prevPx.toFloat(), prevPy.toFloat(), sx.toFloat(), sy.toFloat(), p)
+                        canvas.drawLine(prevPx.toFloat(), prevPy.toFloat(), sx.toFloat(), sy.toFloat(), lp)
                     } else {
-                        canvas.drawPoint(sx.toFloat(), sy.toFloat(), p)
+                        canvas.drawPoint(sx.toFloat(), sy.toFloat(), lp)
                     }
                 }
                 prevPx = sx
                 prevPy = sy
             }
 
-            // Integer x markers for first curve
             if (idx == 0) {
                 var ix = kotlin.math.ceil(xMin).toInt()
                 while (ix <= kotlin.math.floor(xMax).toInt()) {
@@ -322,20 +323,12 @@ object PlotAndTableRenderer {
                     if (yv.isFinite() && yv in yMin..yMax) {
                         val sx = mapX(ix.toDouble())
                         val sy = mapY(yv)
-                        canvas.drawRect((sx - 1).toFloat(), (sy - 1).toFloat(), (sx + 1).toFloat(), (sy + 1).toFloat(), p)
+                        canvas.drawRect((sx - 1).toFloat(), (sy - 1).toFloat(), (sx + 2).toFloat(), (sy + 2).toFloat(), fillP)
                     }
                     ix++
                 }
             }
         }
-
-        // Range label at bottom
-        val label = "${trimNum(xMin)}..${trimNum(xMax)}"
-        canvas.drawText(label, padL.toFloat(), (height - 1).toFloat(), p)
         return bmp
-    }
-
-    private fun trimNum(v: Double): String {
-        return if (abs(v - v.roundToInt()) < 1e-6) v.roundToInt().toString() else "%.1f".format(v)
     }
 }

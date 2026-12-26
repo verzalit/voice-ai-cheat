@@ -16,7 +16,41 @@ object BitmapXbmRleEncoder {
         val rleBytes: ByteArray
     )
 
-    fun encodeBitmap(bitmap: Bitmap, luminanceThreshold: Int = 110): EncodedXbm {
+    /**
+     * Auto-crop empty black borders around rendered content with a small padding margin.
+     */
+    fun cropBlackMargins(bitmap: Bitmap, luminanceThreshold: Int = 108, pad: Int = 1): Bitmap {
+        val w = bitmap.width
+        val h = bitmap.height
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        var minX = w
+        var minY = h
+        var maxX = -1
+        var maxY = -1
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                val c = pixels[row + x]
+                val lum = (((c ushr 16) and 0xFF) * 77 + ((c ushr 8) and 0xFF) * 150 + (c and 0xFF) * 29) ushr 8
+                if (lum >= luminanceThreshold) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+            }
+        }
+        if (maxX < minX || maxY < minY) return bitmap
+        val x0 = (minX - pad).coerceAtLeast(0)
+        val y0 = (minY - pad).coerceAtLeast(0)
+        val x1 = (maxX + pad).coerceAtMost(w - 1)
+        val y1 = (maxY + pad).coerceAtMost(h - 1)
+        return Bitmap.createBitmap(bitmap, x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+    }
+
+    fun encodeBitmap(bitmap: Bitmap, luminanceThreshold: Int = 108): EncodedXbm {
         val w = bitmap.width.coerceIn(1, 124)
         val h = bitmap.height.coerceIn(1, 64)
         val pixels = IntArray(w * h)

@@ -30,6 +30,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.voiceaicheat.app.audio.ImaAdpcmDecoder
 import com.voiceaicheat.app.audio.PhoneMicRecorder
 import com.voiceaicheat.app.ble.BleDeviceEvent
 import com.voiceaicheat.app.ble.BleForegroundService
@@ -43,6 +44,7 @@ import com.voiceaicheat.app.data.SubpromptEntity
 import com.voiceaicheat.app.gemini.GeminiStreamingClient
 import com.voiceaicheat.app.protocol.ProtocolCodec
 import com.voiceaicheat.app.render.HybridStreamDispatcher
+import com.voiceaicheat.app.render.RenderFonts
 import com.voiceaicheat.app.ui.components.AmoledGlassBackdrop
 import com.voiceaicheat.app.ui.components.FloatingGlassNavBar
 import com.voiceaicheat.app.ui.components.GlassNavItem
@@ -117,6 +119,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
         )
         super.onCreate(savedInstanceState)
+        RenderFonts.init(this)
 
         settingsStore = SettingsStore(this)
         appSettings = settingsStore.load()
@@ -286,27 +289,35 @@ class MainActivity : ComponentActivity() {
             }
 
             is BleDeviceEvent.AudioRecorded -> {
-                // Dynamic silence gate tuned by Whisper vs Normal sensitivity
                 val isWhisper = (appSettings.micSensitivity == ProtocolCodec.MIC_SENS_WHISPER)
-                val minDurMs = if (isWhisper) 350L else 500L
-                val minRms = if (isWhisper) 65.0 else 180.0
-                if (ev.stats.durationMs < minDurMs || ev.stats.rms < minRms) {
+                val minDurMs = if (isWhisper) 350L else 400L
+                val minPeak98 = if (isWhisper) 320 else 650
+                val minRms = if (isWhisper) 45.0 else 95.0
+                if (ev.stats.durationMs < minDurMs || ev.stats.peak98 < minPeak98 || ev.stats.rms < minRms) {
                     val msg = "Тишина / Не расслышал"
-                    queryStatus = "$msg (${ev.stats.durationMs}мс, RMS=${ev.stats.rms.toInt()})"
+                    queryStatus = "$msg (${ev.stats.durationMs}мс, RMS=${ev.stats.rms.toInt()}, P98=${ev.stats.peak98})"
                     feedItems = emptyList()
                     bleServiceState.value?.sendDisplayText(msg)
                     return
                 }
 
+                // Offline single-gain normalization (zero AGC pumping/dropouts)
+                val normSamples = ImaAdpcmDecoder.normalizePcm(ev.rawSamples, ev.stats.peak98, isWhisper)
+                val normWav = ImaAdpcmDecoder.pcmToWav(normSamples, ev.sampleRate)
+                try {
+                    java.io.File(cacheDir, "last_recording.wav").writeBytes(normWav)
+                } catch (_: Exception) {
+                }
+
                 if (ev.asSubpromptSubjectId != null) {
                     val subjectName = subjectsFlow.value
                         .firstOrNull { it.subject.id == ev.asSubpromptSubjectId }?.subject?.name
-                    generateSubpromptFromWav(ev.asSubpromptSubjectId, subjectName, ev.wavBytes)
+                    generateSubpromptFromWav(ev.asSubpromptSubjectId, subjectName, normWav)
                 } else {
                     when (appSettings.queryMode) {
-                        ProtocolCodec.QUERY_MODE_VERIFY -> runVerifyMode(ev.wavBytes, autoSendSec = 0)
-                        ProtocolCodec.QUERY_MODE_VERIFY_AUTO_2S -> runVerifyMode(ev.wavBytes, autoSendSec = 2)
-                        else -> runStreamQuery(questionText = null, wavBytes = ev.wavBytes)
+                        ProtocolCodec.QUERY_MODE_VERIFY -> runVerifyMode(normWav, autoSendSec = 0)
+                        ProtocolCodec.QUERY_MODE_VERIFY_AUTO_2S -> runVerifyMode(normWav, autoSendSec = 2)
+                        else -> runStreamQuery(questionText = null, wavBytes = normWav)
                     }
                 }
             }
@@ -329,13 +340,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun runVerifyMode(wavBytes: ByteArray, autoSendSec: Int) {
-        val (subjName, _, _) = activeContextInfo()
         queryStatus = "Распознавание речи..."
         lifecycleScope.launch {
             val res = gemini.transcribeWhisper(
                 apiKey = appSettings.apiKey,
                 sttModel = appSettings.sttModel,
-                subjectName = subjName,
                 wavBytes = wavBytes
             )
             res.onSuccess { text ->

@@ -257,25 +257,47 @@ object MathCanvasRenderer {
 
     private class BraceSystemNode(val rows: List<Node>, val square: Boolean) : Node() {
         override fun layout(paint: Paint, fontSize: Float): LayoutBox {
-            val boxes = rows.map { it.layout(paint, (fontSize * 0.9f).coerceAtLeast(8f)) }
+            val boxes = rows.map { it.layout(paint, (fontSize * 0.92f).coerceAtLeast(8f)) }
             if (boxes.isEmpty()) return LayoutBox(0, 10, 8) { _, _, _, _ -> }
-            val gap = 2
+            val gap = 1
             val maxW = boxes.maxOf { it.width }
             val totalH = boxes.sumOf { it.height } + gap * (boxes.size - 1)
-            val braceW = 6
+            val braceW = 7
             return LayoutBox(braceW + maxW + 1, totalH, totalH / 2 + 3) { canvas, ox, oy, p ->
+                val sp = Paint(p).apply {
+                    isAntiAlias = false
+                    style = Paint.Style.STROKE
+                    strokeWidth = 1f
+                }
                 if (square) {
-                    canvas.drawLine((ox + 1).toFloat(), oy.toFloat(), (ox + 1).toFloat(), (oy + totalH - 1).toFloat(), p)
-                    canvas.drawLine((ox + 1).toFloat(), oy.toFloat(), (ox + 4).toFloat(), oy.toFloat(), p)
-                    canvas.drawLine((ox + 1).toFloat(), (oy + totalH - 1).toFloat(), (ox + 4).toFloat(), (oy + totalH - 1).toFloat(), p)
+                    canvas.drawLine((ox + 2).toFloat(), oy.toFloat(), (ox + 2).toFloat(), (oy + totalH - 1).toFloat(), sp)
+                    canvas.drawLine((ox + 2).toFloat(), oy.toFloat(), (ox + 5).toFloat(), oy.toFloat(), sp)
+                    canvas.drawLine((ox + 2).toFloat(), (oy + totalH - 1).toFloat(), (ox + 5).toFloat(), (oy + totalH - 1).toFloat(), sp)
                 } else {
+                    // Smooth rounded 1px curly brace (V1 style)
+                    val topY = oy
+                    val botY = oy + totalH - 1
                     val midY = oy + totalH / 2
-                    canvas.drawLine((ox + 2).toFloat(), (oy + 1).toFloat(), (ox + 2).toFloat(), (midY - 2).toFloat(), p)
-                    canvas.drawLine((ox + 2).toFloat(), (midY + 2).toFloat(), (ox + 2).toFloat(), (oy + totalH - 2).toFloat(), p)
-                    canvas.drawLine((ox + 2).toFloat(), (oy + 1).toFloat(), (ox + 4).toFloat(), oy.toFloat(), p)
-                    canvas.drawLine((ox + 2).toFloat(), (oy + totalH - 2).toFloat(), (ox + 4).toFloat(), (oy + totalH - 1).toFloat(), p)
-                    canvas.drawLine(ox.toFloat(), midY.toFloat(), (ox + 2).toFloat(), (midY - 1).toFloat(), p)
-                    canvas.drawLine(ox.toFloat(), midY.toFloat(), (ox + 2).toFloat(), (midY + 1).toFloat(), p)
+                    val spineX = ox + 3
+                    // Top curve
+                    canvas.drawPoint((spineX + 2).toFloat(), topY.toFloat(), sp)
+                    canvas.drawPoint((spineX + 1).toFloat(), topY.toFloat(), sp)
+                    canvas.drawPoint(spineX.toFloat(), (topY + 1).toFloat(), sp)
+                    // Upper & lower straight segments
+                    if (midY - 2 > topY + 1) {
+                        canvas.drawLine(spineX.toFloat(), (topY + 2).toFloat(), spineX.toFloat(), (midY - 2).toFloat(), sp)
+                    }
+                    if (botY - 2 > midY + 1) {
+                        canvas.drawLine(spineX.toFloat(), (midY + 2).toFloat(), spineX.toFloat(), (botY - 2).toFloat(), sp)
+                    }
+                    // Center beak pointing left
+                    canvas.drawPoint((spineX - 1).toFloat(), (midY - 1).toFloat(), sp)
+                    canvas.drawPoint((ox + 1).toFloat(), midY.toFloat(), sp)
+                    canvas.drawPoint((spineX - 1).toFloat(), (midY + 1).toFloat(), sp)
+                    // Bottom curve
+                    canvas.drawPoint(spineX.toFloat(), (botY - 1).toFloat(), sp)
+                    canvas.drawPoint((spineX + 1).toFloat(), botY.toFloat(), sp)
+                    canvas.drawPoint((spineX + 2).toFloat(), botY.toFloat(), sp)
                 }
                 var cy = oy
                 for (b in boxes) {
@@ -405,12 +427,21 @@ object MathCanvasRenderer {
 
     private fun copyPaint(src: Paint, sizePx: Float): Paint = Paint(src).apply {
         textSize = sizePx
-        isAntiAlias = false
+        typeface = RenderFonts.dejavu
+        isAntiAlias = true
         isFilterBitmap = false
     }
 
+    private val linePaint: Paint
+        get() = Paint().apply {
+            color = Color.WHITE
+            isAntiAlias = false
+            style = Paint.Style.STROKE
+            strokeWidth = 1f
+        }
+
     private fun drawVectorSymbol(canvas: Canvas, sym: Char, x: Int, y: Int, w: Int, h: Int, p: Paint) {
-        val sp = Paint(p).apply { style = Paint.Style.STROKE; strokeWidth = 1f }
+        val sp = linePaint
         val midY = y + h / 2
         val midX = x + w / 2
         when (sym) {
@@ -504,8 +535,8 @@ object MathCanvasRenderer {
         val node = LatexParser(processed).parseAll()
         val basePaint = Paint().apply {
             color = Color.WHITE
-            typeface = Typeface.MONOSPACE
-            isAntiAlias = false
+            typeface = RenderFonts.dejavu
+            isAntiAlias = true // Smooth DejaVuSans -> crisp 1-bit threshold in BitmapXbmRleEncoder
             isFilterBitmap = false
             strokeWidth = 1f
         }
@@ -517,12 +548,12 @@ object MathCanvasRenderer {
             if (box.width <= maxWidth - 2 && box.height <= maxHeight - 2) break
         }
 
-        val w = (chosen.width + 2).coerceIn(1, maxWidth)
-        val h = (chosen.height + 2).coerceIn(1, maxHeight)
+        val w = (chosen.width + 4).coerceIn(1, maxWidth)
+        val h = (chosen.height + 4).coerceIn(1, maxHeight)
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         canvas.drawColor(Color.BLACK)
-        chosen.draw(canvas, 1, 1, basePaint)
-        return bmp
+        chosen.draw(canvas, 2, 2, basePaint)
+        return BitmapXbmRleEncoder.cropBlackMargins(bmp, luminanceThreshold = 108, pad = 1)
     }
 }

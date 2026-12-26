@@ -77,22 +77,49 @@ object ImaAdpcmDecoder {
     data class PcmStats(
         val durationMs: Long,
         val rms: Double,
-        val peak: Int
+        val peak: Int,
+        val peak98: Int
     )
 
     fun computePcmStats(samples: ShortArray, sampleRate: Int = 16000): PcmStats {
-        if (samples.isEmpty() || sampleRate <= 0) return PcmStats(0L, 0.0, 0)
+        if (samples.isEmpty() || sampleRate <= 0) return PcmStats(0L, 0.0, 0, 0)
         var sumSq = 0.0
         var peak = 0
-        for (s in samples) {
-            val v = s.toInt()
+        val absSamples = IntArray(samples.size)
+        for (i in samples.indices) {
+            val v = samples[i].toInt()
             val av = if (v < 0) -v else v
+            absSamples[i] = av
             if (av > peak) peak = av
             sumSq += v.toDouble() * v.toDouble()
         }
+        absSamples.sort()
+        val p98Idx = ((samples.size - 1) * 98) / 100
+        val peak98 = absSamples[p98Idx]
         val rms = kotlin.math.sqrt(sumSq / samples.size.toDouble())
         val durMs = (samples.size * 1000L) / sampleRate
-        return PcmStats(durMs, rms, peak)
+        return PcmStats(durMs, rms, peak, peak98)
+    }
+
+    /**
+     * Offline single-gain normalization across the entire recording (zero pumping/AGC artifacts).
+     * Soft-clips only rare transient clicks above ±28000.
+     */
+    fun normalizePcm(samples: ShortArray, peak98: Int, isWhisper: Boolean): ShortArray {
+        if (samples.isEmpty()) return samples
+        val maxGain = if (isWhisper) 14.0f else 6.0f
+        val gain = (22000f / peak98.coerceAtLeast(1).toFloat()).coerceAtMost(maxGain)
+        val out = ShortArray(samples.size)
+        for (i in samples.indices) {
+            val v = samples[i] * gain
+            val limited = when {
+                v > 28000f -> 28000f + 4760f * kotlin.math.tanh(((v - 28000f) / 4760f).toDouble()).toFloat()
+                v < -28000f -> -28000f + 4760f * kotlin.math.tanh(((v + 28000f) / 4760f).toDouble()).toFloat()
+                else -> v
+            }
+            out[i] = limited.toInt().coerceIn(-32768, 32767).toShort()
+        }
+        return out
     }
 
     /**

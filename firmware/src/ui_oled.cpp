@@ -218,16 +218,16 @@ void UiOled::renderWaiting(const UiSnapshot& snap) {
 
 void UiOled::renderPreview(const UiSnapshot& snap) {
     u8g2.setFont(u8g2_font_6x12_t_cyrillic);
-    renderWrappedBlock(snap.previewText ? snap.previewText : "", 10, 4, 12);
+    renderWrappedBlock(snap.previewText ? snap.previewText : "", 10, 3, 12);
 
-    u8g2.drawHLine(0, 52, 128);
+    u8g2.drawHLine(0, 49, 128);
     u8g2.setFont(u8g2_font_5x8_t_cyrillic);
     if (snap.previewCountdownSec > 0) {
         char foot[48];
-        snprintf(foot, sizeof(foot), "OK:Отпр(%u) DN:Отмена", snap.previewCountdownSec);
-        u8g2.drawUTF8(2, 62, foot);
+        snprintf(foot, sizeof(foot), "OK:Отпр(%u)  DN:Отм", snap.previewCountdownSec);
+        u8g2.drawUTF8(2, 60, foot);
     } else {
-        u8g2.drawUTF8(2, 62, "OK:Отпр   DN:Отмена");
+        u8g2.drawUTF8(2, 60, "OK:Отпр   DN:Отм");
     }
 }
 

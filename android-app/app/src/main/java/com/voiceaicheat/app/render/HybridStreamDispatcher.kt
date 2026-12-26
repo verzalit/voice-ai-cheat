@@ -3,10 +3,10 @@ package com.voiceaicheat.app.render
 import android.graphics.Bitmap
 
 /**
- * Splits a live Gemini SSE text stream into:
- * - Immediate plain text chunks (sent via STREAM_TEXT_CHUNK for instant live typing)
- * - 2D blocks (LaTeX formulas, systems, coordinate tables, PLOT directives) rendered
- *   into 1-bit XBM + PackBits RLE (sent via STREAM_BITMAP_RLE and shown inline on Android).
+ * Splits a live Gemini SSE stream into:
+ * - Clean plain text chunks (ZERO raw '$' or LaTeX commands ever leak into STREAM_TEXT_CHUNK!)
+ * - Crisp 2D DejaVuSans 1-bit XBM blocks (formulas, inline $...$ expressions with _/^/\\frac/\\sqrt,
+ *   cases/bmatrix systems, open coordinate tables, clean plots).
  */
 class HybridStreamDispatcher(
     private val onText: (String) -> Unit,
@@ -41,7 +41,7 @@ class HybridStreamDispatcher(
             inLatexEnv = false
         }
         pendingTableRowX?.let { rx ->
-            onText(rx + "\n")
+            onText(stripSimpleDollars(rx) + "\n")
             pendingTableRowX = null
         }
     }
@@ -49,11 +49,7 @@ class HybridStreamDispatcher(
     private fun processLine(rawLine: String) {
         val trimmed = rawLine.trim()
         if (trimmed.isEmpty()) {
-            if (inLatexEnv) {
-                envBuf.append('\n')
-            } else {
-                onText("\n")
-            }
+            if (inLatexEnv) envBuf.append('\n') else onText("\n")
             return
         }
 
@@ -68,7 +64,7 @@ class HybridStreamDispatcher(
             return
         }
 
-        // Coordinate table detection: "x: -2 | -1 | 0" followed by "y: 4 | 1 | 0"
+        // Open coordinate table detection: "x: -2 | -1 | 0" followed by "y: 4 | 1 | 0"
         if (pendingTableRowX != null) {
             val rx = pendingTableRowX!!
             pendingTableRowX = null
@@ -80,7 +76,7 @@ class HybridStreamDispatcher(
                     return
                 }
             }
-            onText(rx + "\n")
+            onText(stripSimpleDollars(rx) + "\n")
         }
         if (isTableRow(trimmed, "x")) {
             pendingTableRowX = trimmed
@@ -109,34 +105,72 @@ class HybridStreamDispatcher(
             return
         }
 
-        // Single-line 2D formula detection
-        if (looksLike2dFormula(trimmed)) {
-            emitFormulaBlock(trimmed)
-            return
+        // Any line with real LaTeX / subscript / superscript / inline math formula -> render 1-bit block
+        when (val classified = classifyLine(trimmed)) {
+            is LineAction.RenderMath -> emitFormulaBlock(classified.expression)
+            is LineAction.PlainText -> onText(classified.cleanText + "\n")
         }
-
-        // Plain prose line -> stream immediately!
-        onText(rawLine + "\n")
     }
 
     private fun emitFormulaBlock(latex: String) {
-        val bmp = MathCanvasRenderer.renderFormula(latex)
+        // Strip inline '$' delimiters around sub-expressions while preserving LaTeX commands
+        val clean = latex.replace("$$", "").replace("$", "").trim()
+        val bmp = MathCanvasRenderer.renderFormula(clean)
         val enc = BitmapXbmRleEncoder.encodeBitmap(bmp)
-        onBitmap(bmp, enc, latex)
+        onBitmap(bmp, enc, clean)
+    }
+
+    sealed class LineAction {
+        data class PlainText(val cleanText: String) : LineAction()
+        data class RenderMath(val expression: String) : LineAction()
     }
 
     companion object {
+        private val INLINE_MATH_RE = Regex("""\$([^$]+)\$""")
+        private val HAS_MATH_SYNTAX_RE = Regex("""(\\[a-zA-Z]+|\^|_|\{|\})""")
+
         fun isTableRow(line: String, prefix: String): Boolean {
             return line.startsWith("$prefix:", ignoreCase = true) && line.contains('|')
         }
 
         fun looksLike2dFormula(line: String): Boolean {
             if (line.contains("\\frac") || line.contains("\\sqrt") ||
-                line.contains("\\int") || line.contains("\\sum") || line.contains("\\prod")
+                line.contains("\\int") || line.contains("\\sum") || line.contains("\\prod") ||
+                line.contains("\\begin{")
             ) return true
             if (line.startsWith("$$") && line.endsWith("$$")) return true
             if (line.contains("^{") || line.contains("_{")) return true
+            if (Regex("""[a-zA-Zа-яА-Я0-9)][_^][a-zA-Z0-9{(]""").containsMatchIn(line)) return true
             return false
+        }
+
+        /**
+         * Strips trivial "$1$" / "$x$" wrappers cleanly to plain text.
+         * Never leaves any raw '$' or LaTeX command inside PlainText output!
+         */
+        fun classifyLine(rawLine: String): LineAction {
+            val trimmed = rawLine.trim()
+            if (looksLike2dFormula(trimmed)) {
+                return LineAction.RenderMath(trimmed)
+            }
+
+            // Check every inline $...$ span
+            val matches = INLINE_MATH_RE.findAll(trimmed).toList()
+            if (matches.isNotEmpty()) {
+                val hasComplexMath = matches.any { HAS_MATH_SYNTAX_RE.containsMatchIn(it.groupValues[1]) }
+                if (hasComplexMath) {
+                    return LineAction.RenderMath(trimmed)
+                }
+                // Simple "$1$", "$x$", "$2 + 2 = 4$" -> cleanly strip '$'
+                return LineAction.PlainText(stripSimpleDollars(trimmed))
+            }
+
+            // Safety net: strip any stray '$' or backslash command leak
+            return LineAction.PlainText(stripSimpleDollars(trimmed))
+        }
+
+        fun stripSimpleDollars(s: String): String {
+            return s.replace("$$", "").replace("$", "").trim()
         }
     }
 }

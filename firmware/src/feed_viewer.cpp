@@ -232,12 +232,12 @@ void FeedViewer::layoutTextEntry(U8G2& u8g2, const FeedEntry& e) {
         curX = 0;
     };
 
-    auto measureStr = [&](const char* s, size_t n, bool bold) -> int {
+    auto measureStr = [&](const char* s, size_t n, bool /*bold*/) -> int {
         char tmp[132];
         const size_t c = (n < sizeof(tmp) - 1) ? n : (sizeof(tmp) - 1);
         memcpy(tmp, s, c);
         tmp[c] = '\0';
-        return u8g2.getUTF8Width(tmp) + (bold ? 1 : 0);
+        return u8g2.getUTF8Width(tmp);
     };
 
     auto flushWord = [&]() {
@@ -397,13 +397,14 @@ void FeedViewer::render(U8G2& u8g2) {
             if (l.type == 0) {
                 int x = 1;
                 const int baseline = y + LINE_HEIGHT - 2;
+                bool allBold = (l.spanCount > 0);
                 for (uint8_t s = 0; s < l.spanCount; ++s) {
                     const FeedSpan& sp = spans_[l.spanStart + s];
+                    if (!sp.bold) allBold = false;
                     size_t off = 0;
                     while (off < sp.textLen) {
                         size_t chunk = sp.textLen - off;
                         if (chunk >= sizeof(spanBuf)) chunk = sizeof(spanBuf) - 1;
-                        // Avoid splitting UTF-8 codepoint across temporary draw buffer
                         while (chunk < (sp.textLen - off) &&
                                chunk > 1 &&
                                ((static_cast<uint8_t>(spanText_[sp.textOffset + off + chunk]) & 0xC0) == 0x80)) {
@@ -411,14 +412,17 @@ void FeedViewer::render(U8G2& u8g2) {
                         }
                         memcpy(spanBuf, &spanText_[sp.textOffset + off], chunk);
                         spanBuf[chunk] = '\0';
+                        // Single-pass crisp draw (no +1px bold blotching on 6px Cyrillic OLED)
                         u8g2.drawUTF8(x, baseline, spanBuf);
-                        if (sp.bold) {
-                            u8g2.drawUTF8(x + 1, baseline, spanBuf);
-                            x += u8g2.getUTF8Width(spanBuf) + 1;
-                        } else {
-                            x += u8g2.getUTF8Width(spanBuf);
-                        }
+                        x += u8g2.getUTF8Width(spanBuf);
                         off += chunk;
+                    }
+                }
+                // Underline full-line headings with a crisp 1px dotted line
+                if (allBold && x > 3) {
+                    const int uy = baseline + 1;
+                    for (int ux = 1; ux < x; ux += 2) {
+                        u8g2.drawPixel(ux, uy);
                     }
                 }
             } else {

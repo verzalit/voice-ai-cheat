@@ -43,12 +43,9 @@ private:
 
     static constexpr uint8_t kChunkQueueDepth = 20; // ~600ms buffer against BLE/OLED jitter
     static constexpr float kDcBlockR = 0.969f;      // ~80 Hz high-pass at 16 kHz
-    static constexpr float kAgcTargetRms = 4200.0f; // Target ~-18 dBFS for crisp whisper & speech
-    static constexpr float kAgcMinGain = 0.5f;
-    static constexpr float kAgcMaxGain = 14.0f;     // Up to +23 dB boost for whisper
-    static constexpr float kAgcNoiseFloorWhisper = 110.0f;
-    static constexpr float kAgcNoiseFloorNormal  = 220.0f;
-    static constexpr float kAgcSilenceGain = 1.0f;  // Drop gain to 1x in silence (never pump hiss)
+    static constexpr float kLinearGain = 4.0f;      // Pure linear gain (equivalent to s24 >> 6)
+    static constexpr float kLimiterKnee = 26000.0f; // 100% linear below ±26000; smooth clip above
+    static constexpr float kLimiterMax = 32760.0f;
 
     static void captureTaskEntry(void* arg);
     void captureTaskLoop();
@@ -68,11 +65,9 @@ private:
     TaskHandle_t captureTask_ = nullptr;
 
     volatile proto::MicSensitivity sensitivity_ = proto::MicSensitivity::WHISPER;
-    // DC-blocker & soft AGC state
+    // DC-blocker state (pure linear audio path — no AGC/noise-gate pumping)
     float dcPrevX_ = 0.0f;
     float dcPrevY_ = 0.0f;
-    float agcEnv_ = 0.0f;
-    float agcGain_ = kAgcSilenceGain;
 
     // IMA-ADPCM step index carried between blocks (each block also carries predictor+step_index)
     int8_t adpcmStepIndex_ = 0;

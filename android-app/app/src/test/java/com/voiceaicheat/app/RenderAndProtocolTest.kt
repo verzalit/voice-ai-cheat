@@ -1,5 +1,6 @@
 package com.voiceaicheat.app
 
+import com.voiceaicheat.app.audio.ImaAdpcmDecoder
 import com.voiceaicheat.app.protocol.ProtocolCodec
 import com.voiceaicheat.app.render.BitmapXbmRleEncoder
 import com.voiceaicheat.app.render.HybridStreamDispatcher
@@ -63,10 +64,28 @@ class RenderAndProtocolTest {
     }
 
     @Test
-    fun hybridDispatcherDetectsFormulaLines() {
-        assertTrue(HybridStreamDispatcher.looksLike2dFormula("x = \\frac{-b}{2a}"))
-        assertTrue(HybridStreamDispatcher.looksLike2dFormula("\\sqrt{x^2 + 1}"))
-        assertFalse(HybridStreamDispatcher.looksLike2dFormula("2 + 2 = **4**"))
-        assertTrue(HybridStreamDispatcher.isTableRow("x: -2 | -1 | 0", "x"))
+    fun hybridDispatcherNeverLeaksDollarToPlainText() {
+        val roots = HybridStreamDispatcher.classifyLine("Корни: \$x_1 = 2\$, \$x_2 = 3\$")
+        assertTrue("Expected inline subscript line to render as 2D math block", roots is HybridStreamDispatcher.LineAction.RenderMath)
+
+        val coeff = HybridStreamDispatcher.classifyLine("Коэффициент при \$x^2\$ равен \$1\$.")
+        assertTrue("Expected inline exponent line to render as 2D math block", coeff is HybridStreamDispatcher.LineAction.RenderMath)
+
+        val simple = HybridStreamDispatcher.classifyLine("Число \$1\$ и переменная \$x\$.")
+        assertTrue(simple is HybridStreamDispatcher.LineAction.PlainText)
+        val clean = (simple as HybridStreamDispatcher.LineAction.PlainText).cleanText
+        assertFalse("Dollar sign must never leak to plain text: $clean", clean.contains('$'))
+        assertEquals("Число 1 и переменная x.", clean)
+    }
+
+    @Test
+    fun offlineNormalizationUsesSingleGain() {
+        val raw = ShortArray(1000) { i -> if (i % 2 == 0) 2000 else -2000 }
+        val stats = ImaAdpcmDecoder.computePcmStats(raw, 16000)
+        assertEquals(2000, stats.peak98)
+        val norm = ImaAdpcmDecoder.normalizePcm(raw, stats.peak98, isWhisper = false)
+        // gain = min(6.0, 22000 / 2000) = 6.0 -> 2000 * 6 = 12000
+        assertEquals(12000, norm[0].toInt())
+        assertEquals(-12000, norm[1].toInt())
     }
 }

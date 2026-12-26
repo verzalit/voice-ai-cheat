@@ -55,10 +55,10 @@ class GeminiStreamingClient {
 
     private val baseSystemRule =
         "Ты компактная шпаргалка на OLED-экране 128x64. Отвечай на русском языке максимально кратко, точно и по делу, без воды и вступлений. " +
-            "Ключевые термины и выводы выделяй **жирным**. Не используй Markdown-таблицы. " +
+            "Ключевые термины и выводы выделяй **жирным**. Не используй Markdown-таблицы и не оборачивай обычные числа в знаки $. " +
             "Для формул в точных науках используй LaTeX отдельной строкой (\\frac, \\sqrt, ^{}, _{}, \\begin{cases}...\\end{cases}, \\begin{bmatrix}...\\end{bmatrix}). " +
-            "Для таблицы значений выведи две строки: 'x: -2 | -1 | 0 | 1 | 2' и 'y: 4 | 1 | 0 | 1 | 4'. " +
-            "Для графика функции выведи отдельной строкой: 'PLOT: выражение @ xmin, xmax' (до 2 функций через ';'). " +
+            "Перед любым графиком ВСЕГДА сначала выводи компактную таблицу из 5 целых точек двумя строками: 'x: -2 | -1 | 0 | 1 | 2' и 'y: 4 | 1 | 0 | 1 | 4'. " +
+            "Сам график функции выводи отдельной строкой: 'PLOT: выражение @ xmin, xmax' (до 2 функций через ';'). " +
             "Если в аудио только тишина, фоновое шипение, клики или неразборчивый шум без осмысленной речи — верни СТРОГО: CMD:SILENCE"
 
     suspend fun streamAnswer(
@@ -326,15 +326,16 @@ class GeminiStreamingClient {
     suspend fun transcribeWhisper(
         apiKey: String,
         sttModel: String,
-        subjectName: String?,
         wavBytes: ByteArray
     ): Result<String> = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) {
             return@withContext Result.failure(GeminiFriendlyException("Не задан API-ключ"))
         }
-        val hint = if (!subjectName.isNullOrBlank()) "Контекст и термины предмета: $subjectName." else ""
-        val prompt = "Расшифруй речь максимально точно (возможен тихий шёпот). Верни ТОЛЬКО текст вопроса без комментариев. $hint " +
-            "Если в аудио только тишина, фоновое шипение, клики или неразборчивый шум без осмысленной речи — верни СТРОГО: CMD:SILENCE"
+        // Verbatim prompt WITHOUT leading jargon hints so STT doesn't hallucinate wrong terms
+        val prompt = "Сделай дословную точную транскрипцию речи на русском языке. " +
+            "Математические формулы записывай просто (например: x^2, y = 2x + 1). " +
+            "Не додумывай слова и не добавляй комментарии — верни ТОЛЬКО услышанный текст. " +
+            "Если в аудио только тишина, шипение, клики или неразборчивый шум без речи — верни СТРОГО: CMD:SILENCE"
         callGenerateOnce(apiKey, sttModel, prompt, wavBytes)
     }
 

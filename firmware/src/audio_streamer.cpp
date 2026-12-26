@@ -148,13 +148,12 @@ bool AudioStreamer::begin() {
         return false;
     }
 
-    Serial.printf("[AUDIO] I2S=%s sampleRate=%lu block=%u AGC=%.1f..%.1fx targetRMS=%.0f\n",
+    Serial.printf("[AUDIO] I2S=%s sampleRate=%lu block=%u LINEAR gain=%.1fx knee=%.0f\n",
                   i2sOk_ ? "OK" : "ERR",
                   static_cast<unsigned long>(proto::AUDIO_SAMPLE_RATE),
                   proto::AUDIO_BLOCK_SAMPLES,
-                  kAgcMinGain,
-                  kAgcMaxGain,
-                  kAgcTargetRms);
+                  kLinearGain,
+                  kLimiterKnee);
     return i2sOk_;
 }
 
@@ -163,8 +162,6 @@ bool AudioStreamer::startRecording() {
 
     xQueueReset(chunkQueue_);
     adpcmStepIndex_ = 0; // Reset once per recording; carried continuously between chunks
-    agcGain_ = kAgcSilenceGain;
-    agcEnv_ = 0.0f;
     chunksSent_ = 0;
     bytesSent_ = 0;
     droppedChunks_ = 0;
@@ -203,35 +200,24 @@ uint32_t AudioStreamer::getRecordingDurationMs() const {
 int16_t AudioStreamer::processSample(int32_t rawWord) {
     // INMP441 sends 24-bit signed audio aligned in MSB of 32-bit word
     const int32_t s24 = rawWord >> 8;
-    const float raw16 = static_cast<float>(s24) / 256.0f;
+    // Fixed linear scaling: equivalent to s24 >> 6 (~4x over s24 >> 8)
+    const float raw = (static_cast<float>(s24) / 256.0f) * kLinearGain;
 
-    // 1) 1st-order DC blocker (~80 Hz high-pass) BEFORE gain so DC bias is never boosted
-    const float hp = raw16 - dcPrevX_ + kDcBlockR * dcPrevY_;
-    dcPrevX_ = raw16;
+    // 1st-order DC blocker (~80 Hz high-pass at 16 kHz)
+    const float hp = raw - dcPrevX_ + kDcBlockR * dcPrevY_;
+    dcPrevX_ = raw;
     dcPrevY_ = hp;
 
-    // 2) Envelope tracker + fast-attack / smooth-release soft AGC
-    const float absVal = fabsf(hp);
-    const float envCoef = (absVal > agcEnv_) ? 0.02f : 0.0005f;
-    agcEnv_ += envCoef * (absVal - agcEnv_);
-
-    float desiredGain = kAgcSilenceGain;
-    const float noiseFloor = (sensitivity_ == proto::MicSensitivity::WHISPER)
-        ? kAgcNoiseFloorWhisper
-        : kAgcNoiseFloorNormal;
-    if (agcEnv_ > noiseFloor) {
-        desiredGain = kAgcTargetRms / agcEnv_;
+    // Purely linear inside [-26000, +26000]; smooth soft-limiter only on extreme peaks
+    float limited = hp;
+    if (hp > kLimiterKnee) {
+        const float headroom = kLimiterMax - kLimiterKnee;
+        limited = kLimiterKnee + headroom * tanhf((hp - kLimiterKnee) / headroom);
+    } else if (hp < -kLimiterKnee) {
+        const float headroom = kLimiterMax - kLimiterKnee;
+        limited = -kLimiterKnee + headroom * tanhf((hp + kLimiterKnee) / headroom);
     }
-    if (desiredGain < kAgcMinGain) desiredGain = kAgcMinGain;
-    if (desiredGain > kAgcMaxGain) desiredGain = kAgcMaxGain;
 
-    // Fast drop on loud peaks / silence gate, smooth rise on quiet whisper
-    const float gainCoef = (desiredGain < agcGain_) ? 0.015f : 0.0008f;
-    agcGain_ += gainCoef * (desiredGain - agcGain_);
-
-    // 3) Soft limiter (tanh saturation) prevents hard int16 clipping & dropouts
-    const float amplified = hp * agcGain_;
-    const float limited = 32767.0f * tanhf(amplified / 32767.0f);
     const int32_t out = static_cast<int32_t>(lrintf(limited));
     return static_cast<int16_t>(clampI32(out, -32768, 32767));
 }

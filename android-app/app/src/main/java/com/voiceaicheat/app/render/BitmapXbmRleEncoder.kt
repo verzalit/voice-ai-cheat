@@ -77,6 +77,47 @@ object BitmapXbmRleEncoder {
     }
 
     /**
+     * Reconstructs a strict 1-bit ARGB_8888 Bitmap (pixels strictly 0xFFFFFFFF or 0xFF000000)
+     * directly from encoded XBM bytes for 100% WYSIWYG OLED preview in the Android app.
+     */
+    fun xbmToMonochromeBitmap(encoded: EncodedXbm): Bitmap {
+        val w = encoded.width.coerceAtLeast(1)
+        val h = encoded.height.coerceAtLeast(1)
+        val rowBytes = (w + 7) / 8
+        val pixels = IntArray(w * h)
+        for (y in 0 until h) {
+            val rowOff = y * rowBytes
+            val pixOff = y * w
+            for (x in 0 until w) {
+                val byteIdx = rowOff + (x ushr 3)
+                val bitSet = byteIdx < encoded.xbmBytes.size &&
+                    ((encoded.xbmBytes[byteIdx].toInt() and (1 shl (x and 7))) != 0)
+                pixels[pixOff + x] = if (bitSet) 0xFFFFFFFF.toInt() else 0xFF000000.toInt()
+            }
+        }
+        return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    /** Pure-JVM pixel decoder for unit tests (strictly 0xFFFFFFFF or 0xFF000000). */
+    fun xbmToMonochromePixels(encoded: EncodedXbm): IntArray {
+        val w = encoded.width.coerceAtLeast(1)
+        val h = encoded.height.coerceAtLeast(1)
+        val rowBytes = (w + 7) / 8
+        val pixels = IntArray(w * h)
+        for (y in 0 until h) {
+            val rowOff = y * rowBytes
+            val pixOff = y * w
+            for (x in 0 until w) {
+                val byteIdx = rowOff + (x ushr 3)
+                val bitSet = byteIdx < encoded.xbmBytes.size &&
+                    ((encoded.xbmBytes[byteIdx].toInt() and (1 shl (x and 7))) != 0)
+                pixels[pixOff + x] = if (bitSet) 0xFFFFFFFF.toInt() else 0xFF000000.toInt()
+            }
+        }
+        return pixels
+    }
+
+    /**
      * PackBits RLE encoder matching firmware/src/feed_viewer.cpp decodePackBits():
      *   - (ctrl & 0x80) != 0: repeat next byte (ctrl & 0x7F) + 1 times
      *   - else: copy next (ctrl + 1) literal bytes

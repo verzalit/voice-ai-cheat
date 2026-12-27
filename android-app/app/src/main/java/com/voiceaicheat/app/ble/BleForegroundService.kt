@@ -30,8 +30,24 @@ import android.os.ParcelUuid
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.voiceaicheat.app.audio.ImaAdpcmDecoder
+import com.voiceaicheat.app.audio.PhoneMicRecorder
+import com.voiceaicheat.app.data.AppDatabase
+import com.voiceaicheat.app.data.AppSettings
+import com.voiceaicheat.app.data.SettingsStore
+import com.voiceaicheat.app.data.SubjectEntity
 import com.voiceaicheat.app.data.SubjectWithSubprompts
+import com.voiceaicheat.app.data.SubpromptEntity
+import com.voiceaicheat.app.gemini.GeminiStreamingClient
+import com.voiceaicheat.app.gemini.GroqWhisperClient
 import com.voiceaicheat.app.protocol.ProtocolCodec
+import com.voiceaicheat.app.render.HybridStreamDispatcher
+import com.voiceaicheat.app.render.RenderFonts
+import com.voiceaicheat.app.ui.screens.HybridFeedItem
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -39,6 +55,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.ArrayDeque
 
@@ -93,6 +110,16 @@ data class BleUiState(
     val lastLog: String = ""
 )
 
+data class QueryUiState(
+    val queryStatus: String = "",
+    val lastTtftMs: Long? = null,
+    val lastModelUsed: String = "",
+    val lastQuestion: String = "",
+    val awaitingConfirm: Boolean = false,
+    val feedItems: List<HybridFeedItem> = emptyList(),
+    val dictatingSubjectId: Int? = null
+)
+
 @SuppressLint("MissingPermission")
 class BleForegroundService : Service() {
 
@@ -102,12 +129,34 @@ class BleForegroundService : Service() {
 
     private val binder = LocalBinder()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val _uiState = MutableStateFlow(BleUiState())
     val uiState: StateFlow<BleUiState> = _uiState.asStateFlow()
 
+    private val _queryState = MutableStateFlow(QueryUiState())
+    val queryState: StateFlow<QueryUiState> = _queryState.asStateFlow()
+
+    private val _settings = MutableStateFlow(AppSettings())
+    val settings: StateFlow<AppSettings> = _settings.asStateFlow()
+
+    private val _subjects = MutableStateFlow<List<SubjectWithSubprompts>>(emptyList())
+    val subjects: StateFlow<List<SubjectWithSubprompts>> = _subjects.asStateFlow()
+
     private val _events = MutableSharedFlow<BleDeviceEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<BleDeviceEvent> = _events.asSharedFlow()
+
+    private lateinit var settingsStore: SettingsStore
+    private lateinit var db: AppDatabase
+    private val gemini = GeminiStreamingClient()
+    private val groq = GroqWhisperClient()
+    private val phoneMic = PhoneMicRecorder()
+
+    private var activeQueryJob: Job? = null
+    private var activeRecordingSessionId = 0L
+    private var pendingPreviewSessionId = 0L
+    private var pendingPreviewText: String? = null
+    private var answerSeq = 1L
 
     private var btAdapter: BluetoothAdapter? = null
     private var scanner: BluetoothLeScanner? = null
@@ -351,9 +400,35 @@ class BleForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        RenderFonts.init(this)
+        settingsStore = SettingsStore(this)
+        _settings.value = settingsStore.load()
+        db = AppDatabase.getInstance(this)
+
         val mgr = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         btAdapter = mgr.adapter
         createNotificationChannel()
+
+        // Single source of truth: DB observation & BLE event pipeline live inside the Service
+        serviceScope.launch {
+            db.seedDefaultsIfEmpty()
+            db.contextDao().observeAll().collect { list ->
+                _subjects.value = list
+                val cur = _settings.value
+                if (list.isNotEmpty() && list.none { it.subject.id == cur.activeSubjectId }) {
+                    val updated = cur.copy(
+                        activeSubjectId = list.first().subject.id,
+                        activeSubpromptId = ProtocolCodec.ID_NONE
+                    )
+                    _settings.value = updated
+                    settingsStore.save(updated)
+                }
+                syncContextToEsp32()
+            }
+        }
+        serviceScope.launch {
+            _events.collect { ev -> handleDeviceEvent(ev) }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -369,11 +444,481 @@ class BleForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
+        activeQueryJob?.cancel()
+        serviceScope.cancel()
         userWantsConnection = false
         mainHandler.removeCallbacksAndMessages(null)
         stopScanInternal()
         disconnectInternal()
         super.onDestroy()
+    }
+
+    // ---- Public UI actions (single source of truth) ----
+
+    fun sendTextQuestion(q: String) {
+        val trimmed = q.trim()
+        if (trimmed.isNotEmpty()) {
+            runStreamQuery(questionText = trimmed, wavBytes = null)
+        }
+    }
+
+    fun confirmPendingQuery() {
+        val txt = pendingPreviewText
+        pendingPreviewSessionId = 0L
+        pendingPreviewText = null
+        _queryState.update { it.copy(awaitingConfirm = false) }
+        if (!txt.isNullOrBlank()) {
+            // Send verified text only (matches ESP32 OK button)
+            runStreamQuery(questionText = txt, wavBytes = null)
+        }
+    }
+
+    fun selectContext(subjectId: Int, subpromptId: Int) {
+        val updated = _settings.value.copy(activeSubjectId = subjectId, activeSubpromptId = subpromptId)
+        _settings.value = updated
+        settingsStore.save(updated)
+        sendContextSelect(subjectId, subpromptId)
+    }
+
+    fun saveSettings(updated: AppSettings) {
+        _settings.value = updated
+        settingsStore.save(updated)
+        val st = _uiState.value
+        if (st.connectionState == BleConnectionState.READY) {
+            sendConfigSet(
+                st.config.copy(
+                    queryMode = updated.queryMode,
+                    micSensitivity = updated.micSensitivity,
+                    audioCodec = updated.audioCodec,
+                    audioTxMode = updated.audioTxMode,
+                    scrollLines = updated.scrollLines
+                )
+            )
+            _queryState.update { it.copy(queryStatus = "Настройки сохранены и отправлены на плату") }
+        } else {
+            _queryState.update { it.copy(queryStatus = "Настройки сохранены") }
+        }
+    }
+
+    fun applyBoardConfig(cfg: ProtocolCodec.DeviceConfig) {
+        val updated = _settings.value.copy(
+            queryMode = cfg.queryMode,
+            micSensitivity = cfg.micSensitivity,
+            audioCodec = cfg.audioCodec,
+            audioTxMode = cfg.audioTxMode,
+            scrollLines = cfg.scrollLines
+        )
+        _settings.value = updated
+        settingsStore.save(updated)
+        sendConfigSet(cfg)
+        _queryState.update { it.copy(queryStatus = "Конфиг отправлен на плату") }
+    }
+
+    fun saveSubject(entity: SubjectEntity) {
+        serviceScope.launch {
+            if (entity.id == 0) db.contextDao().insertSubject(entity)
+            else db.contextDao().updateSubject(entity)
+        }
+    }
+
+    fun deleteSubject(entity: SubjectEntity) {
+        serviceScope.launch { db.contextDao().deleteSubject(entity) }
+    }
+
+    fun saveSubprompt(sp: SubpromptEntity) {
+        serviceScope.launch {
+            if (sp.id == 0) db.contextDao().insertSubprompt(sp)
+            else db.contextDao().updateSubprompt(sp)
+        }
+    }
+
+    fun deleteSubprompt(sp: SubpromptEntity) {
+        serviceScope.launch { db.contextDao().deleteSubprompt(sp) }
+    }
+
+    fun togglePhoneDictateSubprompt(subjectId: Int, subjectName: String) {
+        if (_queryState.value.dictatingSubjectId == subjectId) {
+            _queryState.update { it.copy(dictatingSubjectId = null) }
+            val wav = phoneMic.stopAndBuildWav()
+            if (wav != null) {
+                generateSubpromptFromWav(subjectId, subjectName, wav)
+            }
+        } else {
+            if (phoneMic.start()) {
+                _queryState.update {
+                    it.copy(dictatingSubjectId = subjectId, queryStatus = "Запись подпромпта...")
+                }
+            }
+        }
+    }
+
+    // ---- Internal AI & device event pipeline ----
+
+    private fun syncContextToEsp32() {
+        val s = _settings.value
+        sendContextSync(s.activeSubjectId, s.activeSubpromptId, _subjects.value)
+    }
+
+    private data class ActiveContextInfo(
+        val subjectName: String?,
+        val subjectPrompt: String?,
+        val subpromptName: String?,
+        val subpromptInstruction: String?,
+        val sttGlossary: String?
+    )
+
+    private fun activeContextInfo(): ActiveContextInfo {
+        val s = _settings.value
+        val entry = _subjects.value.firstOrNull { it.subject.id == s.activeSubjectId }
+            ?: _subjects.value.firstOrNull()
+        val sp = entry?.subprompts?.firstOrNull { it.id == s.activeSubpromptId }
+        return ActiveContextInfo(
+            subjectName = entry?.subject?.name,
+            subjectPrompt = entry?.subject?.systemPrompt,
+            subpromptName = sp?.name,
+            subpromptInstruction = sp?.instruction,
+            sttGlossary = entry?.subject?.sttGlossary
+        )
+    }
+
+    private fun handleDeviceEvent(ev: BleDeviceEvent) {
+        when (ev) {
+            BleDeviceEvent.Ready -> syncContextToEsp32()
+
+            is BleDeviceEvent.ConfigSynced -> {
+                val cfg = ev.config
+                val cur = _settings.value
+                if (cur.queryMode != cfg.queryMode ||
+                    cur.micSensitivity != cfg.micSensitivity ||
+                    cur.audioCodec != cfg.audioCodec ||
+                    cur.audioTxMode != cfg.audioTxMode ||
+                    cur.scrollLines != cfg.scrollLines
+                ) {
+                    val updated = cur.copy(
+                        queryMode = cfg.queryMode,
+                        micSensitivity = cfg.micSensitivity,
+                        audioCodec = cfg.audioCodec,
+                        audioTxMode = cfg.audioTxMode,
+                        scrollLines = cfg.scrollLines
+                    )
+                    _settings.value = updated
+                    settingsStore.save(updated)
+                }
+            }
+
+            is BleDeviceEvent.AudioStarted -> {
+                activeRecordingSessionId = ev.sessionId
+                activeQueryJob?.cancel()
+                activeQueryJob = null
+                pendingPreviewSessionId = 0L
+                pendingPreviewText = null
+                _queryState.update { it.copy(awaitingConfirm = false) }
+            }
+
+            is BleDeviceEvent.ContextSelected -> {
+                val updated = _settings.value.copy(
+                    activeSubjectId = ev.subjectId,
+                    activeSubpromptId = ev.subpromptId
+                )
+                _settings.value = updated
+                settingsStore.save(updated)
+            }
+
+            BleDeviceEvent.AudioCancelled -> {
+                activeQueryJob?.cancel()
+                activeQueryJob = null
+                pendingPreviewSessionId = 0L
+                pendingPreviewText = null
+                _queryState.update {
+                    it.copy(awaitingConfirm = false, queryStatus = "Запрос отменён (DOWN)")
+                }
+            }
+
+            is BleDeviceEvent.PromptConfirmed -> {
+                val text = pendingPreviewText
+                pendingPreviewSessionId = 0L
+                pendingPreviewText = null
+                _queryState.update { it.copy(awaitingConfirm = false) }
+                if (ev.confirmed && !text.isNullOrBlank()) {
+                    runStreamQuery(questionText = text, wavBytes = null)
+                } else {
+                    _queryState.update { it.copy(queryStatus = "Отправка отменена") }
+                }
+            }
+
+            is BleDeviceEvent.AudioRecorded -> {
+                activeRecordingSessionId = ev.sessionId
+                activeQueryJob?.cancel()
+                activeQueryJob = null
+
+                val curSettings = _settings.value
+                val isWhisper = (curSettings.micSensitivity == ProtocolCodec.MIC_SENS_WHISPER)
+                val minDurMs = if (isWhisper) 350L else 400L
+                val tooQuiet = if (isWhisper) {
+                    ev.stats.peak98 < 180 && ev.stats.rms < 28.0
+                } else {
+                    ev.stats.peak98 < 380 && ev.stats.rms < 65.0
+                }
+                if (ev.stats.durationMs < minDurMs || tooQuiet) {
+                    val msg = "Тишина / Не расслышал"
+                    _queryState.update {
+                        it.copy(
+                            queryStatus = "$msg (${ev.stats.durationMs}мс, RMS=${ev.stats.rms.toInt()}, P98=${ev.stats.peak98})",
+                            feedItems = emptyList()
+                        )
+                    }
+                    sendDisplayText(msg)
+                    return
+                }
+
+                val normSamples = ImaAdpcmDecoder.normalizePcm(ev.rawSamples, ev.stats.peak98, isWhisper)
+                val normWav = ImaAdpcmDecoder.pcmToWav(normSamples, ev.sampleRate)
+                try {
+                    File(cacheDir, "last_recording.wav").writeBytes(normWav)
+                } catch (_: Exception) {
+                }
+
+                if (ev.asSubpromptSubjectId != null) {
+                    val subjectName = _subjects.value
+                        .firstOrNull { it.subject.id == ev.asSubpromptSubjectId }?.subject?.name
+                    generateSubpromptFromWav(ev.asSubpromptSubjectId, subjectName, normWav)
+                } else {
+                    val st = _uiState.value
+                    val modeNow = if (st.configSynced) st.config.queryMode else curSettings.queryMode
+                    when (modeNow) {
+                        ProtocolCodec.QUERY_MODE_VERIFY -> runVerifyMode(ev.sessionId, normWav, autoSendSec = 0)
+                        ProtocolCodec.QUERY_MODE_VERIFY_AUTO_2S -> runVerifyMode(ev.sessionId, normWav, autoSendSec = 2)
+                        else -> runTurboVoiceQuery(ev.sessionId, normWav)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun transcribeWithSelectedEngine(
+        wavBytes: ByteArray,
+        onStatus: (String) -> Unit
+    ): Result<String> {
+        val ctx = activeContextInfo()
+        val s = _settings.value
+        val engine = s.sttEngine
+        val useGroq = engine == SettingsStore.STT_ENGINE_GROQ_TURBO || engine == SettingsStore.STT_ENGINE_GROQ_V3
+        if (useGroq) {
+            if (s.groqApiKey.isNotBlank()) {
+                val model = if (engine == SettingsStore.STT_ENGINE_GROQ_V3) {
+                    GroqWhisperClient.MODEL_V3
+                } else {
+                    GroqWhisperClient.MODEL_TURBO
+                }
+                val prompt = GroqWhisperClient.buildPrompt(ctx.sttGlossary, ctx.subjectName, ctx.subpromptName)
+                onStatus(if (engine == SettingsStore.STT_ENGINE_GROQ_V3) "Groq Whisper v3..." else "Groq Whisper Turbo...")
+                val groqRes = groq.transcribe(s.groqApiKey, model, wavBytes, prompt)
+                if (groqRes.isSuccess) return groqRes
+                val reason = groqRes.exceptionOrNull()?.message ?: "ошибка"
+                onStatus("Groq ($reason) → Gemini STT...")
+            } else {
+                onStatus("Нет Groq ключа → Gemini STT...")
+            }
+        } else {
+            onStatus("Gemini STT...")
+        }
+        return gemini.transcribeWhisper(
+            apiKey = s.apiKey,
+            sttModel = s.sttModel,
+            wavBytes = wavBytes
+        )
+    }
+
+    private fun runTurboVoiceQuery(sessionId: Long, wavBytes: ByteArray) {
+        val s = _settings.value
+        val useGroq = (s.sttEngine == SettingsStore.STT_ENGINE_GROQ_TURBO ||
+            s.sttEngine == SettingsStore.STT_ENGINE_GROQ_V3) &&
+            s.groqApiKey.isNotBlank()
+        if (!useGroq) {
+            runStreamQuery(questionText = null, wavBytes = wavBytes)
+            return
+        }
+        activeQueryJob?.cancel()
+        _queryState.update {
+            it.copy(queryStatus = if (s.sttEngine == SettingsStore.STT_ENGINE_GROQ_V3) "Groq Whisper v3..." else "Groq Whisper Turbo...")
+        }
+        activeQueryJob = serviceScope.launch {
+            val sttRes = transcribeWithSelectedEngine(wavBytes) { st ->
+                _queryState.update { it.copy(queryStatus = st) }
+            }
+            if (sessionId != activeRecordingSessionId) return@launch
+            sttRes.onSuccess { text ->
+                if (text.contains("CMD:SILENCE") || text.isBlank()) {
+                    _queryState.update { it.copy(queryStatus = "Не расслышал") }
+                    sendDisplayText("Не расслышал")
+                    return@onSuccess
+                }
+                _queryState.update { it.copy(lastQuestion = text) }
+                runStreamQuery(questionText = text, wavBytes = null)
+            }.onFailure { err ->
+                val shortErr = err.message ?: "Ошибка STT"
+                _queryState.update { it.copy(queryStatus = "$shortErr → аудио Gemini") }
+                runStreamQuery(questionText = null, wavBytes = wavBytes)
+            }
+        }
+    }
+
+    private fun runVerifyMode(sessionId: Long, wavBytes: ByteArray, autoSendSec: Int) {
+        activeQueryJob?.cancel()
+        _queryState.update { it.copy(queryStatus = "Распознавание речи...") }
+        activeQueryJob = serviceScope.launch {
+            val res = transcribeWithSelectedEngine(wavBytes) { st ->
+                _queryState.update { it.copy(queryStatus = st) }
+            }
+            if (sessionId != activeRecordingSessionId) return@launch
+            res.onSuccess { text ->
+                if (text.contains("CMD:SILENCE") || text.isBlank()) {
+                    _queryState.update { it.copy(queryStatus = "Не расслышал") }
+                    sendDisplayText("Не расслышал")
+                    return@onSuccess
+                }
+                pendingPreviewSessionId = sessionId
+                pendingPreviewText = text
+                _queryState.update {
+                    it.copy(
+                        awaitingConfirm = true,
+                        lastQuestion = text,
+                        queryStatus = if (autoSendSec > 0) "Отправка превью на OLED..." else "Подтвердите на OLED (OK/DN)"
+                    )
+                }
+                if (autoSendSec > 0) {
+                    sendPromptPreview(autoSendSec, text) {
+                        if (pendingPreviewSessionId == sessionId && _queryState.value.awaitingConfirm) {
+                            _queryState.update { it.copy(queryStatus = "Автоотправка через 2.5с (OK/DN)...") }
+                        }
+                    }
+                } else {
+                    sendPromptPreview(0, text)
+                }
+            }.onFailure { err ->
+                val shortErr = err.message ?: "Ошибка STT"
+                _queryState.update { it.copy(queryStatus = shortErr) }
+                sendDisplayText(shortErr)
+            }
+        }
+    }
+
+    private fun appendFeedText(chunk: String) {
+        _queryState.update { st ->
+            val current = st.feedItems.toMutableList()
+            if (current.isNotEmpty() && current.last() is HybridFeedItem.TextBlock) {
+                val prev = current.removeAt(current.lastIndex) as HybridFeedItem.TextBlock
+                current.add(HybridFeedItem.TextBlock(prev.text + chunk))
+            } else {
+                current.add(HybridFeedItem.TextBlock(chunk))
+            }
+            st.copy(feedItems = current)
+        }
+    }
+
+    private fun runStreamQuery(questionText: String?, wavBytes: ByteArray?) {
+        activeQueryJob?.cancel()
+        val ctx = activeContextInfo()
+        val s = _settings.value
+        val ansId = answerSeq++
+
+        _queryState.update {
+            it.copy(
+                lastQuestion = if (!questionText.isNullOrBlank()) questionText else "[Голосовой вопрос]",
+                feedItems = emptyList(),
+                awaitingConfirm = false,
+                lastTtftMs = null,
+                lastModelUsed = "",
+                queryStatus = "Gemini думает..."
+            )
+        }
+        sendStreamStart(ansId)
+
+        var bitmapIdx = 0
+        val dispatcher = HybridStreamDispatcher(
+            onText = { txt ->
+                appendFeedText(txt)
+                sendStreamTextChunk(ansId, txt)
+            },
+            onBitmap = { bmp, enc, label ->
+                val idx = bitmapIdx++
+                _queryState.update { st ->
+                    st.copy(feedItems = st.feedItems + HybridFeedItem.BitmapBlock(bmp, label, enc.rleBytes.size))
+                }
+                sendStreamBitmapRle(ansId, idx, enc.width, enc.height, enc.rleBytes)
+            }
+        )
+
+        activeQueryJob = serviceScope.launch {
+            val res = gemini.streamAnswer(
+                apiKey = s.apiKey,
+                primaryModel = s.primaryModel,
+                fallbackModel = s.fallbackModel,
+                thinkingLevel = s.thinkingLevel,
+                masterSystemPrompt = s.masterSystemPrompt,
+                subjectName = ctx.subjectName,
+                subjectPrompt = ctx.subjectPrompt,
+                subpromptInstruction = ctx.subpromptInstruction,
+                questionText = questionText,
+                wavBytes = wavBytes,
+                onStatus = { st -> _queryState.update { it.copy(queryStatus = st) } },
+                onTtft = { ms -> _queryState.update { it.copy(lastTtftMs = ms) } },
+                onChunk = { chunk -> dispatcher.feedDelta(chunk) }
+            )
+            res.onSuccess { sr ->
+                if (ansId != answerSeq - 1L) return@onSuccess
+                if (sr.isSilence) {
+                    _queryState.update {
+                        it.copy(
+                            feedItems = listOf(HybridFeedItem.TextBlock("Не расслышал")),
+                            queryStatus = "Тишина / CMD:SILENCE"
+                        )
+                    }
+                    sendDisplayText("Не расслышал")
+                } else {
+                    dispatcher.finish()
+                    _queryState.update { it.copy(lastModelUsed = sr.modelUsed, queryStatus = "Готово") }
+                    sendStreamEnd(ansId, ok = true)
+                }
+            }.onFailure { err ->
+                if (ansId != answerSeq - 1L) return@onFailure
+                val shortErr = err.message ?: "Обрыв сети / VPN"
+                _queryState.update {
+                    it.copy(
+                        feedItems = listOf(HybridFeedItem.TextBlock(shortErr)),
+                        queryStatus = shortErr
+                    )
+                }
+                val errId = answerSeq++
+                sendStreamStart(errId)
+                sendStreamTextChunk(errId, shortErr)
+                sendStreamEnd(errId, ok = false)
+            }
+        }
+    }
+
+    private fun generateSubpromptFromWav(subjectId: Int, subjectName: String?, wavBytes: ByteArray) {
+        val s = _settings.value
+        _queryState.update { it.copy(queryStatus = "Создание подпромпта...") }
+        serviceScope.launch {
+            val res = gemini.createSubpromptFromVoice(
+                apiKey = s.apiKey,
+                model = s.sttModel,
+                subjectName = subjectName,
+                wavBytes = wavBytes
+            )
+            res.onSuccess { gen ->
+                val newId = db.contextDao().insertSubprompt(
+                    SubpromptEntity(subjectId = subjectId, name = gen.shortName, instruction = gen.instruction)
+                ).toInt()
+                val updated = _settings.value.copy(activeSubjectId = subjectId, activeSubpromptId = newId)
+                _settings.value = updated
+                settingsStore.save(updated)
+                _queryState.update { it.copy(queryStatus = "Создан подпромпт: ${gen.shortName}") }
+            }.onFailure { err ->
+                _queryState.update { it.copy(queryStatus = "Ошибка создания: ${err.message}") }
+            }
+        }
     }
 
     fun startConnection() {

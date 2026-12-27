@@ -310,15 +310,17 @@ object MathCanvasRenderer {
             val nb = num.layout(paint, subSize)
             val db = den.layout(paint, subSize)
             val w = max(nb.width, db.width) + 4
-            val h = nb.height + 3 + db.height
-            val base = nb.height + 2 + (subSize * 0.25f).roundToInt()
+            val gap = 2
+            val h = nb.height + gap + 1 + gap + db.height
+            val base = nb.height + gap + (subSize * 0.25f).roundToInt()
             return LayoutBox(w, h, base) { canvas, ox, oy, p ->
                 val nx = ox + (w - nb.width) / 2
                 val dx = ox + (w - db.width) / 2
                 nb.draw(canvas, nx, oy, p)
-                val barY = oy + nb.height + 1
-                canvas.drawLine(ox.toFloat(), barY.toFloat(), (ox + w - 1).toFloat(), barY.toFloat(), p)
-                db.draw(canvas, dx, oy + nb.height + 3, p)
+                val barY = oy + nb.height + gap
+                // Crisp 1px pure-white fraction bar (isAntiAlias = false so threshold 152 never erases it!)
+                canvas.drawLine(ox.toFloat(), barY.toFloat(), (ox + w - 1).toFloat(), barY.toFloat(), linePaint)
+                db.draw(canvas, dx, barY + 1 + gap, p)
             }
         }
     }
@@ -338,10 +340,11 @@ object MathCanvasRenderer {
                 if (ib != null) {
                     ib.draw(canvas, ox, oy, p)
                 }
-                // Crisp radical glyph
-                canvas.drawLine(tickX.toFloat(), (oy + h / 2).toFloat(), (tickX + 2).toFloat(), botY.toFloat(), p)
-                canvas.drawLine((tickX + 2).toFloat(), botY.toFloat(), (tickX + 5).toFloat(), topY.toFloat(), p)
-                canvas.drawLine((tickX + 5).toFloat(), topY.toFloat(), (ox + w - 1).toFloat(), topY.toFloat(), p)
+                // Crisp 1px pure-white radical glyph (isAntiAlias = false!)
+                val lp = linePaint
+                canvas.drawLine(tickX.toFloat(), (oy + h / 2).toFloat(), (tickX + 2).toFloat(), botY.toFloat(), lp)
+                canvas.drawLine((tickX + 2).toFloat(), botY.toFloat(), (tickX + 5).toFloat(), topY.toFloat(), lp)
+                canvas.drawLine((tickX + 5).toFloat(), topY.toFloat(), (ox + w - 1).toFloat(), topY.toFloat(), lp)
                 bb.draw(canvas, ox + radW, oy + 3, p)
             }
         }

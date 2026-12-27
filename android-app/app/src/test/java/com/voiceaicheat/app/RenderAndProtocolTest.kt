@@ -265,4 +265,31 @@ class RenderAndProtocolTest {
         assertTrue(GroqWhisperClient.isWhisperHallucination("..."))
         assertFalse(GroqWhisperClient.isWhisperHallucination("Штурм Зимнего дворца"))
     }
+
+    @Test
+    fun xbmToMonochromePixelsIsStrict1BitAndPreservesSolidFractionBar() {
+        // Simulate a 20x15 fraction image where row y=7 is a solid 1px white horizontal fraction bar
+        val w = 20
+        val h = 15
+        val rowBytes = (w + 7) / 8
+        val xbm = ByteArray(rowBytes * h)
+        val barRow = 7
+        for (x in 0 until w) {
+            xbm[barRow * rowBytes + (x ushr 3)] = (xbm[barRow * rowBytes + (x ushr 3)].toInt() or (1 shl (x and 7))).toByte()
+        }
+        val rle = BitmapXbmRleEncoder.packBitsEncode(xbm)
+        val enc = BitmapXbmRleEncoder.EncodedXbm(w, h, xbm, rle)
+        val pixels = BitmapXbmRleEncoder.xbmToMonochromePixels(enc)
+
+        val white = 0xFFFFFFFF.toInt()
+        val black = 0xFF000000.toInt()
+        assertEquals(w * h, pixels.size)
+        for (c in pixels) {
+            assertTrue("Pixel must be strictly black or white, got 0x${Integer.toHexString(c)}", c == white || c == black)
+        }
+        // Entire fraction bar row must be solid white (not blank after thresholding!)
+        for (x in 0 until w) {
+            assertEquals("Fraction bar pixel ($x, $barRow) must be white", white, pixels[barRow * w + x])
+        }
+    }
 }

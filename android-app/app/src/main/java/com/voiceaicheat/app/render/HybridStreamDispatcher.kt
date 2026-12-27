@@ -146,7 +146,7 @@ class HybridStreamDispatcher(
                 val bmp = PlotAndTableRenderer.renderTable(rx, trimmed)
                 if (bmp != null) {
                     val enc = BitmapXbmRleEncoder.encodeBitmap(bmp)
-                    onBitmap(bmp, enc, "Таблица")
+                    onBitmap(BitmapXbmRleEncoder.xbmToMonochromeBitmap(enc), enc, "Таблица")
                     return
                 }
             }
@@ -162,7 +162,7 @@ class HybridStreamDispatcher(
             val bmp = PlotAndTableRenderer.renderPlot(trimmed)
             if (bmp != null) {
                 val enc = BitmapXbmRleEncoder.encodeBitmap(bmp)
-                onBitmap(bmp, enc, trimmed)
+                onBitmap(BitmapXbmRleEncoder.xbmToMonochromeBitmap(enc), enc, trimmed)
                 return
             }
         }
@@ -198,7 +198,7 @@ class HybridStreamDispatcher(
         val blocks = MathCanvasRenderer.renderFormulaBlocks(clean)
         for (bmp in blocks) {
             val enc = BitmapXbmRleEncoder.encodeBitmap(bmp)
-            onBitmap(bmp, enc, clean)
+            onBitmap(BitmapXbmRleEncoder.xbmToMonochromeBitmap(enc), enc, clean)
         }
     }
 

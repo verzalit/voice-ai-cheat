@@ -137,8 +137,11 @@ fun HomeScreen(
                 )
             }
             Spacer(Modifier.height(6.dp))
+            val batInfo = if (!isConnected) ""
+                else if (bleState.batPct == 255 || bleState.batMv == 0) "   ·   АКБ: USB"
+                else "   ·   АКБ: ${"%.2f".format(bleState.batMv / 1000f)}V (${bleState.batPct}%)"
             Text(
-                "RSSI: ${bleState.rssiDbm?.let { "$it дБм" } ?: "—"}   ·   Пакеты: ${bleState.rxPackets}   ·   SEQ: ${bleState.seqGaps} (dup:${bleState.seqDupes})   ·   CRC: ${bleState.crcErrors}",
+                "RSSI: ${bleState.rssiDbm?.let { "$it дБм" } ?: "—"}   ·   Пакеты: ${bleState.rxPackets}   ·   SEQ: ${bleState.seqGaps} (dup:${bleState.seqDupes})   ·   CRC: ${bleState.crcErrors}$batInfo",
                 color = GlassColors.TextSecondary,
                 fontSize = 12.sp
             )

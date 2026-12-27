@@ -53,10 +53,12 @@ public:
     const ButtonConfig& getConfig() const { return config_; }
     void setConfig(const ButtonConfig& config) { config_ = config; }
 
-    // Apply & persist DeviceConfig using ESP32 NVS (Preferences)
+    // Apply & persist DeviceConfig & UiLayoutConfig using ESP32 NVS (Preferences)
     proto::DeviceConfig loadDeviceConfig();
     bool saveDeviceConfig(const proto::DeviceConfig& cfg);
     void applyDeviceConfig(const proto::DeviceConfig& cfg);
+    proto::UiLayoutConfig loadUiLayout();
+    bool saveUiLayout(const proto::UiLayoutConfig& cfg);
 
 private:
     static constexpr uint8_t kCount = static_cast<uint8_t>(ButtonId::COUNT);

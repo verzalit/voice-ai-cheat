@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Unified binary protocol v0.8 (shared/protocol.md)
+// Unified binary protocol v0.9 (shared/protocol.md)
 // Frame layout (Little-Endian):
 //   [MAGIC: 2B = 0xAA 0x55][TYPE: 1B][SEQ: 2B LE][LEN: 2B LE][PAYLOAD: LEN B][CRC16-CCITT: 2B LE]
 
@@ -42,6 +42,10 @@ enum class PacketType : uint8_t {
     CONTEXT_SYNC          = 0x13,
     CONTEXT_SELECT        = 0x14,
     SUBPROMPT_VOICE_START = 0x15,
+    TIME_SYNC             = 0x16,
+    UI_LAYOUT_SET         = 0x17,
+    UI_LAYOUT_GET         = 0x18,
+    UI_LAYOUT_STATE       = 0x19,
     DISPLAY_TEXT          = 0x20,
     PROMPT_PREVIEW        = 0x21,
     PROMPT_CONFIRM        = 0x22,
@@ -96,6 +100,21 @@ struct DeviceConfig {
     uint8_t wordWrapMode = WORD_WRAP_BY_WORD;    // 0 = BY_WORD, 1 = COMPACT_BREAK
 };
 
+// Stage 3.1: 16-byte customizable OLED UI layout
+struct UiLayoutConfig {
+    uint8_t version = 1;
+    uint8_t idleClockStyle = 1;    // 0=HIDDEN, 1=LARGE_CENTER, 2=COMPACT_TOP
+    uint8_t signalStyle = 1;       // 0=HIDDEN, 1=ICON_BARS, 2=ICON_PLUS_DBM
+    uint8_t batteryStyle = 1;      // 0=HIDDEN, 1=ICON_ONLY, 2=ICON_PLUS_PCT, 3=ICON_PLUS_VOLTS
+    uint8_t showContextOnIdle = 1; // 0=OFF, 1=ON
+    uint8_t waitingMiniClock = 1;  // 0=OFF, 1=ON
+    uint8_t bossMode = 0;          // 0=BLACK_SCREEN, 1=CLOCK_DISGUISE
+    uint8_t menuVisibleMask = 0x3F;// bits 0..5 for root menu items
+    uint8_t menuOrder[6] = {0, 1, 2, 3, 4, 5};
+    uint8_t flags = 0;             // bit0 = show tiny IDLE bottom hint
+    uint8_t reserved = 0;
+};
+
 struct ParsedFrame {
     uint8_t type = 0;
     uint16_t seq = 0;
@@ -144,7 +163,11 @@ bool decodeConfigSet(const uint8_t* payload, size_t len, DeviceConfig& outCfg);
 size_t encodeContextSelect(uint16_t subjectId, uint16_t subpromptId, uint8_t out[4]);
 size_t encodeSubpromptVoiceStart(uint16_t subjectId, uint8_t out[2]);
 size_t encodeTelemetry(uint32_t uptimeS, uint32_t psramFreeKb, int8_t rssiDbm,
-                       DeviceState state, uint8_t out[10]);
+                       DeviceState state, uint16_t batMv, uint8_t batPct, uint8_t out[13]);
+bool decodeTimeSync(const uint8_t* payload, size_t len, uint32_t& outUtcSec, int16_t& outTzOffsetMin);
+void sanitizeUiLayout(UiLayoutConfig& cfg);
+size_t encodeUiLayoutState(const UiLayoutConfig& cfg, uint8_t out[16]);
+bool decodeUiLayoutSet(const uint8_t* payload, size_t len, UiLayoutConfig& outCfg);
 
 class FrameParser {
 public:

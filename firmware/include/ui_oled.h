@@ -26,8 +26,16 @@ struct UiSnapshot {
     uint8_t contrast = 180;
     bool voiceSubprompt = false;
 
-    const char* contextLabel = nullptr; // e.g. "ФИЗ · Кинематика"
-    const char* waitingLabel = nullptr; // e.g. "Распознаю..." / "Думаю..."
+    // Stage 3.1: Customizable OLED layout, clock, and battery
+    proto::UiLayoutConfig uiLayout;
+    bool timeSynced = false;
+    uint8_t hour = 0;
+    uint8_t minute = 0;
+    uint16_t batMv = 0;    // 0 = USB powered / divider absent
+    uint8_t batPct = 255;  // 0..100, or 255 = USB
+
+    const char* contextLabel = nullptr; // e.g. "Математика · Шаги"
+    const char* waitingLabel = nullptr; // e.g. "Распознаю" / "Думаю"
     uint32_t waitingElapsedMs = 0;
     const char* previewText = nullptr;
     uint8_t previewCountdownSec = 0;
@@ -47,8 +55,9 @@ struct UiSnapshot {
     uint32_t filteredBounces = 0;
 
     // Compact menu state
-    uint8_t menuLevel = 0;   // 0=root, 1=subjects, 2=subprompts, 3=brightness, 4=status
+    uint8_t menuLevel = 0;       // 0=root, 1=subjects, 2=subprompts, 3=brightness, 4=status
     int8_t menuIndex = 0;
+    int8_t menuCheckedIndex = -1; // Draws SPRITE_CHECK on active subject/subprompt row
     const char* const* menuItems = nullptr;
     uint8_t menuItemCount = 0;
 };
@@ -70,8 +79,11 @@ private:
     void renderWaiting(const UiSnapshot& snap);
     void renderPreview(const UiSnapshot& snap);
     void renderMenu(const UiSnapshot& snap);
+    void renderBossDisguise(const UiSnapshot& snap);
+    void drawStatusBar(const UiSnapshot& snap, bool showCenterClock, bool compactClockFont);
+    void formatClock(const UiSnapshot& snap, char out[8]);
+    void renderClippedCentered(const char* utf8Text, int baselineY, int maxWidth);
     void renderWrappedBlock(const char* utf8Text, int startY, int maxLines, int lineH);
-    void drawBtnBox(int x, int y, int w, int h, const char* label, bool held);
 
     bool i2cOk_ = false;
 };

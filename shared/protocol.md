@@ -1,4 +1,4 @@
-# Voice AI Cheat — Binary Protocol Specification (v0.8)
+# Voice AI Cheat — Binary Protocol Specification (v0.9)
 
 Единый транспортно-независимый бинарный протокол поверх абстракции `ITransport` (**BLE 5.0 GATT** / будущий **Wi-Fi TCP/WebSocket**).
 
@@ -45,6 +45,10 @@
 | `0x13` | `CONTEXT_SYNC` | Phone → ESP32 | Компактный индекс предметов/подпромптов (ID + имя ≤ 20 Б) |
 | `0x14` | `CONTEXT_SELECT` | ESP32 ↔ Phone | Смена активного `subject_id` / `subprompt_id` |
 | `0x15` | `SUBPROMPT_VOICE_START` | ESP32 → Phone | Следующая запись создаёт новый подпромпт в активном предмете |
+| `0x16` | `TIME_SYNC` | Phone → ESP32 | Синхронизация времени (6 Б: `utc_sec: u32 LE`, `tz_offset_min: i16 LE`) |
+| `0x17` | `UI_LAYOUT_SET` | Phone → ESP32 | Записать конфиг OLED-интерфейса `UiLayoutConfig` в NVS (16 Б) |
+| `0x18` | `UI_LAYOUT_GET` | Phone → ESP32 | Запросить текущий `UiLayoutConfig` (0 Б) |
+| `0x19` | `UI_LAYOUT_STATE` | ESP32 → Phone | Текущий `UiLayoutConfig` (16 Б) |
 | `0x20` | `DISPLAY_TEXT` | Phone → ESP32 | Прямой вывод UTF-8 текста на OLED |
 | `0x21` | `PROMPT_PREVIEW` | Phone → ESP32 | Распознанный вопрос для «Проверки» (`auto_send_sec` + UTF-8) |
 | `0x22` | `PROMPT_CONFIRM` | ESP32 → Phone | `1=CONFIRM`, `0=CANCEL` |
@@ -52,11 +56,35 @@
 | `0x24` | `STREAM_TEXT_CHUNK` | Phone → ESP32 | Чанк текста (`answer_id: u32` + UTF-8 с `**жирным**`) |
 | `0x25` | `STREAM_BITMAP_RLE` | Phone → ESP32 | 1-bit XBM изображение (формула/таблица/график) в PackBits RLE |
 | `0x26` | `STREAM_END` | Phone → ESP32 | Завершение ответа (`answer_id: u32`, `status: u8`) |
-| `0x30` | `TELEMETRY` | ESP32 → Phone | Телеметрия (`uptime_s`, `psram_free_kb`, `rssi_dbm`, `state`) |
+| `0x30` | `TELEMETRY` | ESP32 → Phone | Телеметрия (13 Б: `uptime_s`, `psram_free_kb`, `rssi_dbm`, `state`, `bat_mv`, `bat_pct`) |
 
 ---
 
-## 4. Новые / обновлённые поля v0.8
+## 4. Новые / обновлённые поля v0.9
+
+### `0x16 TIME_SYNC` (6 байт)
+- `[0..3]` `utc_sec: u32 LE` — Unix timestamp (UTC, секунды).
+- `[4..5]` `tz_offset_min: i16 LE` — смещение часового пояса в минутах (напр. `+180` для UTC+3).
+
+### `0x17 UI_LAYOUT_SET` / `0x19 UI_LAYOUT_STATE` (16 байт)
+| Байты | Поле | Описание |
+| :--- | :--- | :--- |
+| `[0]` | `version` | Версия структуры (`1`) |
+| `[1]` | `idleClockStyle` | `0=HIDDEN`, `1=LARGE_CENTER` (default), `2=COMPACT_TOP` |
+| `[2]` | `signalStyle` | `0=HIDDEN`, `1=ICON_BARS` (default), `2=ICON_PLUS_DBM` |
+| `[3]` | `batteryStyle` | `0=HIDDEN`, `1=ICON_ONLY` (default), `2=ICON_PLUS_PCT`, `3=ICON_PLUS_VOLTS` |
+| `[4]` | `showContextOnIdle` | `0=OFF`, `1=ON` (default) |
+| `[5]` | `waitingMiniClock` | `0=OFF`, `1=ON` (default) |
+| `[6]` | `bossMode` | `0=BLACK_SCREEN` (default), `1=CLOCK_DISGUISE` |
+| `[7]` | `menuVisibleMask` | Биты `0..5` пунктов меню (default `0x3F`; `0` санитизируется в `0x3F`) |
+| `[8..13]` | `menuOrder[6]` | Перестановка ID `0..5` (default `{0,1,2,3,4,5}`) |
+| `[14]` | `flags` | `bit0`: мелкая подсказка внизу IDLE (default `0`) |
+| `[15]` | `reserved` | `0` |
+
+### `0x30 TELEMETRY` (13 байт, обратная совместимость с 10 Б)
+- `[0..3]` `uptime_s: u32 LE`, `[4..7]` `psram_free_kb: u32 LE`, `[8]` `rssi_dbm: i8`, `[9]` `state: u8`
+- `[10..11]` `bat_mv: u16 LE` (`0` = питание USB / делитель не подключён)
+- `[12]` `bat_pct: u8` (`0..100`, или `255` = USB)
 
 ### Кодеки аудио (`0x01 AUDIO_START` / `0x10 CONFIG_SET`)
 - `codec = 0` (**`RAW_PCM_16`**, по умолчанию): 16 kHz, mono, signed 16-bit LE без потерь. Блок `240` сэмплов = `480` байт (15 мс, ~67 пакетов/с, помещается в 1 BLE-пакет при `MTU = 517`). Буферизуется в 512 КБ кольцевом буфере PSRAM на ESP32.

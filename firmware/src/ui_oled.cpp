@@ -1,4 +1,5 @@
 #include "ui_oled.h"
+#include "ui_sprites.h"
 #include "pins.h"
 #include <Wire.h>
 #include <string.h>
@@ -14,6 +15,15 @@ size_t utf8CharLen(const char* p) {
     if ((c & 0xF0) == 0xE0) return 3;
     if ((c & 0xF8) == 0xF0) return 4;
     return 1;
+}
+
+const uint8_t* pickSignalSprite(bool connected, int8_t rssi) {
+    if (!connected) return ui_sprites::SPRITE_SIGNAL_0;
+    if (rssi == -128) return ui_sprites::SPRITE_SIGNAL_2;
+    if (rssi < -85) return ui_sprites::SPRITE_SIGNAL_1;
+    if (rssi < -70) return ui_sprites::SPRITE_SIGNAL_2;
+    if (rssi < -58) return ui_sprites::SPRITE_SIGNAL_3;
+    return ui_sprites::SPRITE_SIGNAL_4;
 }
 } // namespace
 
@@ -38,25 +48,110 @@ void UiOled::setPowerSave(bool off) {
     u8g2.setPowerSave(off ? 1 : 0);
 }
 
-void UiOled::drawBtnBox(int x, int y, int w, int h, const char* label, bool held) {
-    if (held) {
-        u8g2.setDrawColor(1);
-        u8g2.drawBox(x, y, w, h);
-        u8g2.setDrawColor(0);
+void UiOled::formatClock(const UiSnapshot& snap, char out[8]) {
+    if (snap.timeSynced) {
+        snprintf(out, 8, "%02u:%02u", snap.hour, snap.minute);
     } else {
-        u8g2.setDrawColor(1);
-        u8g2.drawFrame(x, y, w, h);
+        snprintf(out, 8, "--:--");
     }
-    const int tx = x + (w - u8g2.getUTF8Width(label)) / 2;
-    const int ty = y + h - 3;
-    u8g2.drawUTF8(tx, ty, label);
+}
+
+void UiOled::renderClippedCentered(const char* utf8Text, int baselineY, int maxWidth) {
+    if (!utf8Text || utf8Text[0] == '\0') return;
+    char buf[96];
+    size_t len = strlen(utf8Text);
+    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+    memcpy(buf, utf8Text, len);
+    buf[len] = '\0';
+
+    while (len > 0 && u8g2.getUTF8Width(buf) > maxWidth) {
+        // Drop one full UTF-8 codepoint from end
+        size_t cut = len - 1;
+        while (cut > 0 && ((static_cast<uint8_t>(buf[cut]) & 0xC0) == 0x80)) {
+            cut--;
+        }
+        len = cut;
+        buf[len] = '\0';
+    }
+    const int w = u8g2.getUTF8Width(buf);
+    const int x = (128 - w) / 2;
+    u8g2.drawUTF8(x > 1 ? x : 1, baselineY, buf);
+}
+
+void UiOled::drawStatusBar(const UiSnapshot& snap, bool showCenterClock, bool compactClockFont) {
     u8g2.setDrawColor(1);
+    const auto& lay = snap.uiLayout;
+
+    // Left: BLE signal sprite (+ optional dBm)
+    if (lay.signalStyle != 0) {
+        const uint8_t* sigSpr = pickSignalSprite(snap.bleConnected, snap.bleRssi);
+        u8g2.drawXBM(2, 1, ui_sprites::SIGNAL_W, ui_sprites::SIGNAL_H, sigSpr);
+        if (lay.signalStyle == 2 && snap.bleConnected && snap.bleRssi != -128) {
+            char dbmStr[10];
+            snprintf(dbmStr, sizeof(dbmStr), "%d", static_cast<int>(snap.bleRssi));
+            u8g2.setFont(u8g2_font_5x8_t_cyrillic);
+            u8g2.drawStr(15, 8, dbmStr);
+        }
+    }
+
+    // Center: compact or mini clock
+    if (showCenterClock) {
+        char clk[8];
+        formatClock(snap, clk);
+        if (compactClockFont) {
+            u8g2.setFont(u8g2_font_5x8_t_cyrillic);
+            const int cw = u8g2.getStrWidth(clk);
+            u8g2.drawStr((128 - cw) / 2, 8, clk);
+        } else {
+            u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+            const int cw = u8g2.getStrWidth(clk);
+            u8g2.drawStr((128 - cw) / 2, 9, clk);
+        }
+    }
+
+    // Right: Battery / USB sprite (+ optional % or V)
+    if (lay.batteryStyle != 0) {
+        const int bx = 126 - ui_sprites::BAT_W;
+        const int by = 1;
+        const bool isUsb = (snap.batPct == 255 || snap.batMv == 0);
+        if (isUsb) {
+            u8g2.drawXBM(bx, by, ui_sprites::BAT_W, ui_sprites::BAT_H, ui_sprites::SPRITE_USB);
+        } else {
+            u8g2.drawXBM(bx, by, ui_sprites::BAT_W, ui_sprites::BAT_H, ui_sprites::SPRITE_BAT_FRAME);
+            const int pct = (snap.batPct > 100) ? 100 : snap.batPct;
+            const int fillW = (pct * 8 + 50) / 100;
+            if (fillW > 0) {
+                u8g2.drawBox(bx + 2, by + 2, fillW, 4);
+            }
+        }
+        if (lay.batteryStyle == 2 || lay.batteryStyle == 3) {
+            char bStr[12];
+            if (isUsb) {
+                snprintf(bStr, sizeof(bStr), "USB");
+            } else if (lay.batteryStyle == 2) {
+                snprintf(bStr, sizeof(bStr), "%u%%", static_cast<unsigned>(snap.batPct));
+            } else {
+                const unsigned v = snap.batMv / 1000U;
+                const unsigned frac = (snap.batMv % 1000U) / 10U;
+                snprintf(bStr, sizeof(bStr), "%u.%02uV", v, frac);
+            }
+            u8g2.setFont(u8g2_font_5x8_t_cyrillic);
+            const int tw = u8g2.getStrWidth(bStr);
+            u8g2.drawStr(bx - tw - 2, 8, bStr);
+        }
+    }
 }
 
 void UiOled::render(const UiSnapshot& snap, FeedViewer& feed) {
     if (snap.mode == UiScreenMode::BOSS_BLANK) {
-        u8g2.clearBuffer();
-        u8g2.sendBuffer();
+        if (snap.uiLayout.bossMode == 1) {
+            u8g2.clearBuffer();
+            renderBossDisguise(snap);
+            u8g2.sendBuffer();
+        } else {
+            u8g2.clearBuffer();
+            u8g2.sendBuffer();
+        }
         return;
     }
 
@@ -85,44 +180,46 @@ void UiOled::render(const UiSnapshot& snap, FeedViewer& feed) {
     u8g2.sendBuffer();
 }
 
+void UiOled::renderBossDisguise(const UiSnapshot& snap) {
+    // Pure clock disguise: large HH:MM centered, NO BLE/context/hints
+    u8g2.setDrawColor(1);
+    char clk[8];
+    formatClock(snap, clk);
+    u8g2.setFont(u8g2_font_logisoso22_tn);
+    const int tw = u8g2.getStrWidth(clk);
+    u8g2.drawStr((128 - tw) / 2, 43, clk);
+
+    // Optional thin battery icon in corner only when on LiPo battery
+    if (snap.batPct != 255 && snap.batMv > 0) {
+        const int bx = 126 - ui_sprites::BAT_W;
+        u8g2.drawXBM(bx, 1, ui_sprites::BAT_W, ui_sprites::BAT_H, ui_sprites::SPRITE_BAT_FRAME);
+        const int pct = (snap.batPct > 100) ? 100 : snap.batPct;
+        const int fillW = (pct * 8 + 50) / 100;
+        if (fillW > 0) u8g2.drawBox(bx + 2, 3, fillW, 4);
+    }
+}
+
 void UiOled::renderIdle(const UiSnapshot& snap) {
-    u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+    const auto& lay = snap.uiLayout;
+    drawStatusBar(snap, (lay.idleClockStyle == 2), false);
 
-    // Line 1: BLE status + MTU + record mode
-    char line1[32];
-    const char* recMode = (snap.recordMode == proto::RecordMode::HOLD) ? "HLD" : "CLK";
-    const char* qMode = (snap.queryMode == proto::QueryMode::TURBO) ? "T" :
-                        (snap.queryMode == proto::QueryMode::VERIFY ? "V" : "A");
-    if (snap.bleConnected) {
-        snprintf(line1, sizeof(line1), "BLE:%u %s/%s", snap.bleMtu, recMode, qMode);
-    } else {
-        snprintf(line1, sizeof(line1), "WAIT BLE %s/%s", recMode, qMode);
-    }
-    u8g2.drawUTF8(2, 10, line1);
-
-    // Context line
-    if (snap.contextLabel != nullptr && snap.contextLabel[0] != '\0') {
-        u8g2.drawUTF8(2, 22, snap.contextLabel);
+    if (lay.idleClockStyle == 1) {
+        char clk[8];
+        formatClock(snap, clk);
+        u8g2.setFont(u8g2_font_logisoso22_tn);
+        const int tw = u8g2.getStrWidth(clk);
+        u8g2.drawStr((128 - tw) / 2, 40, clk);
     }
 
-    // Buttons indicator
-    drawBtnBox(2,  26, 38, 15, "UP", snap.upHeld);
-    drawBtnBox(45, 26, 38, 15, "OK", snap.okHeld);
-    drawBtnBox(88, 26, 38, 15, "DN", snap.dnHeld);
-
-    // Compact Mic VU meter
-    char rmsStr[16];
-    snprintf(rmsStr, sizeof(rmsStr), "MIC:%3.0f", snap.micRms);
-    u8g2.drawUTF8(2, 53, rmsStr);
-    const int bx = 50, by = 45, bw = 76, bh = 8;
-    u8g2.drawFrame(bx, by, bw, bh);
-    const int fill = static_cast<int>(constrain(snap.micRms * 0.28f, 0.0f, static_cast<float>(bw - 2)));
-    if (fill > 0) {
-        u8g2.drawBox(bx + 1, by + 1, fill, bh - 2);
+    if (lay.showContextOnIdle && snap.contextLabel != nullptr && snap.contextLabel[0] != '\0') {
+        u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+        renderClippedCentered(snap.contextLabel, 57, 124);
     }
 
-    u8g2.setFont(u8g2_font_5x8_t_cyrillic);
-    u8g2.drawUTF8(2, 63, "OK:REC  HLD-OK:MENU");
+    if (lay.flags & 0x01) {
+        u8g2.setFont(u8g2_font_5x8_t_cyrillic);
+        renderClippedCentered("OK:Запись  HLD-OK:Меню", 63, 124);
+    }
 }
 
 void UiOled::renderRecording(const UiSnapshot& snap) {
@@ -148,13 +245,7 @@ void UiOled::renderRecording(const UiSnapshot& snap) {
 }
 
 void UiOled::renderWaiting(const UiSnapshot& snap) {
-    // Context header
-    u8g2.setFont(u8g2_font_5x8_t_cyrillic);
-    if (snap.contextLabel != nullptr && snap.contextLabel[0] != '\0') {
-        u8g2.drawUTF8(2, 8, snap.contextLabel);
-    } else {
-        u8g2.drawUTF8(2, 8, "VOICE AI CHEAT");
-    }
+    drawStatusBar(snap, (snap.uiLayout.waitingMiniClock != 0), true);
 
     // Animated label ("Распознаю..." / "Думаю...")
     const char* base = (snap.waitingLabel && snap.waitingLabel[0] != '\0')
@@ -169,7 +260,7 @@ void UiOled::renderWaiting(const UiSnapshot& snap) {
     const int lw = u8g2.getUTF8Width(label);
     u8g2.drawUTF8((128 - lw) / 2, 28, label);
 
-    // Running timer ("3.2 с")
+    // Running timer ("1.8 с")
     const uint32_t tenths = snap.waitingElapsedMs / 100;
     char tStr[24];
     snprintf(tStr, sizeof(tStr), "%lu.%lu с",
@@ -177,17 +268,17 @@ void UiOled::renderWaiting(const UiSnapshot& snap) {
              static_cast<unsigned long>(tenths % 10));
     u8g2.setFont(u8g2_font_6x12_t_cyrillic);
     const int tw = u8g2.getUTF8Width(tStr);
-    u8g2.drawUTF8((128 - tw) / 2, 43, tStr);
+    u8g2.drawUTF8((128 - tw) / 2, 42, tStr);
 
     // Subtle moving progress bar
-    const int bx = 14, by = 48, bw = 100, bh = 4;
+    const int bx = 14, by = 47, bw = 100, bh = 4;
     u8g2.drawFrame(bx, by, bw, bh);
     const int segW = 24;
     const int pos = static_cast<int>((snap.waitingElapsedMs / 20) % (bw - segW - 2));
     u8g2.drawBox(bx + 1 + pos, by + 1, segW, bh - 2);
 
     u8g2.setFont(u8g2_font_5x8_t_cyrillic);
-    u8g2.drawUTF8(2, 63, "DN:Отмена");
+    u8g2.drawUTF8(2, 62, "DN:Отмена");
 }
 
 void UiOled::renderPreview(const UiSnapshot& snap) {
@@ -222,11 +313,18 @@ void UiOled::renderMenu(const UiSnapshot& snap) {
     }
 
     if (snap.menuLevel == 4) {
-        // Status screen (BLE / BAT)
+        // Status screen (BLE / RAM / BAT)
         u8g2.setFont(u8g2_font_6x12_t_cyrillic);
         char l1[28], l2[28], l3[28], l4[28];
-        snprintf(l1, sizeof(l1), "BLE: %s MTU:%u", snap.bleConnected ? "OK" : "WAIT", snap.bleMtu);
-        snprintf(l2, sizeof(l2), "RSSI: %d dBm", snap.bleRssi);
+        snprintf(l1, sizeof(l1), "BLE:%s MTU:%u R:%d", snap.bleConnected ? "OK" : "--", snap.bleMtu, snap.bleRssi);
+        if (snap.batPct == 255 || snap.batMv == 0) {
+            snprintf(l2, sizeof(l2), "BAT: USB");
+        } else {
+            snprintf(l2, sizeof(l2), "BAT: %u.%02uV (%u%%)",
+                     static_cast<unsigned>(snap.batMv / 1000U),
+                     static_cast<unsigned>((snap.batMv % 1000U) / 10U),
+                     static_cast<unsigned>(snap.batPct));
+        }
         snprintf(l3, sizeof(l3), "PSRAM: %lu KB", static_cast<unsigned long>(snap.psramFreeKb));
         snprintf(l4, sizeof(l4), "I2C:%s I2S:%s F:%lu",
                  snap.i2cOk ? "OK" : "ER",
@@ -252,18 +350,27 @@ void UiOled::renderMenu(const UiSnapshot& snap) {
     }
     if (start < 0) start = 0;
 
+    const bool hasCheckColumn = (snap.menuLevel == 1 || snap.menuLevel == 2);
     for (int row = 0; row < visible && (start + row) < snap.menuItemCount; ++row) {
         const int idx = start + row;
         const int y = row * 12;
-        if (idx == snap.menuIndex) {
+        const bool selected = (idx == snap.menuIndex);
+        if (selected) {
             u8g2.setDrawColor(1);
             u8g2.drawBox(0, y, 128, 12);
             u8g2.setDrawColor(0);
-            u8g2.drawUTF8(2, y + 10, snap.menuItems[idx]);
+        } else {
             u8g2.setDrawColor(1);
+        }
+        if (hasCheckColumn) {
+            if (idx == snap.menuCheckedIndex) {
+                u8g2.drawXBM(2, y + 3, ui_sprites::CHECK_W, ui_sprites::CHECK_H, ui_sprites::SPRITE_CHECK);
+            }
+            u8g2.drawUTF8(12, y + 10, snap.menuItems[idx]);
         } else {
             u8g2.drawUTF8(2, y + 10, snap.menuItems[idx]);
         }
+        u8g2.setDrawColor(1);
     }
 }
 

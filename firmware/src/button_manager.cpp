@@ -14,6 +14,7 @@ constexpr const char* kKeyCodec     = "audio_codec";
 constexpr const char* kKeyTxMode    = "audio_tx_mode";
 constexpr const char* kKeyScrollLn  = "scroll_ln";
 constexpr const char* kKeyWordWrap  = "word_wrap";
+constexpr const char* kKeyUiLayout  = "ui_layout";
 
 uint16_t clampU16(uint16_t val, uint16_t lo, uint16_t hi) {
     if (val < lo) return lo;
@@ -164,6 +165,32 @@ void ButtonManager::applyDeviceConfig(const proto::DeviceConfig& cfg) {
     config_.pressDebounceMs = cfg.pressDebounceMs;
     config_.releaseDebounceMs = cfg.releaseDebounceMs;
     config_.longPressMs = cfg.longPressMs;
+}
+
+proto::UiLayoutConfig ButtonManager::loadUiLayout() {
+    proto::UiLayoutConfig cfg;
+    Preferences prefs;
+    if (prefs.begin(kNvsNamespace, true)) {
+        uint8_t raw[16];
+        if (prefs.getBytesLength(kKeyUiLayout) == 16 && prefs.getBytes(kKeyUiLayout, raw, 16) == 16) {
+            proto::decodeUiLayoutSet(raw, 16, cfg);
+        }
+        prefs.end();
+    }
+    proto::sanitizeUiLayout(cfg);
+    return cfg;
+}
+
+bool ButtonManager::saveUiLayout(const proto::UiLayoutConfig& cfg) {
+    uint8_t raw[16];
+    proto::encodeUiLayoutState(cfg, raw);
+    Preferences prefs;
+    if (!prefs.begin(kNvsNamespace, false)) {
+        return false;
+    }
+    const bool ok = (prefs.putBytes(kKeyUiLayout, raw, 16) == 16);
+    prefs.end();
+    return ok;
 }
 
 void ButtonManager::update(uint32_t nowMs) {

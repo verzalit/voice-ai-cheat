@@ -34,6 +34,7 @@ import com.voiceaicheat.app.ble.BleUiState
 import com.voiceaicheat.app.ble.QueryUiState
 import com.voiceaicheat.app.data.AppSettings
 import com.voiceaicheat.app.data.SubjectWithSubprompts
+import com.voiceaicheat.app.protocol.ProtocolCodec
 import com.voiceaicheat.app.render.RenderFonts
 import com.voiceaicheat.app.ui.components.AmoledGlassBackdrop
 import com.voiceaicheat.app.ui.components.FloatingGlassNavBar
@@ -57,6 +58,7 @@ class MainActivity : ComponentActivity() {
     private val fallbackQuery = MutableStateFlow(QueryUiState())
     private val fallbackSettings = MutableStateFlow(AppSettings())
     private val fallbackSubjects = MutableStateFlow<List<SubjectWithSubprompts>>(emptyList())
+    private val fallbackUiLayout = MutableStateFlow(ProtocolCodec.UiLayoutConfig())
 
     private val permissionsGranted = mutableStateOf(false)
     private var currentTab by mutableIntStateOf(0)
@@ -107,6 +109,7 @@ class MainActivity : ComponentActivity() {
             val queryState by (svc?.queryState ?: fallbackQuery).collectAsState()
             val appSettings by (svc?.settings ?: fallbackSettings).collectAsState()
             val subjects by (svc?.subjects ?: fallbackSubjects).collectAsState()
+            val uiLayout by (svc?.uiLayout ?: fallbackUiLayout).collectAsState()
 
             VoiceAiGlassTheme {
                 AmoledGlassBackdrop {
@@ -158,8 +161,10 @@ class MainActivity : ComponentActivity() {
                             else -> SettingsScreen(
                                 settings = appSettings,
                                 bleState = bleState,
+                                uiLayout = uiLayout,
                                 onSaveSettings = { updated -> bleServiceState.value?.saveSettings(updated) },
-                                onApplyBoardConfig = { cfg -> bleServiceState.value?.applyBoardConfig(cfg) }
+                                onApplyBoardConfig = { cfg -> bleServiceState.value?.applyBoardConfig(cfg) },
+                                onApplyUiLayout = { lay -> bleServiceState.value?.applyUiLayout(lay) }
                             )
                         }
 

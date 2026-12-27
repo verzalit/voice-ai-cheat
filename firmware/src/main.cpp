@@ -12,6 +12,7 @@ namespace {
 constexpr uint32_t OLED_REFRESH_MS     = 50;
 constexpr uint32_t OLED_MIN_FRAME_MS   = 40;
 constexpr uint32_t TELEMETRY_MS       = 1000;
+constexpr uint32_t BAT_SAMPLE_MS      = 2000;
 constexpr uint32_t SERIAL_MS          = 1500;
 constexpr uint32_t WAITING_TIMEOUT_MS = 30000; // 30s safety timeout from LAST WAITING transition
 constexpr size_t MAX_SUBJECTS      = 12;
@@ -37,8 +38,27 @@ FeedViewer feed;
 UiOled oled;
 
 proto::DeviceConfig deviceCfg;
+proto::UiLayoutConfig uiLayout;
 UiScreenMode screenMode = UiScreenMode::IDLE;
 UiScreenMode modeBeforeBoss = UiScreenMode::IDLE;
+
+// Offline clock state (synced by phone via 0x16 TIME_SYNC)
+bool timeSynced = false;
+uint32_t syncUtcSec = 0;
+int16_t syncTzOffsetMin = 0;
+uint32_t syncMillis = 0;
+
+// Battery ADC moving average (sampled ONLY when !audio.isRecording())
+uint32_t batSamples[8] = {};
+uint8_t batSampleCount = 0;
+uint8_t batSampleIdx = 0;
+uint32_t lastBatSampleMs = 0;
+uint16_t currentBatMv = 0;
+uint8_t currentBatPct = 255; // 255 = USB powered / divider absent
+
+uint8_t visibleMenuIds[6] = {0, 1, 2, 3, 4, 5};
+uint8_t visibleMenuCount = 6;
+int8_t menuCheckedIdx = -1;
 
 SubjectItem subjects[MAX_SUBJECTS];
 uint8_t subjectCount = 0;
@@ -128,6 +148,61 @@ void refreshContextLabel() {
     }
 }
 
+void getLocalTime(uint8_t& hh, uint8_t& mm, bool& synced) {
+    synced = timeSynced;
+    if (!timeSynced) {
+        hh = 0;
+        mm = 0;
+        return;
+    }
+    const uint32_t elapsedSec = (millis() - syncMillis) / 1000UL;
+    const int64_t localSec = static_cast<int64_t>(syncUtcSec) +
+                             static_cast<int64_t>(elapsedSec) +
+                             static_cast<int64_t>(syncTzOffsetMin) * 60LL;
+    int64_t daySec = localSec % 86400LL;
+    if (daySec < 0) daySec += 86400LL;
+    hh = static_cast<uint8_t>(daySec / 3600LL);
+    mm = static_cast<uint8_t>((daySec % 3600LL) / 60LL);
+}
+
+uint8_t lipoMvToPercent(uint32_t mv) {
+    // Piecewise-linear LiPo discharge curve 3300..4200 mV -> 0..100%
+    if (mv <= 3300) return 0;
+    if (mv >= 4200) return 100;
+    if (mv < 3600) return static_cast<uint8_t>(((mv - 3300) * 15) / 300);
+    if (mv < 3750) return static_cast<uint8_t>(15 + ((mv - 3600) * 25) / 150);
+    if (mv < 3950) return static_cast<uint8_t>(40 + ((mv - 3750) * 35) / 200);
+    return static_cast<uint8_t>(75 + ((mv - 3950) * 25) / 250);
+}
+
+void sampleBatteryIfAllowed(uint32_t now) {
+    if (audio.isRecording()) return; // Keep ADC silent during mic capture
+    if (lastBatSampleMs != 0 && (now - lastBatSampleMs) < BAT_SAMPLE_MS) return;
+    lastBatSampleMs = now;
+
+    const uint32_t rawMv = analogReadMilliVolts(BAT_ADC);
+    batSamples[batSampleIdx] = rawMv * 2U; // 100k+100k divider
+    batSampleIdx = static_cast<uint8_t>((batSampleIdx + 1) % 8);
+    if (batSampleCount < 8) batSampleCount++;
+
+    uint32_t sum = 0;
+    for (uint8_t i = 0; i < batSampleCount; ++i) sum += batSamples[i];
+    const uint32_t avgMv = sum / batSampleCount;
+    if (avgMv < 2500) {
+        currentBatMv = 0;
+        currentBatPct = 255; // USB powered / divider not connected
+    } else {
+        currentBatMv = static_cast<uint16_t>(avgMv);
+        currentBatPct = lipoMvToPercent(avgMv);
+    }
+}
+
+void sendUiLayoutState() {
+    uint8_t payload[16];
+    const size_t len = proto::encodeUiLayoutState(uiLayout, payload);
+    transport.sendFrame(proto::PacketType::UI_LAYOUT_STATE, payload, static_cast<uint16_t>(len));
+}
+
 void sendConfigState() {
     uint8_t payload[14];
     const size_t len = proto::encodeConfigState(deviceCfg, payload);
@@ -151,12 +226,14 @@ void sendTelemetry() {
     } else if (screenMode == UiScreenMode::MENU) {
         st = proto::DeviceState::MENU;
     }
-    uint8_t payload[10];
+    uint8_t payload[13];
     const size_t len = proto::encodeTelemetry(
         millis() / 1000,
         ESP.getFreePsram() / 1024,
         transport.getRssi(),
         st,
+        currentBatMv,
+        currentBatPct,
         payload
     );
     transport.sendFrame(proto::PacketType::TELEMETRY, payload, static_cast<uint16_t>(len));
@@ -218,40 +295,48 @@ void parseContextSync(const uint8_t* p, size_t len) {
 
 void buildMenuItems(uint8_t& outCount) {
     outCount = 0;
+    menuCheckedIdx = -1;
     if (menuLevel == 0) {
+        visibleMenuCount = 0;
         SubjectItem* s = findSubject(activeSubjectId);
-        snprintf(menuLineBufs[0], sizeof(menuLineBufs[0]), "Предм: %s", s ? s->name : "—");
         const char* spName = "—";
         if (s) {
             for (uint8_t j = 0; j < s->subCount; ++j) {
                 if (s->subs[j].id == activeSubpromptId) { spName = s->subs[j].name; break; }
             }
         }
-        snprintf(menuLineBufs[1], sizeof(menuLineBufs[1]), "Подпр: %s", spName);
-        snprintf(menuLineBufs[2], sizeof(menuLineBufs[2]), "+ Подпр. голосом");
         const char* qm = (deviceCfg.queryMode == 0) ? "Турбо" :
                          (deviceCfg.queryMode == 1 ? "Пров" : "Авто2с");
-        snprintf(menuLineBufs[3], sizeof(menuLineBufs[3]), "Режим: %s", qm);
-        snprintf(menuLineBufs[4], sizeof(menuLineBufs[4]), "Яркость: %u", deviceCfg.oledContrast);
-        snprintf(menuLineBufs[5], sizeof(menuLineBufs[5]), "Статус BLE/RAM");
-        outCount = 6;
+
+        for (uint8_t k = 0; k < 6; ++k) {
+            const uint8_t id = uiLayout.menuOrder[k];
+            if (id >= 6 || !(uiLayout.menuVisibleMask & (1U << id))) continue;
+            switch (id) {
+                case 0: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "Предм: %s", s ? s->name : "—"); break;
+                case 1: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "Подпр: %s", spName); break;
+                case 2: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "+ Подпр. голосом"); break;
+                case 3: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "Режим: %s", qm); break;
+                case 4: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "Яркость: %u", deviceCfg.oledContrast); break;
+                case 5: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "Статус BLE/RAM"); break;
+            }
+            visibleMenuIds[visibleMenuCount++] = id;
+            outCount++;
+        }
     } else if (menuLevel == 1) {
         for (uint8_t i = 0; i < subjectCount; ++i) {
-            snprintf(menuLineBufs[i], sizeof(menuLineBufs[i]), "%s%s",
-                     subjects[i].id == activeSubjectId ? "* " : "  ",
-                     subjects[i].name);
+            snprintf(menuLineBufs[i], sizeof(menuLineBufs[i]), "%s", subjects[i].name);
+            if (subjects[i].id == activeSubjectId) menuCheckedIdx = static_cast<int8_t>(i);
             outCount++;
         }
     } else if (menuLevel == 2) {
         SubjectItem* s = findSubject(activeSubjectId);
-        snprintf(menuLineBufs[0], sizeof(menuLineBufs[0]), "%sБез подпромпта",
-                 activeSubpromptId == proto::ID_NONE ? "* " : "  ");
+        snprintf(menuLineBufs[0], sizeof(menuLineBufs[0]), "Без подпромпта");
+        if (activeSubpromptId == proto::ID_NONE) menuCheckedIdx = 0;
         outCount = 1;
         if (s) {
             for (uint8_t j = 0; j < s->subCount; ++j) {
-                snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[outCount]), "%s%s",
-                         s->subs[j].id == activeSubpromptId ? "* " : "  ",
-                         s->subs[j].name);
+                snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[outCount]), "%s", s->subs[j].name);
+                if (s->subs[j].id == activeSubpromptId) menuCheckedIdx = static_cast<int8_t>(outCount);
                 outCount++;
             }
         }
@@ -302,6 +387,42 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
 
         case proto::PacketType::CONFIG_GET:
             sendConfigState();
+            break;
+
+        case proto::PacketType::TIME_SYNC: {
+            uint32_t utc = 0;
+            int16_t tz = 0;
+            if (proto::decodeTimeSync(frame.payload, frame.len, utc, tz)) {
+                syncUtcSec = utc;
+                syncTzOffsetMin = tz;
+                syncMillis = millis();
+                timeSynced = true;
+                uint8_t hh = 0, mm = 0;
+                bool ok = false;
+                getLocalTime(hh, mm, ok);
+                oledDirty = true;
+                Serial.printf("[TIME] Synced %02u:%02u (tz=%d min)\n", hh, mm, tz);
+            }
+            break;
+        }
+
+        case proto::PacketType::UI_LAYOUT_SET: {
+            proto::UiLayoutConfig incoming = uiLayout;
+            if (proto::decodeUiLayoutSet(frame.payload, frame.len, incoming)) {
+                if (buttons.saveUiLayout(incoming)) {
+                    uiLayout = buttons.loadUiLayout();
+                    oledDirty = true;
+                    sendUiLayoutState();
+                    Serial.printf("[UI_LAYOUT] Saved clk=%u sig=%u bat=%u boss=%u mask=0x%02X\n",
+                                  uiLayout.idleClockStyle, uiLayout.signalStyle, uiLayout.batteryStyle,
+                                  uiLayout.bossMode, uiLayout.menuVisibleMask);
+                }
+            }
+            break;
+        }
+
+        case proto::PacketType::UI_LAYOUT_GET:
+            sendUiLayoutState();
             break;
 
         case proto::PacketType::CONTEXT_SYNC:
@@ -459,8 +580,8 @@ void handleMenuButton(const ButtonEvent& ev) {
     } else if (ev.button == ButtonId::DOWN && ev.type == ButtonEventType::SHORT_CLICK && count > 0) {
         menuIndex = (menuIndex + 1) % count;
     } else if (ev.button == ButtonId::OK && ev.type == ButtonEventType::SHORT_CLICK) {
-        if (menuLevel == 0) {
-            switch (menuIndex) {
+        if (menuLevel == 0 && menuIndex < visibleMenuCount) {
+            switch (visibleMenuIds[menuIndex]) {
                 case 0:
                     if (subjectCount > 0) { menuLevel = 1; menuIndex = 0; }
                     break;
@@ -579,11 +700,12 @@ void handleButtonEvents() {
         }
 
         // IDLE / FEED modes:
-        // Long UP -> Boss key (instant black screen)
+        // Long UP -> Boss key (black screen OR clock disguise per uiLayout.bossMode)
         if (ev.button == ButtonId::UP && ev.type == ButtonEventType::LONG_PRESS) {
             modeBeforeBoss = screenMode;
             screenMode = UiScreenMode::BOSS_BLANK;
-            oled.setPowerSave(true);
+            oled.setPowerSave(uiLayout.bossMode == 0);
+            oledDirty = true;
             continue;
         }
 
@@ -630,6 +752,7 @@ void setup() {
     pinMode(BAT_ADC, INPUT);
     buttons.begin();
     deviceCfg = buttons.loadDeviceConfig();
+    uiLayout = buttons.loadUiLayout();
 
     const bool feedOk = feed.begin();
     feed.setWordWrapMode(deviceCfg.wordWrapMode);
@@ -642,7 +765,7 @@ void setup() {
     transport.onFrameReceived(handleIncomingFrame);
     const bool bleOk = transport.begin();
 
-    Serial.println("=== Voice AI Cheat: Stage 2.2.9 Firmware ===");
+    Serial.println("=== Voice AI Cheat: Stage 3.1 Firmware ===");
     Serial.printf("I2C:%s I2S:%s BLE:%s FEED:%s(%s) PSRAM_FREE:%luKB\n",
                   i2cOk ? "OK" : "ER",
                   i2sOk ? "OK" : "ER",
@@ -665,10 +788,13 @@ void loop() {
     const bool subNow = transport.isSubscribed();
     if (subNow && !prevSubscribed) {
         sendConfigState();
+        sendUiLayoutState();
         sendTelemetry();
         oledDirty = true;
     }
     prevSubscribed = subNow;
+
+    sampleBatteryIfAllowed(now);
 
     // Safety timeout on WAITING — ALWAYS re-read fresh millis() to prevent uint32_t underflow!
     const uint32_t waitCheckMs = millis();
@@ -742,6 +868,10 @@ void loop() {
         snap.queryMode = static_cast<proto::QueryMode>(deviceCfg.queryMode);
         snap.contrast = deviceCfg.oledContrast;
         snap.voiceSubprompt = voiceSubpromptPending;
+        snap.uiLayout = uiLayout;
+        getLocalTime(snap.hour, snap.minute, snap.timeSynced);
+        snap.batMv = currentBatMv;
+        snap.batPct = currentBatPct;
         snap.contextLabel = contextLabel;
         snap.waitingLabel = waitingLabel;
         const uint32_t elNow = millis();
@@ -764,6 +894,7 @@ void loop() {
         snap.filteredBounces = buttons.getTotalFilteredBounces();
         snap.menuLevel = menuLevel;
         snap.menuIndex = menuIndex;
+        snap.menuCheckedIndex = menuCheckedIdx;
         snap.menuItems = menuPtrs;
         snap.menuItemCount = mCount;
         oled.render(snap, feed);

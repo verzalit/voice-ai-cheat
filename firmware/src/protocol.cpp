@@ -130,12 +130,84 @@ size_t encodeSubpromptVoiceStart(uint16_t subjectId, uint8_t out[2]) {
 }
 
 size_t encodeTelemetry(uint32_t uptimeS, uint32_t psramFreeKb, int8_t rssiDbm,
-                       DeviceState state, uint8_t out[10]) {
+                       DeviceState state, uint16_t batMv, uint8_t batPct, uint8_t out[13]) {
     writeU32LE(&out[0], uptimeS);
     writeU32LE(&out[4], psramFreeKb);
     out[8] = static_cast<uint8_t>(rssiDbm);
     out[9] = static_cast<uint8_t>(state);
-    return 10;
+    writeU16LE(&out[10], batMv);
+    out[12] = batPct;
+    return 13;
+}
+
+bool decodeTimeSync(const uint8_t* payload, size_t len, uint32_t& outUtcSec, int16_t& outTzOffsetMin) {
+    if (payload == nullptr || len < 6) return false;
+    outUtcSec = readU32LE(&payload[0]);
+    outTzOffsetMin = static_cast<int16_t>(readU16LE(&payload[4]));
+    return true;
+}
+
+void sanitizeUiLayout(UiLayoutConfig& cfg) {
+    cfg.version = 1;
+    if (cfg.idleClockStyle > 2) cfg.idleClockStyle = 1;
+    if (cfg.signalStyle > 2) cfg.signalStyle = 1;
+    if (cfg.batteryStyle > 3) cfg.batteryStyle = 1;
+    cfg.showContextOnIdle = cfg.showContextOnIdle ? 1 : 0;
+    cfg.waitingMiniClock = cfg.waitingMiniClock ? 1 : 0;
+    cfg.bossMode = cfg.bossMode ? 1 : 0;
+    cfg.menuVisibleMask &= 0x3F;
+    if (cfg.menuVisibleMask == 0) cfg.menuVisibleMask = 0x3F;
+
+    // Ensure menuOrder is a strict permutation of 0..5
+    bool seen[6] = {false, false, false, false, false, false};
+    uint8_t cleanOrder[6] = {};
+    uint8_t pos = 0;
+    for (uint8_t i = 0; i < 6; ++i) {
+        const uint8_t id = cfg.menuOrder[i];
+        if (id < 6 && !seen[id]) {
+            seen[id] = true;
+            cleanOrder[pos++] = id;
+        }
+    }
+    for (uint8_t id = 0; id < 6 && pos < 6; ++id) {
+        if (!seen[id]) cleanOrder[pos++] = id;
+    }
+    memcpy(cfg.menuOrder, cleanOrder, 6);
+    cfg.reserved = 0;
+}
+
+size_t encodeUiLayoutState(const UiLayoutConfig& cfg, uint8_t out[16]) {
+    UiLayoutConfig clean = cfg;
+    sanitizeUiLayout(clean);
+    out[0] = clean.version;
+    out[1] = clean.idleClockStyle;
+    out[2] = clean.signalStyle;
+    out[3] = clean.batteryStyle;
+    out[4] = clean.showContextOnIdle;
+    out[5] = clean.waitingMiniClock;
+    out[6] = clean.bossMode;
+    out[7] = clean.menuVisibleMask;
+    memcpy(&out[8], clean.menuOrder, 6);
+    out[14] = clean.flags;
+    out[15] = 0;
+    return 16;
+}
+
+bool decodeUiLayoutSet(const uint8_t* payload, size_t len, UiLayoutConfig& outCfg) {
+    if (payload == nullptr || len < 16) return false;
+    outCfg.version = payload[0];
+    outCfg.idleClockStyle = payload[1];
+    outCfg.signalStyle = payload[2];
+    outCfg.batteryStyle = payload[3];
+    outCfg.showContextOnIdle = payload[4];
+    outCfg.waitingMiniClock = payload[5];
+    outCfg.bossMode = payload[6];
+    outCfg.menuVisibleMask = payload[7];
+    memcpy(outCfg.menuOrder, &payload[8], 6);
+    outCfg.flags = payload[14];
+    outCfg.reserved = 0;
+    sanitizeUiLayout(outCfg);
+    return true;
 }
 
 void FrameParser::reset() {

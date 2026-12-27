@@ -92,6 +92,23 @@ class SettingsStore(context: Context) {
             .apply()
     }
 
+    fun loadUiLayout(): ProtocolCodec.UiLayoutConfig {
+        val hex = prefs.getString(KEY_UI_LAYOUT_HEX, null) ?: return ProtocolCodec.UiLayoutConfig()
+        if (hex.length != 32) return ProtocolCodec.UiLayoutConfig()
+        return try {
+            val bytes = ByteArray(16) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+            ProtocolCodec.decodeUiLayout(bytes) ?: ProtocolCodec.UiLayoutConfig()
+        } catch (_: Exception) {
+            ProtocolCodec.UiLayoutConfig()
+        }
+    }
+
+    fun saveUiLayout(cfg: ProtocolCodec.UiLayoutConfig) {
+        val bytes = ProtocolCodec.encodeUiLayout(cfg)
+        val hex = bytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+        prefs.edit().putString(KEY_UI_LAYOUT_HEX, hex).apply()
+    }
+
     companion object {
         private const val KEY_API_KEY = "gemini_api_key"
         private const val KEY_GROQ_API_KEY = "groq_api_key"
@@ -107,6 +124,7 @@ class SettingsStore(context: Context) {
         private const val KEY_AUDIO_TX_MODE = "audio_tx_mode"
         private const val KEY_SCROLL_LINES = "scroll_lines"
         private const val KEY_WORD_WRAP_MODE = "word_wrap_mode"
+        private const val KEY_UI_LAYOUT_HEX = "ui_layout_hex"
         private const val KEY_ACTIVE_SUBJECT = "active_subject_id"
         private const val KEY_ACTIVE_SUBPROMPT = "active_subprompt_id"
 

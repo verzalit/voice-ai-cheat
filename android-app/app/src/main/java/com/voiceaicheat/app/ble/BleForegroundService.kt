@@ -97,6 +97,8 @@ data class BleUiState(
     val configSynced: Boolean = false,
     val psramFreeKb: Long = 0,
     val uptimeSeconds: Long = 0,
+    val batMv: Int = 0,
+    val batPct: Int = 255, // 0..100, or 255 = USB
     val isRecording: Boolean = false,
     val recSampleRate: Int = 16000,
     val recChunks: Long = 0,
@@ -142,6 +144,9 @@ class BleForegroundService : Service() {
 
     private val _subjects = MutableStateFlow<List<SubjectWithSubprompts>>(emptyList())
     val subjects: StateFlow<List<SubjectWithSubprompts>> = _subjects.asStateFlow()
+
+    private val _uiLayout = MutableStateFlow(ProtocolCodec.UiLayoutConfig())
+    val uiLayout: StateFlow<ProtocolCodec.UiLayoutConfig> = _uiLayout.asStateFlow()
 
     private val _events = MutableSharedFlow<BleDeviceEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<BleDeviceEvent> = _events.asSharedFlow()
@@ -403,6 +408,7 @@ class BleForegroundService : Service() {
         RenderFonts.init(this)
         settingsStore = SettingsStore(this)
         _settings.value = settingsStore.load()
+        _uiLayout.value = settingsStore.loadUiLayout()
         db = AppDatabase.getInstance(this)
 
         val mgr = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
@@ -585,7 +591,11 @@ class BleForegroundService : Service() {
 
     private fun handleDeviceEvent(ev: BleDeviceEvent) {
         when (ev) {
-            BleDeviceEvent.Ready -> syncContextToEsp32()
+            BleDeviceEvent.Ready -> {
+                syncContextToEsp32()
+                sendTimeSync()
+                sendUiLayoutGet()
+            }
 
             is BleDeviceEvent.ConfigSynced -> {
                 val cfg = ev.config
@@ -966,6 +976,30 @@ class BleForegroundService : Service() {
 
     fun sendConfigGet() {
         enqueueFrame(ProtocolCodec.TYPE_CONFIG_GET, ByteArray(0))
+    }
+
+    fun sendTimeSync() {
+        val nowMs = System.currentTimeMillis()
+        val utcSec = nowMs / 1000L
+        val tzMin = java.util.TimeZone.getDefault().getOffset(nowMs) / 60000
+        enqueueFrame(ProtocolCodec.TYPE_TIME_SYNC, ProtocolCodec.encodeTimeSync(utcSec, tzMin))
+    }
+
+    fun sendUiLayoutSet(cfg: ProtocolCodec.UiLayoutConfig) {
+        enqueueFrame(ProtocolCodec.TYPE_UI_LAYOUT_SET, ProtocolCodec.encodeUiLayout(cfg))
+    }
+
+    fun sendUiLayoutGet() {
+        enqueueFrame(ProtocolCodec.TYPE_UI_LAYOUT_GET, ByteArray(0))
+    }
+
+    fun applyUiLayout(cfg: ProtocolCodec.UiLayoutConfig) {
+        val clean = ProtocolCodec.sanitizeUiLayout(cfg)
+        _uiLayout.value = clean
+        settingsStore.saveUiLayout(clean)
+        sendTimeSync()
+        sendUiLayoutSet(clean)
+        _queryState.update { it.copy(queryStatus = "UI-схема OLED применена") }
     }
 
     fun sendContextSync(activeSubjectId: Int, activeSubpromptId: Int, items: List<SubjectWithSubprompts>) {
@@ -1376,6 +1410,12 @@ class BleForegroundService : Service() {
                 _events.tryEmit(BleDeviceEvent.ConfigSynced(cfg))
             }
 
+            ProtocolCodec.TYPE_UI_LAYOUT_STATE -> {
+                val lay = ProtocolCodec.decodeUiLayout(frame.payload) ?: return
+                _uiLayout.value = lay
+                settingsStore.saveUiLayout(lay)
+            }
+
             ProtocolCodec.TYPE_CONTEXT_SELECT -> {
                 val sel = ProtocolCodec.decodeContextSelect(frame.payload) ?: return
                 _events.tryEmit(BleDeviceEvent.ContextSelected(sel.subjectId, sel.subpromptId))
@@ -1393,7 +1433,9 @@ class BleForegroundService : Service() {
                     it.copy(
                         uptimeSeconds = tel.uptimeSeconds,
                         psramFreeKb = tel.psramFreeKb,
-                        rssiDbm = if (tel.rssiDbm != -128) tel.rssiDbm else it.rssiDbm
+                        rssiDbm = if (tel.rssiDbm != -128) tel.rssiDbm else it.rssiDbm,
+                        batMv = tel.batMv,
+                        batPct = tel.batPct
                     )
                 }
             }

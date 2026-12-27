@@ -30,6 +30,10 @@ object ProtocolCodec {
     const val TYPE_CONTEXT_SYNC: Byte = 0x13
     const val TYPE_CONTEXT_SELECT: Byte = 0x14
     const val TYPE_SUBPROMPT_VOICE_START: Byte = 0x15
+    const val TYPE_TIME_SYNC: Byte = 0x16
+    const val TYPE_UI_LAYOUT_SET: Byte = 0x17
+    const val TYPE_UI_LAYOUT_GET: Byte = 0x18
+    const val TYPE_UI_LAYOUT_STATE: Byte = 0x19
 
     const val TYPE_DISPLAY_TEXT: Byte = 0x20
     const val TYPE_PROMPT_PREVIEW: Byte = 0x21
@@ -94,11 +98,29 @@ object ProtocolCodec {
 
     data class ContextSelectPayload(val subjectId: Int, val subpromptId: Int)
 
+    data class TimeSyncPayload(val utcSec: Long, val tzOffsetMin: Int)
+
+    data class UiLayoutConfig(
+        val version: Int = 1,
+        val idleClockStyle: Int = 1,     // 0=HIDDEN, 1=LARGE_CENTER, 2=COMPACT_TOP
+        val signalStyle: Int = 1,        // 0=HIDDEN, 1=ICON_BARS, 2=ICON_PLUS_DBM
+        val batteryStyle: Int = 1,       // 0=HIDDEN, 1=ICON_ONLY, 2=ICON_PLUS_PCT, 3=ICON_PLUS_VOLTS
+        val showContextOnIdle: Int = 1,  // 0=OFF, 1=ON
+        val waitingMiniClock: Int = 1,   // 0=OFF, 1=ON
+        val bossMode: Int = 0,           // 0=BLACK_SCREEN, 1=CLOCK_DISGUISE
+        val menuVisibleMask: Int = 0x3F, // bits 0..5
+        val menuOrder: List<Int> = listOf(0, 1, 2, 3, 4, 5),
+        val flags: Int = 0,              // bit0 = IDLE bottom hint
+        val reserved: Int = 0
+    )
+
     data class TelemetryPayload(
         val uptimeSeconds: Long,
         val psramFreeKb: Long,
         val rssiDbm: Int,
-        val state: Int
+        val state: Int,
+        val batMv: Int = 0,
+        val batPct: Int = 255 // 0..100, or 255 = USB
     )
 
     fun crc16Ccitt(data: ByteArray, offset: Int = 0, length: Int = data.size - offset, init: Int = 0xFFFF): Int {
@@ -308,11 +330,100 @@ object ProtocolCodec {
     fun decodeTelemetry(payload: ByteArray): TelemetryPayload? {
         if (payload.size < 10) return null
         val buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
-        return TelemetryPayload(
-            uptimeSeconds = buf.int.toLong() and 0xFFFFFFFFL,
-            psramFreeKb = buf.int.toLong() and 0xFFFFFFFFL,
-            rssiDbm = buf.get().toInt(),
-            state = buf.get().toInt() and 0xFF
+        val uptime = buf.int.toLong() and 0xFFFFFFFFL
+        val psram = buf.int.toLong() and 0xFFFFFFFFL
+        val rssi = buf.get().toInt()
+        val state = buf.get().toInt() and 0xFF
+        val batMv = if (payload.size >= 12) (buf.short.toInt() and 0xFFFF) else 0
+        val batPct = if (payload.size >= 13) (buf.get().toInt() and 0xFF) else 255
+        return TelemetryPayload(uptime, psram, rssi, state, batMv, batPct)
+    }
+
+    fun encodeTimeSync(utcSec: Long, tzOffsetMin: Int): ByteArray {
+        val buf = ByteBuffer.allocate(6).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt((utcSec and 0xFFFFFFFFL).toInt())
+        buf.putShort(tzOffsetMin.coerceIn(-720, 840).toShort())
+        return buf.array()
+    }
+
+    fun decodeTimeSync(payload: ByteArray): TimeSyncPayload? {
+        if (payload.size < 6) return null
+        val buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+        val utc = buf.int.toLong() and 0xFFFFFFFFL
+        val tz = buf.short.toInt() // sign-extended signed 16-bit
+        return TimeSyncPayload(utc, tz)
+    }
+
+    fun sanitizeUiLayout(cfg: UiLayoutConfig): UiLayoutConfig {
+        val clk = if (cfg.idleClockStyle in 0..2) cfg.idleClockStyle else 1
+        val sig = if (cfg.signalStyle in 0..2) cfg.signalStyle else 1
+        val bat = if (cfg.batteryStyle in 0..3) cfg.batteryStyle else 1
+        val ctx = if (cfg.showContextOnIdle != 0) 1 else 0
+        val wClk = if (cfg.waitingMiniClock != 0) 1 else 0
+        val boss = if (cfg.bossMode != 0) 1 else 0
+        val rawMask = cfg.menuVisibleMask and 0x3F
+        val mask = if (rawMask == 0) 0x3F else rawMask
+
+        val seen = BooleanArray(6)
+        val cleanOrder = ArrayList<Int>(6)
+        for (id in cfg.menuOrder) {
+            if (id in 0..5 && !seen[id]) {
+                seen[id] = true
+                cleanOrder.add(id)
+            }
+        }
+        for (id in 0..5) {
+            if (!seen[id]) cleanOrder.add(id)
+        }
+        return UiLayoutConfig(
+            version = 1,
+            idleClockStyle = clk,
+            signalStyle = sig,
+            batteryStyle = bat,
+            showContextOnIdle = ctx,
+            waitingMiniClock = wClk,
+            bossMode = boss,
+            menuVisibleMask = mask,
+            menuOrder = cleanOrder,
+            flags = cfg.flags and 0xFF,
+            reserved = 0
+        )
+    }
+
+    fun encodeUiLayout(cfg: UiLayoutConfig): ByteArray {
+        val c = sanitizeUiLayout(cfg)
+        val out = ByteArray(16)
+        out[0] = c.version.toByte()
+        out[1] = c.idleClockStyle.toByte()
+        out[2] = c.signalStyle.toByte()
+        out[3] = c.batteryStyle.toByte()
+        out[4] = c.showContextOnIdle.toByte()
+        out[5] = c.waitingMiniClock.toByte()
+        out[6] = c.bossMode.toByte()
+        out[7] = c.menuVisibleMask.toByte()
+        for (i in 0 until 6) out[8 + i] = c.menuOrder[i].toByte()
+        out[14] = c.flags.toByte()
+        out[15] = 0
+        return out
+    }
+
+    fun decodeUiLayout(payload: ByteArray): UiLayoutConfig? {
+        if (payload.size < 16) return null
+        val order = List(6) { i -> payload[8 + i].toInt() and 0xFF }
+        return sanitizeUiLayout(
+            UiLayoutConfig(
+                version = payload[0].toInt() and 0xFF,
+                idleClockStyle = payload[1].toInt() and 0xFF,
+                signalStyle = payload[2].toInt() and 0xFF,
+                batteryStyle = payload[3].toInt() and 0xFF,
+                showContextOnIdle = payload[4].toInt() and 0xFF,
+                waitingMiniClock = payload[5].toInt() and 0xFF,
+                bossMode = payload[6].toInt() and 0xFF,
+                menuVisibleMask = payload[7].toInt() and 0xFF,
+                menuOrder = order,
+                flags = payload[14].toInt() and 0xFF,
+                reserved = 0
+            )
         )
     }
 

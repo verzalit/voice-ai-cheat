@@ -38,6 +38,7 @@ import com.voiceaicheat.app.protocol.ProtocolCodec
 import com.voiceaicheat.app.ui.components.GlassCard
 import com.voiceaicheat.app.ui.components.GlassChip
 import com.voiceaicheat.app.ui.components.GlassOutlineButton
+import com.voiceaicheat.app.ui.components.OledUiCustomizer
 import com.voiceaicheat.app.ui.theme.GlassColors
 import kotlin.math.roundToInt
 
@@ -45,8 +46,10 @@ import kotlin.math.roundToInt
 fun SettingsScreen(
     settings: AppSettings,
     bleState: BleUiState,
+    uiLayout: ProtocolCodec.UiLayoutConfig,
     onSaveSettings: (AppSettings) -> Unit,
-    onApplyBoardConfig: (ProtocolCodec.DeviceConfig) -> Unit
+    onApplyBoardConfig: (ProtocolCodec.DeviceConfig) -> Unit,
+    onApplyUiLayout: (ProtocolCodec.UiLayoutConfig) -> Unit
 ) {
     var apiKey by remember { mutableStateOf(settings.apiKey) }
     var groqApiKey by remember { mutableStateOf(settings.groqApiKey) }
@@ -428,5 +431,15 @@ fun SettingsScreen(
                 }
             )
         }
+
+        // 4) Interactive 128x64 OLED UI Customizer (Stage 3.1)
+        OledUiCustomizer(
+            layout = uiLayout,
+            isBoardReady = isReady,
+            batMv = bleState.batMv,
+            batPct = bleState.batPct,
+            rssiDbm = bleState.rssiDbm,
+            onApplyLayout = onApplyUiLayout
+        )
     }
 }

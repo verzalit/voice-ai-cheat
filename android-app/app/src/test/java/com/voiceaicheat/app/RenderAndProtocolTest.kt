@@ -420,4 +420,61 @@ class RenderAndProtocolTest {
         assertEquals("(17; +∞)", processed)
         assertFalse(processed.contains("infinity", ignoreCase = true))
     }
+
+    @Test
+    fun timeSyncRoundTripHandlesPositiveAndNegativeOffsets() {
+        val pos = ProtocolCodec.encodeTimeSync(1798377600L, 180)
+        assertEquals(6, pos.size)
+        val dp = ProtocolCodec.decodeTimeSync(pos)!!
+        assertEquals(1798377600L, dp.utcSec)
+        assertEquals(180, dp.tzOffsetMin)
+
+        val neg = ProtocolCodec.encodeTimeSync(1798377600L, -300)
+        val dn = ProtocolCodec.decodeTimeSync(neg)!!
+        assertEquals(1798377600L, dn.utcSec)
+        assertEquals(-300, dn.tzOffsetMin)
+    }
+
+    @Test
+    fun uiLayout16ByteRoundTripAndSanitizationWork() {
+        val bad = ProtocolCodec.UiLayoutConfig(
+            idleClockStyle = 9,
+            signalStyle = 2,
+            batteryStyle = 3,
+            bossMode = 1,
+            menuVisibleMask = 0x00, // Must sanitize to 0x3F (prevent empty menu!)
+            menuOrder = listOf(5, 5, 99, 2, 0, 1) // Must deduplicate & fill missing IDs
+        )
+        val enc = ProtocolCodec.encodeUiLayout(bad)
+        assertEquals(16, enc.size)
+        val dec = ProtocolCodec.decodeUiLayout(enc)!!
+        assertEquals(1, dec.version)
+        assertEquals(1, dec.idleClockStyle)
+        assertEquals(2, dec.signalStyle)
+        assertEquals(3, dec.batteryStyle)
+        assertEquals(1, dec.bossMode)
+        assertEquals(0x3F, dec.menuVisibleMask)
+        assertEquals(listOf(5, 2, 0, 1, 3, 4), dec.menuOrder)
+    }
+
+    @Test
+    fun telemetryDecoderSupportsLegacy10ByteAndNew13ByteFormats() {
+        val buf10 = java.nio.ByteBuffer.allocate(10).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .putInt(120).putInt(7500).put((-62).toByte()).put(0.toByte()).array()
+        val t10 = ProtocolCodec.decodeTelemetry(buf10)!!
+        assertEquals(120L, t10.uptimeSeconds)
+        assertEquals(7500L, t10.psramFreeKb)
+        assertEquals(-62, t10.rssiDbm)
+        assertEquals(0, t10.batMv)
+        assertEquals(255, t10.batPct)
+
+        val buf13 = java.nio.ByteBuffer.allocate(13).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .putInt(240).putInt(7400).put((-55).toByte()).put(1.toByte())
+            .putShort(3950.toShort()).put(82.toByte()).array()
+        val t13 = ProtocolCodec.decodeTelemetry(buf13)!!
+        assertEquals(240L, t13.uptimeSeconds)
+        assertEquals(-55, t13.rssiDbm)
+        assertEquals(3950, t13.batMv)
+        assertEquals(82, t13.batPct)
+    }
 }

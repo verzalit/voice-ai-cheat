@@ -460,26 +460,22 @@ object PlotAndTableRenderer {
         val blocks = body.split('|').map { it.trim() }
         if (blocks.size < 2) return null
 
-        // Support both individual brackets `[-5], (0), [5]` and grouped brackets `[-5, 0, 5]` / `(-5, 0, 5)`
+        // Support individual brackets `[-5], (0), [5]`, grouped `[-5, 0, 5]`, and mixed typos like `[-4)`
         val points = ArrayList<IntervalPoint>()
-        val groupRe = Regex("""(\[[^\]]+\]|\([^)]+\)|[^,;]+)""")
+        val groupRe = Regex("""([(\[][^)\]]+[)\]]|[^,;]+)""")
         for (m in groupRe.findAll(blocks[0])) {
             val tok = m.value.trim()
             if (tok.isEmpty()) continue
-            when {
-                tok.startsWith('(') && tok.endsWith(')') -> {
-                    tok.substring(1, tok.length - 1).split(',', ';')
-                        .map { it.trim().replace('−', '-') }
-                        .filter { it.isNotEmpty() }
-                        .forEach { points.add(IntervalPoint(it, filled = false)) }
-                }
-                tok.startsWith('[') && tok.endsWith(']') -> {
-                    tok.substring(1, tok.length - 1).split(',', ';')
-                        .map { it.trim().replace('−', '-') }
-                        .filter { it.isNotEmpty() }
-                        .forEach { points.add(IntervalPoint(it, filled = true)) }
-                }
-                else -> points.add(IntervalPoint(tok.replace('−', '-'), filled = true))
+            val startsBracket = tok.startsWith('(') || tok.startsWith('[')
+            val endsBracket = tok.endsWith(')') || tok.endsWith(']')
+            if (startsBracket && endsBracket && tok.length >= 2) {
+                val isFilled = tok.startsWith('[') && tok.endsWith(']')
+                tok.substring(1, tok.length - 1).split(',', ';')
+                    .map { it.trim().replace('−', '-') }
+                    .filter { it.isNotEmpty() }
+                    .forEach { points.add(IntervalPoint(it, filled = isFilled)) }
+            } else {
+                points.add(IntervalPoint(tok.replace('−', '-'), filled = true))
             }
         }
         if (points.isEmpty() || points.size > 6) return null

@@ -65,6 +65,7 @@ class MainActivity : ComponentActivity() {
     private val fallbackSettings = MutableStateFlow(AppSettings())
     private val fallbackSubjects = MutableStateFlow<List<SubjectWithSubprompts>>(emptyList())
     private val fallbackUiLayout = MutableStateFlow(ProtocolCodec.UiLayoutConfig())
+    private val fallbackKeyboardConfig = MutableStateFlow(ProtocolCodec.KeyboardConfig())
     private val fallbackChats = MutableStateFlow<List<ChatSessionEntity>>(emptyList())
     private val fallbackNotes = MutableStateFlow<List<OfflineNoteEntity>>(emptyList())
     private val fallbackActiveChatId = MutableStateFlow<Int?>(null)
@@ -120,6 +121,7 @@ class MainActivity : ComponentActivity() {
             val appSettings by (svc?.settings ?: fallbackSettings).collectAsState()
             val subjects by (svc?.subjects ?: fallbackSubjects).collectAsState()
             val uiLayout by (svc?.uiLayout ?: fallbackUiLayout).collectAsState()
+            val keyboardConfig by (svc?.keyboardConfig ?: fallbackKeyboardConfig).collectAsState()
             val chats by (svc?.chats ?: fallbackChats).collectAsState()
             val notes by (svc?.notes ?: fallbackNotes).collectAsState()
             val activeChatId by (svc?.activeChatId ?: fallbackActiveChatId).collectAsState()
@@ -193,9 +195,12 @@ class MainActivity : ComponentActivity() {
                                 settings = appSettings,
                                 bleState = bleState,
                                 uiLayout = uiLayout,
+                                subjects = subjects,
+                                keyboardConfig = keyboardConfig,
                                 onSaveSettings = { updated -> bleServiceState.value?.saveSettings(updated) },
                                 onApplyBoardConfig = { cfg -> bleServiceState.value?.applyBoardConfig(cfg) },
-                                onApplyUiLayout = { lay -> bleServiceState.value?.applyUiLayout(lay) }
+                                onApplyUiLayout = { lay -> bleServiceState.value?.applyUiLayout(lay) },
+                                onApplyKeyboardConfig = { cfg -> bleServiceState.value?.applyKeyboardConfig(cfg) }
                             )
                         }
 

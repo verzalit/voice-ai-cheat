@@ -157,6 +157,9 @@ class BleForegroundService : Service() {
     private val _uiLayout = MutableStateFlow(ProtocolCodec.UiLayoutConfig())
     val uiLayout: StateFlow<ProtocolCodec.UiLayoutConfig> = _uiLayout.asStateFlow()
 
+    private val _keyboardConfig = MutableStateFlow(ProtocolCodec.KeyboardConfig())
+    val keyboardConfig: StateFlow<ProtocolCodec.KeyboardConfig> = _keyboardConfig.asStateFlow()
+
     private val _chats = MutableStateFlow<List<ChatSessionEntity>>(emptyList())
     val chats: StateFlow<List<ChatSessionEntity>> = _chats.asStateFlow()
 
@@ -431,6 +434,7 @@ class BleForegroundService : Service() {
         settingsStore = SettingsStore(this)
         _settings.value = settingsStore.load()
         _uiLayout.value = settingsStore.loadUiLayout()
+        _keyboardConfig.value = settingsStore.loadKeyboardConfig()
         db = AppDatabase.getInstance(this)
 
         val mgr = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
@@ -733,6 +737,7 @@ class BleForegroundService : Service() {
                 syncContextToEsp32()
                 sendTimeSync()
                 sendUiLayoutGet()
+                sendKeyboardConfigGet()
                 sendCacheLimitSet(_settings.value.chatCacheLimitKb)
                 sendHistoryIndexSync(_chats.value)
                 syncAllNotesToEsp32()
@@ -1231,6 +1236,22 @@ class BleForegroundService : Service() {
         _queryState.update { it.copy(queryStatus = "UI-схема OLED применена") }
     }
 
+    fun sendKeyboardConfigGet() {
+        enqueueFrame(ProtocolCodec.TYPE_KEYBOARD_CONFIG_GET, ByteArray(0))
+    }
+
+    fun sendKeyboardConfigSet(cfg: ProtocolCodec.KeyboardConfig) {
+        enqueueFrame(ProtocolCodec.TYPE_KEYBOARD_CONFIG_SET, ProtocolCodec.encodeKeyboardConfig(cfg))
+    }
+
+    fun applyKeyboardConfig(cfg: ProtocolCodec.KeyboardConfig) {
+        val clean = ProtocolCodec.sanitizeKeyboardConfig(cfg)
+        _keyboardConfig.value = clean
+        settingsStore.saveKeyboardConfig(clean)
+        sendKeyboardConfigSet(clean)
+        _queryState.update { it.copy(queryStatus = "Клавиатура применена к плате") }
+    }
+
     fun sendContextSync(activeSubjectId: Int, activeSubpromptId: Int, items: List<SubjectWithSubprompts>) {
         val payload = ProtocolCodec.encodeContextSync(activeSubjectId, activeSubpromptId, items)
         enqueueFrame(ProtocolCodec.TYPE_CONTEXT_SYNC, payload)
@@ -1715,6 +1736,30 @@ class BleForegroundService : Service() {
                 serviceScope.launch {
                     db.memoryDao().setChatPinned(pin.chatId.toInt(), pin.pinned)
                 }
+            }
+
+            ProtocolCodec.TYPE_TEXT_QUERY_SEND -> {
+                val q = ProtocolCodec.decodeTextQuerySend(frame.payload) ?: return
+                Log.i(DIAG_TAG, "TEXT_QUERY_SEND cont=${q.continueChat} prev=${q.fromPreview} chat=${q.chatId} len=${q.text.length}")
+                pendingPreviewSessionId = 0L
+                pendingPreviewText = null
+                pendingPreviewContinue = false
+                pendingPreviewChatId = 0L
+                _queryState.update { it.copy(awaitingConfirm = false) }
+                if (q.text.isNotBlank()) {
+                    runStreamQuery(
+                        questionText = q.text,
+                        wavBytes = null,
+                        continueChat = q.continueChat,
+                        targetChatId = q.chatId
+                    )
+                }
+            }
+
+            ProtocolCodec.TYPE_KEYBOARD_CONFIG_STATE -> {
+                val cfg = ProtocolCodec.decodeKeyboardConfig(frame.payload) ?: return
+                _keyboardConfig.value = cfg
+                settingsStore.saveKeyboardConfig(cfg)
             }
         }
     }

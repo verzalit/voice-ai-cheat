@@ -49,6 +49,7 @@ import com.voiceaicheat.app.protocol.ProtocolCodec
 import com.voiceaicheat.app.ui.components.GlassCard
 import com.voiceaicheat.app.ui.components.GlassChip
 import com.voiceaicheat.app.ui.components.GlassOutlineButton
+import com.voiceaicheat.app.ui.components.HybridFeedContent
 import com.voiceaicheat.app.ui.theme.GlassColors
 
 sealed class HybridFeedItem {
@@ -254,46 +255,7 @@ fun HomeScreen(
             }
 
             if (feedItems.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    feedItems.forEach { item ->
-                        when (item) {
-                            is HybridFeedItem.TextBlock -> {
-                                if (item.text.isNotEmpty()) {
-                                    Text(
-                                        text = renderBoldMarkup(item.text),
-                                        color = GlassColors.TextPrimary,
-                                        fontSize = 14.sp,
-                                        lineHeight = 20.sp
-                                    )
-                                }
-                            }
-                            is HybridFeedItem.BitmapBlock -> {
-                                Column(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(Color.Black)
-                                        .border(1.dp, GlassColors.HighlightMid, RoundedCornerShape(8.dp))
-                                        .padding(6.dp)
-                                ) {
-                                    Image(
-                                        bitmap = item.bitmap.asImageBitmap(),
-                                        contentDescription = item.label,
-                                        filterQuality = FilterQuality.None, // Exact 1:1 OLED pixel crispness
-                                        contentScale = ContentScale.Fit,
-                                        modifier = Modifier
-                                            .width((item.bitmap.width * 2).dp)
-                                            .height((item.bitmap.height * 2).dp)
-                                    )
-                                    Text(
-                                        "OLED ${item.bitmap.width}×${item.bitmap.height} · RLE ${item.rleBytes} Б",
-                                        color = GlassColors.TextMuted,
-                                        fontSize = 10.sp
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+                HybridFeedContent(feedItems = feedItems)
             } else {
                 Text(
                     "Нажмите OK на устройстве или введите вопрос ниже.",

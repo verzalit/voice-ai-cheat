@@ -2,6 +2,7 @@ package com.voiceaicheat.app.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Base64
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.voiceaicheat.app.protocol.ProtocolCodec
@@ -101,7 +102,7 @@ class SettingsStore(context: Context) {
 
     fun loadUiLayout(): ProtocolCodec.UiLayoutConfig {
         val hex = prefs.getString(KEY_UI_LAYOUT_HEX, null) ?: return ProtocolCodec.UiLayoutConfig()
-        if (hex.length != 40 && hex.length != 32) return ProtocolCodec.UiLayoutConfig()
+        if (hex.length != 42 && hex.length != 40 && hex.length != 32) return ProtocolCodec.UiLayoutConfig()
         return try {
             val byteCount = hex.length / 2
             val bytes = ByteArray(byteCount) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
@@ -115,6 +116,22 @@ class SettingsStore(context: Context) {
         val bytes = ProtocolCodec.encodeUiLayout(cfg)
         val hex = bytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
         prefs.edit().putString(KEY_UI_LAYOUT_HEX, hex).apply()
+    }
+
+    fun loadKeyboardConfig(): ProtocolCodec.KeyboardConfig {
+        val b64 = prefs.getString(KEY_KEYBOARD_CFG_B64, null) ?: return ProtocolCodec.KeyboardConfig()
+        return try {
+            val bytes = Base64.decode(b64, Base64.NO_WRAP)
+            ProtocolCodec.decodeKeyboardConfig(bytes) ?: ProtocolCodec.KeyboardConfig()
+        } catch (_: Exception) {
+            ProtocolCodec.KeyboardConfig()
+        }
+    }
+
+    fun saveKeyboardConfig(cfg: ProtocolCodec.KeyboardConfig) {
+        val bytes = ProtocolCodec.encodeKeyboardConfig(cfg)
+        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        prefs.edit().putString(KEY_KEYBOARD_CFG_B64, b64).apply()
     }
 
     companion object {
@@ -133,6 +150,7 @@ class SettingsStore(context: Context) {
         private const val KEY_SCROLL_LINES = "scroll_lines"
         private const val KEY_WORD_WRAP_MODE = "word_wrap_mode"
         private const val KEY_UI_LAYOUT_HEX = "ui_layout_hex"
+        private const val KEY_KEYBOARD_CFG_B64 = "keyboard_cfg_b64"
         private const val KEY_ACTIVE_SUBJECT = "active_subject_id"
         private const val KEY_ACTIVE_SUBPROMPT = "active_subprompt_id"
         private const val KEY_CACHE_LIMIT_KB = "chat_cache_limit_kb"

@@ -34,10 +34,12 @@ import com.voiceaicheat.app.ble.BleConnectionState
 import com.voiceaicheat.app.ble.BleUiState
 import com.voiceaicheat.app.data.AppSettings
 import com.voiceaicheat.app.data.SettingsStore
+import com.voiceaicheat.app.data.SubjectWithSubprompts
 import com.voiceaicheat.app.protocol.ProtocolCodec
 import com.voiceaicheat.app.ui.components.GlassCard
 import com.voiceaicheat.app.ui.components.GlassChip
 import com.voiceaicheat.app.ui.components.GlassOutlineButton
+import com.voiceaicheat.app.ui.components.KeyboardEditorCard
 import com.voiceaicheat.app.ui.components.OledUiCustomizer
 import com.voiceaicheat.app.ui.theme.GlassColors
 import kotlin.math.roundToInt
@@ -47,9 +49,12 @@ fun SettingsScreen(
     settings: AppSettings,
     bleState: BleUiState,
     uiLayout: ProtocolCodec.UiLayoutConfig,
+    subjects: List<SubjectWithSubprompts>,
+    keyboardConfig: ProtocolCodec.KeyboardConfig,
     onSaveSettings: (AppSettings) -> Unit,
     onApplyBoardConfig: (ProtocolCodec.DeviceConfig) -> Unit,
-    onApplyUiLayout: (ProtocolCodec.UiLayoutConfig) -> Unit
+    onApplyUiLayout: (ProtocolCodec.UiLayoutConfig) -> Unit,
+    onApplyKeyboardConfig: (ProtocolCodec.KeyboardConfig) -> Unit
 ) {
     var apiKey by remember { mutableStateOf(settings.apiKey) }
     var groqApiKey by remember { mutableStateOf(settings.groqApiKey) }
@@ -432,7 +437,7 @@ fun SettingsScreen(
             )
         }
 
-        // 4) Interactive 128x64 OLED UI Customizer (Stage 3.1)
+        // 4) Interactive 128x64 OLED UI Customizer (Stage 3.1 / 3.3 v3)
         OledUiCustomizer(
             layout = uiLayout,
             isBoardReady = isReady,
@@ -440,6 +445,14 @@ fun SettingsScreen(
             batPct = bleState.batPct,
             rssiDbm = bleState.rssiDbm,
             onApplyLayout = onApplyUiLayout
+        )
+
+        // 5) Dual 3-button OLED Keyboard Editor (Stage 3.3)
+        KeyboardEditorCard(
+            subjects = subjects,
+            config = keyboardConfig,
+            isBoardReady = isReady,
+            onApplyConfig = onApplyKeyboardConfig
         )
     }
 }

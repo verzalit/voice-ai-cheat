@@ -59,7 +59,8 @@ private val MENU_ITEM_LABELS = listOf(
     "+ Подпр. голосом",
     "Режим запроса",
     "Яркость OLED",
-    "Статус BLE/RAM"
+    "Статус BLE/RAM",
+    "Клавиатура"
 )
 
 /**

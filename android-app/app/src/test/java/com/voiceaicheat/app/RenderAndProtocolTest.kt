@@ -436,30 +436,30 @@ class RenderAndProtocolTest {
     }
 
     @Test
-    fun uiLayout20ByteRoundTripAndSanitizationWork() {
+    fun uiLayout21ByteRoundTripAndSanitizationWork() {
         val bad = ProtocolCodec.UiLayoutConfig(
             idleClockStyle = 9,
             signalStyle = 2,
             batteryStyle = 3,
             bossMode = 1,
-            menuVisibleMask = 0x00, // Must sanitize to 0x01FF (prevent empty menu!)
-            menuOrder = listOf(8, 8, 99, 2, 0, 1) // Must deduplicate & fill missing IDs
+            menuVisibleMask = 0x00, // Must sanitize to 0x03FF (prevent empty menu!)
+            menuOrder = listOf(9, 9, 99, 2, 0, 1) // Must deduplicate & fill missing IDs
         )
         val enc = ProtocolCodec.encodeUiLayout(bad)
-        assertEquals(20, enc.size)
+        assertEquals(21, enc.size)
         val dec = ProtocolCodec.decodeUiLayout(enc)!!
-        assertEquals(2, dec.version)
+        assertEquals(3, dec.version)
         assertEquals(1, dec.idleClockStyle)
         assertEquals(2, dec.signalStyle)
         assertEquals(3, dec.batteryStyle)
         assertEquals(1, dec.bossMode)
-        assertEquals(0x01FF, dec.menuVisibleMask)
-        assertEquals(listOf(8, 2, 0, 1, 3, 4, 5, 6, 7), dec.menuOrder)
+        assertEquals(0x03FF, dec.menuVisibleMask)
+        assertEquals(listOf(9, 2, 0, 1, 3, 4, 5, 6, 7, 8), dec.menuOrder)
     }
 
     @Test
-    fun uiLayoutV1Legacy16ByteMigratesCleanlyToV2() {
-        // Legacy v1 layout: mask=0x3B (items 0,1,3,4,5 visible, item 2 "+Voice" hidden), order=[0,1,2,3,4,5]
+    fun uiLayoutV1AndV2MigrateCleanlyToV3() {
+        // Legacy v1 layout (16B): mask=0x3B (item 2 "+Voice" hidden), order=[0,1,2,3,4,5]
         val v1 = byteArrayOf(
             1, // version
             2, 1, 2, 1, 0, 1, // styles + boss
@@ -467,17 +467,79 @@ class RenderAndProtocolTest {
             0, 1, 2, 3, 4, 5, // old menuOrder
             1, 0 // flags, reserved
         )
-        val dec = ProtocolCodec.decodeUiLayout(v1)!!
-        assertEquals(2, dec.version)
-        assertEquals(2, dec.idleClockStyle)
-        assertEquals(1, dec.bossMode)
-        assertEquals(1, dec.flags)
-        // New items {2,3,4} enabled & inserted after 1; old item 2 (mapped to v2 id 5) stays hidden
-        assertEquals(listOf(0, 1, 2, 3, 4, 5, 6, 7, 8), dec.menuOrder)
-        assertEquals(0, dec.menuVisibleMask and (1 shl 5))
-        assertTrue((dec.menuVisibleMask and (1 shl 2)) != 0)
-        assertTrue((dec.menuVisibleMask and (1 shl 3)) != 0)
-        assertTrue((dec.menuVisibleMask and (1 shl 4)) != 0)
+        val dec1 = ProtocolCodec.decodeUiLayout(v1)!!
+        assertEquals(3, dec1.version)
+        assertEquals(2, dec1.idleClockStyle)
+        assertEquals(1, dec1.bossMode)
+        assertEquals(1, dec1.flags)
+        assertEquals(listOf(0, 1, 9, 2, 3, 4, 5, 6, 7, 8), dec1.menuOrder)
+        assertEquals(0, dec1.menuVisibleMask and (1 shl 5))
+        assertTrue((dec1.menuVisibleMask and (1 shl 9)) != 0)
+        assertTrue((dec1.menuVisibleMask and (1 shl 2)) != 0)
+
+        // Legacy v2 layout (20B): mask=0x01FB (item 2 History hidden), order=[0,1,2,3,4,5,6,7,8]
+        val v2 = byteArrayOf(
+            2, // version
+            1, 1, 1, 1, 1, 0, // styles + boss
+            0xFB.toByte(), 0x01, // 9-bit mask LE (bit 2 off)
+            0, 1, 2, 3, 4, 5, 6, 7, 8, // v2 menuOrder
+            0, 0 // flags, reserved
+        )
+        val dec2 = ProtocolCodec.decodeUiLayout(v2)!!
+        assertEquals(3, dec2.version)
+        assertEquals(listOf(0, 1, 9, 2, 3, 4, 5, 6, 7, 8), dec2.menuOrder)
+        assertEquals(0, dec2.menuVisibleMask and (1 shl 2))
+        assertTrue((dec2.menuVisibleMask and (1 shl 9)) != 0)
+    }
+
+    @Test
+    fun textQuerySendAndKeyboardConfigV011CodecsWork() {
+        val textUtf8 = "Реши x^2 - 4 = 0, подробно".toByteArray(Charsets.UTF_8)
+        val tqPayload = java.nio.ByteBuffer.allocate(5 + textUtf8.size)
+            .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .put((ProtocolCodec.TEXT_QUERY_FLAG_CONTINUE_CHAT or ProtocolCodec.TEXT_QUERY_FLAG_FROM_PREVIEW).toByte())
+            .putInt(42)
+            .put(textUtf8)
+            .array()
+        val tq = ProtocolCodec.decodeTextQuerySend(tqPayload)!!
+        assertTrue(tq.continueChat)
+        assertTrue(tq.fromPreview)
+        assertEquals(42L, tq.chatId)
+        assertEquals("Реши x^2 - 4 = 0, подробно", tq.text)
+
+        val customCfg = ProtocolCodec.KeyboardConfig(
+            repeatMs = 110,
+            holdDelayMs = 280,
+            mathSubjectIds = listOf(1, 3),
+            textKeys = listOf("а", "б", "?", ProtocolCodec.KB_TOK_SPACE, ProtocolCodec.KB_TOK_BS, ProtocolCodec.KB_TOK_SWITCH, ProtocolCodec.KB_TOK_CANCEL),
+            mathKeys = listOf("1", "x", "tg(", "^2", ProtocolCodec.KB_TOK_SPACE, ProtocolCodec.KB_TOK_BS, ProtocolCodec.KB_TOK_SWITCH, ProtocolCodec.KB_TOK_CANCEL)
+        )
+        val enc = ProtocolCodec.encodeKeyboardConfig(customCfg)
+        assertTrue(enc.size <= ProtocolCodec.KEYBOARD_CONFIG_MAX_BYTES)
+        val dec = ProtocolCodec.decodeKeyboardConfig(enc)!!
+        assertEquals(1, dec.version)
+        assertEquals(110, dec.repeatMs)
+        assertEquals(280, dec.holdDelayMs)
+        assertEquals(listOf(1, 3), dec.mathSubjectIds)
+        assertEquals(customCfg.textKeys, dec.textKeys)
+        assertEquals(customCfg.mathKeys, dec.mathKeys)
+
+        // Default layout sizes match firmware/src/oled_keyboard.cpp (37 text, 39 math)
+        assertEquals(37, ProtocolCodec.DEFAULT_TEXT_KEYS.size)
+        assertEquals(39, ProtocolCodec.DEFAULT_MATH_KEYS.size)
+    }
+
+    @Test
+    fun parseIntervalsAcceptsMixedBracketsLikeMinusFour() {
+        val spec = PlotAndTableRenderer.parseIntervals("INTERVALS: [-4), [4] | -, +, + | want=+")
+        assertTrue("Expected non-null IntervalSpec for mixed bracket typo [-4)", spec != null)
+        assertEquals(2, spec!!.points.size)
+        assertEquals("-4", spec.points[0].label)
+        assertFalse("[-4) must be parsed as hollow/open point", spec.points[0].filled)
+        assertEquals("4", spec.points[1].label)
+        assertTrue("[4] must be parsed as filled/closed point", spec.points[1].filled)
+        assertEquals(listOf('-', '+', '+'), spec.signs)
+        assertEquals('+', spec.want)
     }
 
     @Test

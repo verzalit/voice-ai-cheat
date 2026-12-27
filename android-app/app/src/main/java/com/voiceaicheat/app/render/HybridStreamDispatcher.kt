@@ -1,6 +1,7 @@
 package com.voiceaicheat.app.render
 
 import android.graphics.Bitmap
+import com.voiceaicheat.app.ui.screens.HybridFeedItem
 
 /**
  * Optimistic real-time hybrid stream splitter:
@@ -356,6 +357,27 @@ class HybridStreamDispatcher(
 
         fun stripSimpleDollars(s: String): String {
             return s.replace("$$", "").replace("$", "").trim()
+        }
+
+        /** Render a complete saved model response into ordered TextBlock / 1-bit BitmapBlock items. */
+        fun renderFullTextToFeedItems(fullText: String): List<HybridFeedItem> {
+            val out = ArrayList<HybridFeedItem>()
+            val dispatcher = HybridStreamDispatcher(
+                onText = { txt ->
+                    if (out.isNotEmpty() && out.last() is HybridFeedItem.TextBlock) {
+                        val prev = out.removeAt(out.lastIndex) as HybridFeedItem.TextBlock
+                        out.add(HybridFeedItem.TextBlock(prev.text + txt))
+                    } else if (txt.isNotEmpty()) {
+                        out.add(HybridFeedItem.TextBlock(txt))
+                    }
+                },
+                onBitmap = { bmp, enc, label ->
+                    out.add(HybridFeedItem.BitmapBlock(bmp, label, enc.rleBytes.size))
+                }
+            )
+            dispatcher.feedDelta(fullText)
+            dispatcher.finish()
+            return out
         }
     }
 }

@@ -6,7 +6,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Mirror of firmware/include/protocol.h (v0.10).
+ * Mirror of firmware/include/protocol.h (v0.11).
  * Frame: [MAGIC: 0xAA 0x55][TYPE: 1B][SEQ: 2B LE][LEN: 2B LE][PAYLOAD: LEN B][CRC16-CCITT: 2B LE]
  */
 object ProtocolCodec {
@@ -42,6 +42,7 @@ object ProtocolCodec {
     const val TYPE_STREAM_TEXT_CHUNK: Byte = 0x24
     const val TYPE_STREAM_BITMAP_RLE: Byte = 0x25
     const val TYPE_STREAM_END: Byte = 0x26
+    const val TYPE_TEXT_QUERY_SEND: Byte = 0x27
 
     const val TYPE_TELEMETRY: Byte = 0x30
 
@@ -51,10 +52,38 @@ object ProtocolCodec {
     const val TYPE_CACHE_LIMIT_SET: Byte = 0x43
     const val TYPE_NOTE_UPSERT: Byte = 0x44
     const val TYPE_NOTE_DELETE: Byte = 0x45
+    const val TYPE_KEYBOARD_CONFIG_SET: Byte = 0x46
+    const val TYPE_KEYBOARD_CONFIG_GET: Byte = 0x47
+    const val TYPE_KEYBOARD_CONFIG_STATE: Byte = 0x48
 
     const val AUDIO_FLAG_CONTINUE_CHAT: Int = 0x01
-    const val UI_MENU_ITEM_COUNT: Int = 9
-    const val UI_MENU_DEFAULT_MASK: Int = 0x01FF
+    const val TEXT_QUERY_FLAG_CONTINUE_CHAT: Int = 0x01
+    const val TEXT_QUERY_FLAG_FROM_PREVIEW: Int = 0x02
+    const val KEYBOARD_CONFIG_MAX_BYTES: Int = 1450
+
+    // Single-byte special tokens (strictly identical to firmware/include/oled_keyboard.h)
+    const val KB_TOK_SPACE: String = " "
+    const val KB_TOK_BS: String = "\b"
+    const val KB_TOK_SWITCH: String = "\u000F"
+    const val KB_TOK_CANCEL: String = "\u001B"
+
+    val DEFAULT_TEXT_KEYS: List<String> = listOf(
+        "а", "б", "в", "г", "д", "е", "ё", "ж", "з", "и", "й",
+        "к", "л", "м", "н", "о", "п", "р", "с", "т", "у", "ф",
+        "х", "ц", "ч", "ш", "щ", "ъ", "ы", "ь", "э", "ю", "я",
+        KB_TOK_SPACE, KB_TOK_BS, KB_TOK_SWITCH, KB_TOK_CANCEL
+    )
+
+    val DEFAULT_MATH_KEYS: List<String> = listOf(
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+        "x", "y", "a", "b", "n", "t",
+        "+", "-", "*", "/", "=", "^", "(", ")", "<", ">", "<=", ">=", ".", ",",
+        "sqrt(", "log(", "sin(", "cos(", "pi",
+        KB_TOK_SPACE, KB_TOK_BS, KB_TOK_SWITCH, KB_TOK_CANCEL
+    )
+
+    const val UI_MENU_ITEM_COUNT: Int = 10
+    const val UI_MENU_DEFAULT_MASK: Int = 0x03FF
     const val CACHE_LIMIT_MIN_KB: Int = 64
     const val CACHE_LIMIT_MAX_KB: Int = 2048
     const val CACHE_LIMIT_DEFAULT_KB: Int = 512
@@ -117,17 +146,34 @@ object ProtocolCodec {
     data class TimeSyncPayload(val utcSec: Long, val tzOffsetMin: Int)
 
     data class UiLayoutConfig(
-        val version: Int = 2,
+        val version: Int = 3,
         val idleClockStyle: Int = 1,     // 0=HIDDEN, 1=LARGE_CENTER, 2=COMPACT_TOP
         val signalStyle: Int = 1,        // 0=HIDDEN, 1=ICON_BARS, 2=ICON_PLUS_DBM
         val batteryStyle: Int = 1,       // 0=HIDDEN, 1=ICON_ONLY, 2=ICON_PLUS_PCT, 3=ICON_PLUS_VOLTS
         val showContextOnIdle: Int = 1,  // 0=OFF, 1=ON
         val waitingMiniClock: Int = 1,   // 0=OFF, 1=ON
         val bossMode: Int = 0,           // 0=BLACK_SCREEN, 1=CLOCK_DISGUISE
-        val menuVisibleMask: Int = UI_MENU_DEFAULT_MASK, // bits 0..8
-        val menuOrder: List<Int> = (0 until UI_MENU_ITEM_COUNT).toList(),
+        val menuVisibleMask: Int = UI_MENU_DEFAULT_MASK, // bits 0..9
+        val menuOrder: List<Int> = listOf(0, 1, 9, 2, 3, 4, 5, 6, 7, 8),
         val flags: Int = 0,              // bit0 = IDLE bottom hint (only when subprompt empty)
         val reserved: Int = 0
+    )
+
+    data class TextQuerySendPayload(
+        val flags: Int,
+        val continueChat: Boolean,
+        val fromPreview: Boolean,
+        val chatId: Long,
+        val text: String
+    )
+
+    data class KeyboardConfig(
+        val version: Int = 1,
+        val repeatMs: Int = 130,
+        val holdDelayMs: Int = 320,
+        val mathSubjectIds: List<Int> = emptyList(),
+        val textKeys: List<String> = DEFAULT_TEXT_KEYS,
+        val mathKeys: List<String> = DEFAULT_MATH_KEYS
     )
 
     data class HistoryIndexEntry(
@@ -411,7 +457,7 @@ object ProtocolCodec {
             if (!seen[id]) cleanOrder.add(id)
         }
         return UiLayoutConfig(
-            version = 2,
+            version = 3,
             idleClockStyle = clk,
             signalStyle = sig,
             batteryStyle = bat,
@@ -427,7 +473,7 @@ object ProtocolCodec {
 
     fun encodeUiLayout(cfg: UiLayoutConfig): ByteArray {
         val c = sanitizeUiLayout(cfg)
-        val out = ByteArray(20)
+        val out = ByteArray(21)
         out[0] = c.version.toByte()
         out[1] = c.idleClockStyle.toByte()
         out[2] = c.signalStyle.toByte()
@@ -438,8 +484,8 @@ object ProtocolCodec {
         out[7] = (c.menuVisibleMask and 0xFF).toByte()
         out[8] = ((c.menuVisibleMask ushr 8) and 0xFF).toByte()
         for (i in 0 until UI_MENU_ITEM_COUNT) out[9 + i] = c.menuOrder[i].toByte()
-        out[18] = c.flags.toByte()
-        out[19] = 0
+        out[19] = c.flags.toByte()
+        out[20] = 0
         return out
     }
 
@@ -453,69 +499,243 @@ object ProtocolCodec {
         val wClk = payload[5].toInt() and 0xFF
         val boss = payload[6].toInt() and 0xFF
 
-        return if (payload.size >= 20) {
-            val mask = (payload[7].toInt() and 0xFF) or ((payload[8].toInt() and 0xFF) shl 8)
-            val order = List(UI_MENU_ITEM_COUNT) { i -> payload[9 + i].toInt() and 0xFF }
-            sanitizeUiLayout(
-                UiLayoutConfig(
-                    version = ver,
-                    idleClockStyle = clk,
-                    signalStyle = sig,
-                    batteryStyle = bat,
-                    showContextOnIdle = ctx,
-                    waitingMiniClock = wClk,
-                    bossMode = boss,
-                    menuVisibleMask = mask,
-                    menuOrder = order,
-                    flags = payload[18].toInt() and 0xFF,
-                    reserved = 0
+        return when {
+            payload.size >= 21 -> {
+                val mask = (payload[7].toInt() and 0xFF) or ((payload[8].toInt() and 0xFF) shl 8)
+                val order = List(UI_MENU_ITEM_COUNT) { i -> payload[9 + i].toInt() and 0xFF }
+                sanitizeUiLayout(
+                    UiLayoutConfig(
+                        version = ver,
+                        idleClockStyle = clk,
+                        signalStyle = sig,
+                        batteryStyle = bat,
+                        showContextOnIdle = ctx,
+                        waitingMiniClock = wClk,
+                        bossMode = boss,
+                        menuVisibleMask = mask,
+                        menuOrder = order,
+                        flags = payload[19].toInt() and 0xFF,
+                        reserved = 0
+                    )
                 )
-            )
-        } else {
-            // Backward compatibility with v1 16-byte payload (mirror of firmware/src/protocol.cpp)
-            val v1ToV2 = intArrayOf(0, 1, 5, 6, 7, 8)
-            val oldMask = payload[7].toInt() and 0x3F
-            var newMask = (1 shl 2) or (1 shl 3) or (1 shl 4)
-            for (oldId in 0 until 6) {
-                if ((oldMask and (1 shl oldId)) != 0) {
-                    newMask = newMask or (1 shl v1ToV2[oldId])
-                }
             }
-            val newOrder = ArrayList<Int>(UI_MENU_ITEM_COUNT)
-            var insertedNew = false
-            for (i in 0 until 6) {
-                val oldId = payload[8 + i].toInt() and 0xFF
-                if (oldId >= 6) continue
-                val v2Id = v1ToV2[oldId]
-                newOrder.add(v2Id)
-                if (v2Id == 1 && !insertedNew) {
+            payload.size >= 20 -> {
+                // Backward compatibility with v2 20-byte payload: insert item 9 (Keyboard) enabled after id==1
+                val oldMask = (payload[7].toInt() and 0xFF) or ((payload[8].toInt() and 0xFF) shl 8)
+                val newMask = (oldMask and 0x01FF) or (1 shl 9)
+                val newOrder = ArrayList<Int>(UI_MENU_ITEM_COUNT)
+                var inserted = false
+                for (i in 0 until 9) {
+                    val id = payload[9 + i].toInt() and 0xFF
+                    if (id >= 9) continue
+                    newOrder.add(id)
+                    if (id == 1 && !inserted) {
+                        newOrder.add(9)
+                        inserted = true
+                    }
+                }
+                if (!inserted) newOrder.add(9)
+                sanitizeUiLayout(
+                    UiLayoutConfig(
+                        version = 3,
+                        idleClockStyle = clk,
+                        signalStyle = sig,
+                        batteryStyle = bat,
+                        showContextOnIdle = ctx,
+                        waitingMiniClock = wClk,
+                        bossMode = boss,
+                        menuVisibleMask = newMask,
+                        menuOrder = newOrder,
+                        flags = payload[18].toInt() and 0xFF,
+                        reserved = 0
+                    )
+                )
+            }
+            else -> {
+                // Backward compatibility with v1 16-byte payload (mirror of firmware/src/protocol.cpp)
+                val v1ToV3 = intArrayOf(0, 1, 5, 6, 7, 8)
+                val oldMask = payload[7].toInt() and 0x3F
+                var newMask = (1 shl 2) or (1 shl 3) or (1 shl 4) or (1 shl 9)
+                for (oldId in 0 until 6) {
+                    if ((oldMask and (1 shl oldId)) != 0) {
+                        newMask = newMask or (1 shl v1ToV3[oldId])
+                    }
+                }
+                val newOrder = ArrayList<Int>(UI_MENU_ITEM_COUNT)
+                var insertedNew = false
+                for (i in 0 until 6) {
+                    val oldId = payload[8 + i].toInt() and 0xFF
+                    if (oldId >= 6) continue
+                    val v3Id = v1ToV3[oldId]
+                    newOrder.add(v3Id)
+                    if (v3Id == 1 && !insertedNew) {
+                        newOrder.add(9)
+                        newOrder.add(2)
+                        newOrder.add(3)
+                        newOrder.add(4)
+                        insertedNew = true
+                    }
+                }
+                if (!insertedNew) {
+                    newOrder.add(9)
                     newOrder.add(2)
                     newOrder.add(3)
                     newOrder.add(4)
-                    insertedNew = true
                 }
-            }
-            if (!insertedNew) {
-                newOrder.add(2)
-                newOrder.add(3)
-                newOrder.add(4)
-            }
-            sanitizeUiLayout(
-                UiLayoutConfig(
-                    version = 2,
-                    idleClockStyle = clk,
-                    signalStyle = sig,
-                    batteryStyle = bat,
-                    showContextOnIdle = ctx,
-                    waitingMiniClock = wClk,
-                    bossMode = boss,
-                    menuVisibleMask = newMask,
-                    menuOrder = newOrder,
-                    flags = payload[14].toInt() and 0xFF,
-                    reserved = 0
+                sanitizeUiLayout(
+                    UiLayoutConfig(
+                        version = 3,
+                        idleClockStyle = clk,
+                        signalStyle = sig,
+                        batteryStyle = bat,
+                        showContextOnIdle = ctx,
+                        waitingMiniClock = wClk,
+                        bossMode = boss,
+                        menuVisibleMask = newMask,
+                        menuOrder = newOrder,
+                        flags = payload[14].toInt() and 0xFF,
+                        reserved = 0
+                    )
                 )
-            )
+            }
         }
+    }
+
+    // ---- Stage 3.3 (v0.11): Text Query & Dual OLED Keyboard Config ----
+
+    fun decodeTextQuerySend(payload: ByteArray): TextQuerySendPayload? {
+        if (payload.size < 5) return null
+        val buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+        val flags = buf.get().toInt() and 0xFF
+        val chatId = buf.int.toLong() and 0xFFFFFFFFL
+        val text = if (payload.size > 5) {
+            String(payload, 5, payload.size - 5, Charsets.UTF_8)
+        } else {
+            ""
+        }
+        return TextQuerySendPayload(
+            flags = flags,
+            continueChat = (flags and TEXT_QUERY_FLAG_CONTINUE_CHAT) != 0,
+            fromPreview = (flags and TEXT_QUERY_FLAG_FROM_PREVIEW) != 0,
+            chatId = chatId,
+            text = text
+        )
+    }
+
+    fun sanitizeKeyboardConfig(cfg: KeyboardConfig): KeyboardConfig {
+        val cleanText = cfg.textKeys
+            .mapNotNull { tok ->
+                val trimmed = trimUtf8(tok, 8)
+                if (trimmed.isNotEmpty()) String(trimmed, Charsets.UTF_8) else null
+            }
+            .take(64)
+            .ifEmpty { DEFAULT_TEXT_KEYS }
+        val cleanMath = cfg.mathKeys
+            .mapNotNull { tok ->
+                val trimmed = trimUtf8(tok, 8)
+                if (trimmed.isNotEmpty()) String(trimmed, Charsets.UTF_8) else null
+            }
+            .take(64)
+            .ifEmpty { DEFAULT_MATH_KEYS }
+        val cleanMathSubjs = cfg.mathSubjectIds
+            .map { it and 0xFFFF }
+            .distinct()
+            .take(12)
+        return KeyboardConfig(
+            version = 1,
+            repeatMs = cfg.repeatMs.coerceIn(60, 400),
+            holdDelayMs = cfg.holdDelayMs.coerceIn(180, 600),
+            mathSubjectIds = cleanMathSubjs,
+            textKeys = cleanText,
+            mathKeys = cleanMath
+        )
+    }
+
+    fun encodeKeyboardConfig(cfg: KeyboardConfig): ByteArray {
+        val c = sanitizeKeyboardConfig(cfg)
+        val out = ByteArrayOutputStream()
+        out.write(1) // version
+        out.write(c.repeatMs and 0xFF)
+        out.write((c.repeatMs ushr 8) and 0xFF)
+        out.write(c.holdDelayMs and 0xFF)
+        out.write((c.holdDelayMs ushr 8) and 0xFF)
+        out.write(c.mathSubjectIds.size)
+        for (id in c.mathSubjectIds) {
+            out.write(id and 0xFF)
+            out.write((id ushr 8) and 0xFF)
+        }
+        out.write(c.textKeys.size)
+        for (k in c.textKeys) {
+            val kb = trimUtf8(k, 8)
+            out.write(kb.size)
+            out.write(kb)
+        }
+        out.write(c.mathKeys.size)
+        for (k in c.mathKeys) {
+            val kb = trimUtf8(k, 8)
+            out.write(kb.size)
+            out.write(kb)
+        }
+        val bytes = out.toByteArray()
+        require(bytes.size <= KEYBOARD_CONFIG_MAX_BYTES) {
+            "KeyboardConfig exceeds $KEYBOARD_CONFIG_MAX_BYTES bytes (${bytes.size})"
+        }
+        return bytes
+    }
+
+    fun decodeKeyboardConfig(payload: ByteArray): KeyboardConfig? {
+        if (payload.size < 8) return null
+        var pos = 0
+        val ver = payload[pos++].toInt() and 0xFF
+        if (ver != 1) return null
+        val rep = ((payload[pos].toInt() and 0xFF) or ((payload[pos + 1].toInt() and 0xFF) shl 8))
+        pos += 2
+        val hld = ((payload[pos].toInt() and 0xFF) or ((payload[pos + 1].toInt() and 0xFF) shl 8))
+        pos += 2
+
+        val mSubjCnt = payload[pos++].toInt() and 0xFF
+        if (mSubjCnt > 12 || pos + mSubjCnt * 2 > payload.size) return null
+        val mSubjs = ArrayList<Int>(mSubjCnt)
+        for (i in 0 until mSubjCnt) {
+            val id = (payload[pos].toInt() and 0xFF) or ((payload[pos + 1].toInt() and 0xFF) shl 8)
+            pos += 2
+            mSubjs.add(id)
+        }
+
+        if (pos >= payload.size) return null
+        val tCnt = payload[pos++].toInt() and 0xFF
+        if (tCnt == 0 || tCnt > 64) return null
+        val tKeys = ArrayList<String>(tCnt)
+        for (i in 0 until tCnt) {
+            if (pos >= payload.size) return null
+            val kLen = payload[pos++].toInt() and 0xFF
+            if (kLen == 0 || kLen > 8 || pos + kLen > payload.size) return null
+            tKeys.add(String(payload, pos, kLen, Charsets.UTF_8))
+            pos += kLen
+        }
+
+        if (pos >= payload.size) return null
+        val mCnt = payload[pos++].toInt() and 0xFF
+        if (mCnt == 0 || mCnt > 64) return null
+        val mKeys = ArrayList<String>(mCnt)
+        for (i in 0 until mCnt) {
+            if (pos >= payload.size) return null
+            val kLen = payload[pos++].toInt() and 0xFF
+            if (kLen == 0 || kLen > 8 || pos + kLen > payload.size) return null
+            mKeys.add(String(payload, pos, kLen, Charsets.UTF_8))
+            pos += kLen
+        }
+
+        return sanitizeKeyboardConfig(
+            KeyboardConfig(
+                version = 1,
+                repeatMs = rep,
+                holdDelayMs = hld,
+                mathSubjectIds = mSubjs,
+                textKeys = tKeys,
+                mathKeys = mKeys
+            )
+        )
     }
 
     // ---- Stage 3.2 (v0.10): History, Pin, Cache Limit & Offline Notes ----

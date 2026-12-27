@@ -24,8 +24,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import com.voiceaicheat.app.render.HybridStreamDispatcher
+import com.voiceaicheat.app.ui.components.HybridFeedContent
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -196,14 +201,36 @@ fun MemoryScreen(
 
                         if (isExpanded && turns.isNotEmpty()) {
                             Spacer(Modifier.height(8.dp))
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 turns.forEach { turn ->
                                     val isUser = turn.role == "user"
-                                    Text(
-                                        text = (if (isUser) "Вы: " else "ИИ: ") + turn.text,
-                                        color = if (isUser) GlassColors.Cyan else GlassColors.TextSecondary,
-                                        fontSize = 12.sp
-                                    )
+                                    if (isUser) {
+                                        Text(
+                                            text = "Вы: ${turn.text}",
+                                            color = GlassColors.Cyan,
+                                            fontSize = 12.sp
+                                        )
+                                    } else {
+                                        val rendered by produceState<List<HybridFeedItem>?>(
+                                            initialValue = null,
+                                            key1 = turn.id,
+                                            key2 = turn.text
+                                        ) {
+                                            value = withContext(Dispatchers.Default) {
+                                                HybridStreamDispatcher.renderFullTextToFeedItems(turn.text)
+                                            }
+                                        }
+                                        val items = rendered
+                                        if (items != null && items.isNotEmpty()) {
+                                            HybridFeedContent(feedItems = items)
+                                        } else {
+                                            Text(
+                                                text = turn.text,
+                                                color = GlassColors.TextSecondary,
+                                                fontSize = 12.sp
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

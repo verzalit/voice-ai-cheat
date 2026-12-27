@@ -339,32 +339,56 @@ object PlotAndTableRenderer {
     data class IntervalPoint(val label: String, val filled: Boolean)
     data class IntervalSpec(val points: List<IntervalPoint>, val signs: List<Char>, val want: Char)
 
-    /** Pure-JVM parser for `INTERVALS: [-5], (0), [5] | -, +, -, + | want=+` */
+    /**
+     * Pure-JVM tolerant parser for Method of Intervals directives:
+     * - `INTERVALS: [-5], (0), [5] | -, +, -, + | want=+`
+     * - `INTERVALS: [-5, 0, 5] | −, +, −, + | want = +`
+     * - `4. INTERVALS: [-5], (0), [5] | - + - + | want = -`
+     */
     fun parseIntervals(directive: String): IntervalSpec? {
-        val body = directive.removePrefix("INTERVALS:").removePrefix("intervals:").trim()
+        val body = directive
+            .replace("`", "")
+            .replace(Regex("""^.*INTERVALS\s*:""", RegexOption.IGNORE_CASE), "")
+            .trim()
         if (body.isEmpty()) return null
         val blocks = body.split('|').map { it.trim() }
         if (blocks.size < 2) return null
 
-        val rawPoints = blocks[0].split(',', ';').map { it.trim() }.filter { it.isNotEmpty() }
-        if (rawPoints.isEmpty() || rawPoints.size > 6) return null
-        val points = rawPoints.map { tok ->
+        // Support both individual brackets `[-5], (0), [5]` and grouped brackets `[-5, 0, 5]` / `(-5, 0, 5)`
+        val points = ArrayList<IntervalPoint>()
+        val groupRe = Regex("""(\[[^\]]+\]|\([^)]+\)|[^,;]+)""")
+        for (m in groupRe.findAll(blocks[0])) {
+            val tok = m.value.trim()
+            if (tok.isEmpty()) continue
             when {
-                tok.startsWith('(') && tok.endsWith(')') ->
-                    IntervalPoint(tok.substring(1, tok.length - 1).trim(), filled = false)
-                tok.startsWith('[') && tok.endsWith(']') ->
-                    IntervalPoint(tok.substring(1, tok.length - 1).trim(), filled = true)
-                else -> IntervalPoint(tok, filled = true)
+                tok.startsWith('(') && tok.endsWith(')') -> {
+                    tok.substring(1, tok.length - 1).split(',', ';')
+                        .map { it.trim().replace('−', '-') }
+                        .filter { it.isNotEmpty() }
+                        .forEach { points.add(IntervalPoint(it, filled = false)) }
+                }
+                tok.startsWith('[') && tok.endsWith(']') -> {
+                    tok.substring(1, tok.length - 1).split(',', ';')
+                        .map { it.trim().replace('−', '-') }
+                        .filter { it.isNotEmpty() }
+                        .forEach { points.add(IntervalPoint(it, filled = true)) }
+                }
+                else -> points.add(IntervalPoint(tok.replace('−', '-'), filled = true))
             }
         }
+        if (points.isEmpty() || points.size > 6) return null
 
-        val signs = blocks[1].split(',', ';')
+        // Support signs separated by ',', ';', OR whitespace, plus Unicode minus '−' (\u2212)
+        val signs = blocks[1]
+            .replace('−', '-')
+            .split(Regex("""[,;\s]+"""))
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .map { if (it.startsWith('-')) '-' else '+' }
         if (signs.size != points.size + 1) return null
 
         val want = blocks.getOrNull(2)
+            ?.replace('−', '-')
             ?.lowercase()
             ?.substringAfter('=', "+")
             ?.trim()

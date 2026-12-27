@@ -146,6 +146,8 @@ class GeminiStreamingClient {
         if (!subjectName.isNullOrBlank()) systemBuilder.append("\nПредмет: ").append(subjectName)
         if (!subjectPrompt.isNullOrBlank()) systemBuilder.append("\n").append(subjectPrompt)
         if (!subpromptInstruction.isNullOrBlank()) systemBuilder.append("\nИнструкция: ").append(subpromptInstruction)
+        // Always append immutable rendering protocol suffix (prevents old cached prompts from breaking renderers)
+        systemBuilder.append("\n\n").append(RENDER_PROTOCOL_SUFFIX)
         if (wavBytes != null && wavBytes.isNotEmpty()) {
             systemBuilder.append("\nЕсли в аудио только тишина, шипение, клики или шум без речи — верни СТРОГО: CMD:SILENCE")
         }
@@ -449,5 +451,14 @@ class GeminiStreamingClient {
         } catch (_: Exception) {
             ""
         }
+    }
+
+    companion object {
+        const val RENDER_PROTOCOL_SUFFIX =
+            "ПРОТОКОЛ ОТОБРАЖЕНИЯ НА OLED 128x64 (выполняй строго):\n" +
+                "- Никакого Markdown: никаких **, __, #, `, * для выделения или списков.\n" +
+                "- Каждую формулу LaTeX (\\frac, \\sqrt, ^{}, _{}, \\begin{cases}) пиши с новой отдельной строки.\n" +
+                "- Для графика функции: сначала 2 строки таблицы из 5 точек ('x: ... | ...' и 'y: ... | ...'), затем с новой строки 'PLOT: выражение @ xmin, xmax'.\n" +
+                "- Для любого неравенства методом интервалов сразу после корней выводи отдельной строкой (БЕЗ нумерации и БЕЗ кавычек): INTERVALS: [x1], (x2) | знаки слева направо через запятую | want=+ (где [x] — закрашенная точка для <=/>=, (x) — выколотая для </> или ОДЗ знаменателя). ВАЖНО: want=+ или want=- обязано строго соответствовать знаку неравенства ПОСЛЕ ВСЕХ преобразований (например, если умножили на -1 и <= превратилось в >=, то want=+, а не -!)."
     }
 }

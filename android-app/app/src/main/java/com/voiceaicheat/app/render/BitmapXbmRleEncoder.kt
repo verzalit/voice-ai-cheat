@@ -9,6 +9,8 @@ import java.io.ByteArrayOutputStream
  */
 object BitmapXbmRleEncoder {
 
+    const val DEFAULT_THRESHOLD = 134
+
     data class EncodedXbm(
         val width: Int,
         val height: Int,
@@ -19,7 +21,7 @@ object BitmapXbmRleEncoder {
     /**
      * Auto-crop empty black borders around rendered content with a small padding margin.
      */
-    fun cropBlackMargins(bitmap: Bitmap, luminanceThreshold: Int = 152, pad: Int = 1): Bitmap {
+    fun cropBlackMargins(bitmap: Bitmap, luminanceThreshold: Int = DEFAULT_THRESHOLD, pad: Int = 1): Bitmap {
         val w = bitmap.width
         val h = bitmap.height
         val pixels = IntArray(w * h)
@@ -50,7 +52,7 @@ object BitmapXbmRleEncoder {
         return Bitmap.createBitmap(bitmap, x0, y0, x1 - x0 + 1, y1 - y0 + 1)
     }
 
-    fun encodeBitmap(bitmap: Bitmap, luminanceThreshold: Int = 152): EncodedXbm {
+    fun encodeBitmap(bitmap: Bitmap, luminanceThreshold: Int = DEFAULT_THRESHOLD): EncodedXbm {
         val w = bitmap.width.coerceIn(1, 124)
         val h = bitmap.height.coerceIn(1, 64)
         val pixels = IntArray(w * h)

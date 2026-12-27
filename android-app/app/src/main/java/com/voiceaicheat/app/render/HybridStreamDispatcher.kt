@@ -13,7 +13,8 @@ import android.graphics.Bitmap
  */
 class HybridStreamDispatcher(
     private val onText: (String) -> Unit,
-    private val onBitmap: (bitmap: Bitmap, encoded: BitmapXbmRleEncoder.EncodedXbm, label: String) -> Unit
+    private val onBitmap: (bitmap: Bitmap, encoded: BitmapXbmRleEncoder.EncodedXbm, label: String) -> Unit,
+    private val registry: BlockRendererRegistry = BlockRendererRegistry()
 ) {
     private val lineBuf = StringBuilder()
     private var lineStreamedAny = false
@@ -61,19 +62,21 @@ class HybridStreamDispatcher(
         // Hold trailing single '*' or '_' in case the next char completes '**' or '__'
         if (cur.endsWith('*') || (cur.endsWith('_') && !cur.endsWith("__"))) return
 
-        // If any formula/table/plot trigger appears, switch this line into buffered mode
-        if (hasSpecialTrigger(cur)) {
+        // If any formula/table/directive trigger appears, switch this line into buffered mode
+        if (hasSpecialTrigger(cur, registry)) {
             lineBufferingSpecial = true
             return
         }
 
-        // Wait until leading Markdown prefix ("### ", "* ", "**") or directive prefix ("PLOT:", "x:", "y:") is unambiguous
+        // Wait until leading Markdown/numbering prefix ("### ", "* ", "4. ", "`", "PLOT:", "INTERVALS:") is unambiguous
         val trimmedStart = cur.trimStart()
         if (!lineStreamedAny) {
             if (trimmedStart.isEmpty()) return
             val first = trimmedStart[0]
             if (first == '#' && !trimmedStart.contains(' ')) return
             if (first == '*' && trimmedStart.length < 2) return
+            if (first == '`') return
+            if (NUMBERING_PREFIX_PARTIAL_RE.matches(trimmedStart)) return
             if (trimmedStart.equals("x", ignoreCase = true) ||
                 trimmedStart.equals("y", ignoreCase = true) ||
                 "PLOT:".startsWith(trimmedStart.uppercase()) ||
@@ -158,22 +161,15 @@ class HybridStreamDispatcher(
             return
         }
 
-        // Function plot directive
-        if (trimmed.startsWith("PLOT:", ignoreCase = true)) {
-            val bmp = PlotAndTableRenderer.renderPlot(trimmed)
-            if (bmp != null) {
-                val enc = BitmapXbmRleEncoder.encodeBitmap(bmp)
-                onBitmap(BitmapXbmRleEncoder.xbmToMonochromeBitmap(enc), enc, trimmed)
-                return
-            }
-        }
-
-        // Method of Intervals directive
-        if (trimmed.startsWith("INTERVALS:", ignoreCase = true)) {
-            val bmp = PlotAndTableRenderer.renderIntervals(trimmed)
-            if (bmp != null) {
-                val enc = BitmapXbmRleEncoder.encodeBitmap(bmp)
-                onBitmap(BitmapXbmRleEncoder.xbmToMonochromeBitmap(enc), enc, "Интервалы")
+        // Extensible directive block renderers (PLOT:, INTERVALS:, future diagrams)
+        if (registry.findRenderer(trimmed) != null) {
+            val rendered = registry.renderLine(trimmed)
+            if (rendered != null) {
+                if (!rendered.leadingText.isNullOrBlank()) {
+                    emitPlainText(stripMarkdown(rendered.leadingText) + "\n")
+                }
+                val enc = BitmapXbmRleEncoder.encodeBitmap(rendered.bitmap)
+                onBitmap(BitmapXbmRleEncoder.xbmToMonochromeBitmap(enc), enc, rendered.label)
                 return
             }
         }
@@ -235,6 +231,8 @@ class HybridStreamDispatcher(
             '→', '←', '↔', '⇒', '⇐', '⇔', '∠', '△', '⊥', '∥', '∫', '∑', '∏', '∞', '√'
         )
         private val ANY_BACKSLASH_CMD_RE = Regex("""\\[a-zA-Z]+""")
+        private val NUMBERING_PREFIX_PARTIAL_RE = Regex("""^(\d+[.)]?|[-*•])\s*[A-Za-z`]{0,10}$""")
+        private val DEFAULT_REGISTRY = BlockRendererRegistry()
 
         /**
          * Normalizes typographic characters missing from u8g2_font_6x12_t_cyrillic
@@ -249,7 +247,7 @@ class HybridStreamDispatcher(
                 .replace('•', '-')
         }
 
-        fun hasSpecialTrigger(text: String): Boolean {
+        fun hasSpecialTrigger(text: String, registry: BlockRendererRegistry = DEFAULT_REGISTRY): Boolean {
             // Strip Markdown "__" so bold/underline markers never falsely trigger subscript buffering
             val clean = text.replace("__", "")
             for (ch in clean) {
@@ -257,10 +255,9 @@ class HybridStreamDispatcher(
                     return true
                 }
             }
+            if (registry.hasStreamTrigger(clean)) return true
             val t = clean.trimStart()
-            return t.startsWith("PLOT:", ignoreCase = true) ||
-                t.startsWith("INTERVALS:", ignoreCase = true) ||
-                t.startsWith("x:", ignoreCase = true) ||
+            return t.startsWith("x:", ignoreCase = true) ||
                 t.startsWith("y:", ignoreCase = true)
         }
 
@@ -298,7 +295,7 @@ class HybridStreamDispatcher(
         }
 
         private fun stripMarkdownInlinePreserveTrailingSpace(raw: String, stripLeading: Boolean): String {
-            var s = raw.replace("**", "").replace("__", "")
+            var s = raw.replace("**", "").replace("__", "").replace("`", "")
             if (stripLeading) {
                 val leadTrim = s.trimStart()
                 s = LEADING_HASH_RE.replace(leadTrim, "")
@@ -308,7 +305,7 @@ class HybridStreamDispatcher(
         }
 
         fun stripMarkdown(raw: String): String {
-            var s = raw.replace("**", "").replace("__", "")
+            var s = raw.replace("**", "").replace("__", "").replace("`", "")
             s = LEADING_HASH_RE.replace(s, "")
             s = LEADING_STAR_BULLET_RE.replace(s, "- ")
             return s.trim()

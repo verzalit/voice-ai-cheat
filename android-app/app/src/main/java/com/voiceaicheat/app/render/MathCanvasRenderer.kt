@@ -67,7 +67,8 @@ object MathCanvasRenderer {
 
     private val VECTOR_SYMBOLS = setOf(
         '∈', '∉', '∪', '∩', '⊂', '∅', '→', '←', '↔', '⇒', '⇔',
-        '∠', '△', '⊥', '∥', '∫', '∑', '∏'
+        '∠', '△', '⊥', '∥', '∫', '∑', '∏',
+        '∞', '≤', '≥', '≠'
     )
 
     private val VECTOR_MATH_OPS = setOf('-', '−', '+', '=')
@@ -226,10 +227,21 @@ object MathCanvasRenderer {
         for (tok in tokens) {
             val candidate = line.toString() + tok
             if (line.isNotEmpty() && widthOf(candidate.trim()) > maxWidthPx) {
-                val flushed = line.toString().trim()
-                if (flushed.isNotEmpty()) lines.add(flushed)
-                line.clear()
-                line.append(tok.trimStart())
+                val curStr = line.toString()
+                // Priority wrap right after top-level ',' or ';' so "x_3 = -5" never splits from its value!
+                val commaBreak = findLastTopLevelDelimiter(curStr)
+                if (commaBreak >= 0 && commaBreak < curStr.lastIndex) {
+                    val head = curStr.substring(0, commaBreak + 1).trim()
+                    val carry = curStr.substring(commaBreak + 1).trimStart()
+                    if (head.isNotEmpty()) lines.add(head)
+                    line.clear()
+                    line.append(carry).append(tok)
+                } else {
+                    val flushed = curStr.trim()
+                    if (flushed.isNotEmpty()) lines.add(flushed)
+                    line.clear()
+                    line.append(tok.trimStart())
+                }
             } else {
                 line.append(tok)
             }
@@ -237,6 +249,19 @@ object MathCanvasRenderer {
         val tail = line.toString().trim()
         if (tail.isNotEmpty()) lines.add(tail)
         return lines.ifEmpty { listOf(processed) }
+    }
+
+    private fun findLastTopLevelDelimiter(s: String): Int {
+        var depth = 0
+        var lastIdx = -1
+        for (i in s.indices) {
+            when (s[i]) {
+                '{' -> depth++
+                '}' -> if (depth > 0) depth--
+                ',', ';' -> if (depth == 0) lastIdx = i
+            }
+        }
+        return lastIdx
     }
 
     private fun estimateLatexVisualWidth(expr: String, charW: Float): Float {
@@ -690,16 +715,52 @@ object MathCanvasRenderer {
                 if (sym == '∉') canvas.drawLine((x + w - 1).toFloat(), (y + 1).toFloat(), (x + 1).toFloat(), (y + h - 1).toFloat(), sp)
             }
             '∪' -> {
+                // Rounded bottom corners (bridge inset 1px from vertical walls)
                 val fp = fillPaint
                 canvas.drawRect((x + 1).toFloat(), (y + 1).toFloat(), (x + 2).toFloat(), (y + h - 2).toFloat(), fp)
                 canvas.drawRect((x + w - 2).toFloat(), (y + 1).toFloat(), (x + w - 1).toFloat(), (y + h - 2).toFloat(), fp)
-                canvas.drawRect((x + 1).toFloat(), (y + h - 2).toFloat(), (x + w - 1).toFloat(), (y + h - 1).toFloat(), fp)
+                canvas.drawRect((x + 2).toFloat(), (y + h - 2).toFloat(), (x + w - 2).toFloat(), (y + h - 1).toFloat(), fp)
             }
             '∩' -> {
+                // Rounded top corners (bridge inset 1px from vertical walls)
                 val fp = fillPaint
                 canvas.drawRect((x + 1).toFloat(), (y + 3).toFloat(), (x + 2).toFloat(), (y + h).toFloat(), fp)
                 canvas.drawRect((x + w - 2).toFloat(), (y + 3).toFloat(), (x + w - 1).toFloat(), (y + h).toFloat(), fp)
-                canvas.drawRect((x + 1).toFloat(), (y + 2).toFloat(), (x + w - 1).toFloat(), (y + 3).toFloat(), fp)
+                canvas.drawRect((x + 2).toFloat(), (y + 2).toFloat(), (x + w - 2).toFloat(), (y + 3).toFloat(), fp)
+            }
+            '∞' -> {
+                // Two symmetrical loops joined at center (never collapses into ω)
+                val fp = fillPaint
+                val loopY0 = (midY - 2).toFloat()
+                val loopY1 = (midY + 2).toFloat()
+                // Left loop
+                canvas.drawRect((x + 1).toFloat(), (loopY0 + 1f), (x + 2).toFloat(), loopY1, fp)
+                canvas.drawRect((x + 2).toFloat(), loopY0, (midX).toFloat(), (loopY0 + 1f), fp)
+                canvas.drawRect((x + 2).toFloat(), loopY1, (midX).toFloat(), (loopY1 + 1f), fp)
+                // Center waist
+                canvas.drawRect(midX.toFloat(), (midY - 1).toFloat(), (midX + 1).toFloat(), (midY + 2).toFloat(), fp)
+                // Right loop
+                canvas.drawRect((midX + 1).toFloat(), loopY0, (x + w - 2).toFloat(), (loopY0 + 1f), fp)
+                canvas.drawRect((midX + 1).toFloat(), loopY1, (x + w - 2).toFloat(), (loopY1 + 1f), fp)
+                canvas.drawRect((x + w - 2).toFloat(), (loopY0 + 1f), (x + w - 1).toFloat(), loopY1, fp)
+            }
+            '≤' -> {
+                val fp = fillPaint
+                canvas.drawLine((x + w - 2).toFloat(), (y + 1).toFloat(), (x + 1).toFloat(), (midY - 1).toFloat(), sp)
+                canvas.drawLine((x + 1).toFloat(), (midY - 1).toFloat(), (x + w - 2).toFloat(), (y + h - 3).toFloat(), sp)
+                canvas.drawRect((x + 1).toFloat(), (y + h - 2).toFloat(), (x + w - 1).toFloat(), (y + h - 1).toFloat(), fp)
+            }
+            '≥' -> {
+                val fp = fillPaint
+                canvas.drawLine((x + 1).toFloat(), (y + 1).toFloat(), (x + w - 2).toFloat(), (midY - 1).toFloat(), sp)
+                canvas.drawLine((x + w - 2).toFloat(), (midY - 1).toFloat(), (x + 1).toFloat(), (y + h - 3).toFloat(), sp)
+                canvas.drawRect((x + 1).toFloat(), (y + h - 2).toFloat(), (x + w - 1).toFloat(), (y + h - 1).toFloat(), fp)
+            }
+            '≠' -> {
+                val fp = fillPaint
+                canvas.drawRect((x + 1).toFloat(), (midY - 1).toFloat(), (x + w - 1).toFloat(), midY.toFloat(), fp)
+                canvas.drawRect((x + 1).toFloat(), (midY + 2).toFloat(), (x + w - 1).toFloat(), (midY + 3).toFloat(), fp)
+                canvas.drawLine((x + w - 2).toFloat(), (y + 1).toFloat(), (x + 1).toFloat(), (y + h - 1).toFloat(), sp)
             }
             '∅' -> {
                 canvas.drawCircle(midX.toFloat(), midY.toFloat(), (minOf(w, h) / 2 - 1).toFloat(), sp)
@@ -792,7 +853,7 @@ object MathCanvasRenderer {
                 b.draw(canvas, 2, cy, basePaint)
                 cy += b.height + rowGap
             }
-            blocks.add(BitmapXbmRleEncoder.cropBlackMargins(bmp, luminanceThreshold = 152, pad = 1))
+            blocks.add(BitmapXbmRleEncoder.cropBlackMargins(bmp, luminanceThreshold = BitmapXbmRleEncoder.DEFAULT_THRESHOLD, pad = 1))
         }
         return blocks.ifEmpty {
             listOf(drawBoxToCroppedBitmap(singleNode.layout(basePaint, 10f), basePaint, maxWidth, maxHeight))
@@ -806,7 +867,7 @@ object MathCanvasRenderer {
         val canvas = Canvas(bmp)
         canvas.drawColor(Color.BLACK)
         box.draw(canvas, 2, 2, paint)
-        return BitmapXbmRleEncoder.cropBlackMargins(bmp, luminanceThreshold = 152, pad = 1)
+        return BitmapXbmRleEncoder.cropBlackMargins(bmp, luminanceThreshold = BitmapXbmRleEncoder.DEFAULT_THRESHOLD, pad = 1)
     }
 
     fun renderFormula(rawLatex: String, maxWidth: Int = 124, maxHeight: Int = 62): Bitmap {

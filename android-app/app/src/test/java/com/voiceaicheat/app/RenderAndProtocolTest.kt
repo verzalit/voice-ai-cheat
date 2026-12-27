@@ -4,6 +4,7 @@ import com.voiceaicheat.app.audio.ImaAdpcmDecoder
 import com.voiceaicheat.app.gemini.GroqWhisperClient
 import com.voiceaicheat.app.protocol.ProtocolCodec
 import com.voiceaicheat.app.render.BitmapXbmRleEncoder
+import com.voiceaicheat.app.render.BlockRendererRegistry
 import com.voiceaicheat.app.render.HybridStreamDispatcher
 import com.voiceaicheat.app.render.MathCanvasRenderer
 import com.voiceaicheat.app.render.PlotAndTableRenderer
@@ -336,5 +337,46 @@ class RenderAndProtocolTest {
         for (x in 0 until w) {
             assertEquals("Fraction bar pixel ($x, $barRow) must be white", white, pixels[barRow * w + x])
         }
+    }
+
+    @Test
+    fun registryAndTolerantIntervalsParserHandleNumberedAndGroupedFormats() {
+        val registry = BlockRendererRegistry()
+        val numbered = "4. INTERVALS: [-5], (0), [5] | - + - + | want = -"
+        assertTrue(registry.findRenderer(numbered) != null)
+        assertTrue(HybridStreamDispatcher.hasSpecialTrigger(numbered, registry))
+
+        val spec1 = PlotAndTableRenderer.parseIntervals(numbered)!!
+        assertEquals(3, spec1.points.size)
+        assertEquals("-5", spec1.points[0].label)
+        assertTrue(spec1.points[0].filled)
+        assertEquals("0", spec1.points[1].label)
+        assertFalse(spec1.points[1].filled)
+        assertEquals(listOf('-', '+', '-', '+'), spec1.signs)
+        assertEquals('-', spec1.want)
+
+        val grouped = "INTERVALS: [-5, 0, 5] | −, +, −, + | want=+"
+        val spec2 = PlotAndTableRenderer.parseIntervals(grouped)!!
+        assertEquals(3, spec2.points.size)
+        assertTrue(spec2.points.all { it.filled })
+        assertEquals(listOf('-', '+', '-', '+'), spec2.signs)
+        assertEquals('+', spec2.want)
+
+        // Ensure "4. INTERVALS: ..." never leaks into optimistic plain-text stream
+        val emitted = mutableListOf<String>()
+        val dispatcher = HybridStreamDispatcher(
+            onText = { emitted.add(it) },
+            onBitmap = { _, _, _ -> }
+        )
+        dispatcher.feedDelta("4. INTERVALS: [-5], (0), [5] | - + - + | want = -")
+        assertTrue("Numbered INTERVALS must NOT leak to plain text: $emitted", emitted.isEmpty())
+    }
+
+    @Test
+    fun commaPriorityWrappingKeepsLastAssignmentIntact() {
+        val wrapped = MathCanvasRenderer.wrapFormulaLines("x_1 = 0, x_2 = 5, x_3 = -5", maxWidthPx = 100)
+        assertTrue("Expected at least 2 wrapped lines: $wrapped", wrapped.size >= 2)
+        assertEquals("x_1 = 0, x_2 = 5,", wrapped[0])
+        assertEquals("x_3 = -5", wrapped[1])
     }
 }

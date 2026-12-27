@@ -49,6 +49,8 @@ fun SettingsScreen(
     onApplyBoardConfig: (ProtocolCodec.DeviceConfig) -> Unit
 ) {
     var apiKey by remember { mutableStateOf(settings.apiKey) }
+    var groqApiKey by remember { mutableStateOf(settings.groqApiKey) }
+    var sttEngine by remember { mutableStateOf(settings.sttEngine) }
     var showKey by remember { mutableStateOf(false) }
     var primaryModel by remember { mutableStateOf(settings.primaryModel) }
     var fallbackModel by remember { mutableStateOf(settings.fallbackModel) }
@@ -58,6 +60,7 @@ fun SettingsScreen(
 
     var recordMode by remember { mutableIntStateOf(bleState.config.recordMode) }
     var micSensitivity by remember { mutableIntStateOf(settings.micSensitivity) }
+    var audioCodec by remember { mutableIntStateOf(settings.audioCodec) }
     var releaseDebounce by remember { mutableFloatStateOf(bleState.config.releaseDebounceMs.toFloat().coerceIn(40f, 200f)) }
     var contrast by remember { mutableFloatStateOf(bleState.config.oledContrast.toFloat().coerceIn(10f, 255f)) }
 
@@ -65,6 +68,7 @@ fun SettingsScreen(
         if (bleState.configSynced) {
             recordMode = bleState.config.recordMode
             micSensitivity = bleState.config.micSensitivity
+            audioCodec = bleState.config.audioCodec
             releaseDebounce = bleState.config.releaseDebounceMs.toFloat().coerceIn(40f, 200f)
             contrast = bleState.config.oledContrast.toFloat().coerceIn(10f, 255f)
             queryMode = bleState.config.queryMode
@@ -91,18 +95,47 @@ fun SettingsScreen(
             OutlinedTextField(
                 value = apiKey,
                 onValueChange = { apiKey = it },
-                label = { Text("API Key") },
+                label = { Text("Gemini API Key") },
+                singleLine = true,
+                visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = groqApiKey,
+                onValueChange = { groqApiKey = it },
+                label = { Text("Groq API Key (Whisper STT)") },
                 singleLine = true,
                 visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(6.dp))
             GlassOutlineButton(
-                text = if (showKey) "Скрыть ключ" else "Показать ключ",
+                text = if (showKey) "Скрыть ключи" else "Показать ключи",
                 accent = GlassColors.Violet,
                 height = 34.dp,
                 onClick = { showKey = !showKey }
             )
+            Spacer(Modifier.height(10.dp))
+            Text("STT движок", color = GlassColors.TextSecondary, fontSize = 12.sp)
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(
+                    SettingsStore.STT_ENGINE_GROQ_TURBO to "Groq Turbo",
+                    SettingsStore.STT_ENGINE_GROQ_V3 to "Groq v3",
+                    SettingsStore.STT_ENGINE_GEMINI to "Gemini"
+                ).forEach { (id, label) ->
+                    GlassChip(
+                        label = label,
+                        selected = sttEngine == id,
+                        accent = GlassColors.Cyan,
+                        onClick = { sttEngine = id }
+                    )
+                }
+            }
             Spacer(Modifier.height(10.dp))
             OutlinedTextField(
                 value = primaryModel,
@@ -176,12 +209,15 @@ fun SettingsScreen(
                     onSaveSettings(
                         settings.copy(
                             apiKey = apiKey,
+                            groqApiKey = groqApiKey,
+                            sttEngine = sttEngine,
                             primaryModel = primaryModel,
                             fallbackModel = fallbackModel,
                             sttModel = sttModel,
                             thinkingLevel = thinkingLevel,
                             queryMode = queryMode,
-                            micSensitivity = micSensitivity
+                            micSensitivity = micSensitivity,
+                            audioCodec = audioCodec
                         )
                     )
                 }
@@ -228,6 +264,25 @@ fun SettingsScreen(
                 )
             }
             Spacer(Modifier.height(10.dp))
+            Text("Аудиокодек (BLE)", color = GlassColors.TextSecondary, fontSize = 12.sp)
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GlassChip(
+                    label = "PCM 16-bit",
+                    selected = audioCodec == ProtocolCodec.AUDIO_CODEC_RAW_PCM_16,
+                    accent = GlassColors.Cyan,
+                    onClick = { audioCodec = ProtocolCodec.AUDIO_CODEC_RAW_PCM_16 },
+                    modifier = Modifier.weight(1f)
+                )
+                GlassChip(
+                    label = "ADPCM 4-bit",
+                    selected = audioCodec == ProtocolCodec.AUDIO_CODEC_IMA_ADPCM,
+                    accent = GlassColors.Cyan,
+                    onClick = { audioCodec = ProtocolCodec.AUDIO_CODEC_IMA_ADPCM },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(Modifier.height(10.dp))
             Text("releaseDebounceMs: ${releaseDebounce.roundToInt()} мс", color = GlassColors.TextSecondary, fontSize = 12.sp)
             Slider(
                 value = releaseDebounce,
@@ -254,7 +309,8 @@ fun SettingsScreen(
                         releaseDebounceMs = releaseDebounce.roundToInt(),
                         oledContrast = contrast.roundToInt(),
                         queryMode = queryMode,
-                        micSensitivity = micSensitivity
+                        micSensitivity = micSensitivity,
+                        audioCodec = audioCodec
                     )
                     onApplyBoardConfig(cfg)
                 }

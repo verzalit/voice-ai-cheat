@@ -267,10 +267,9 @@ void FeedViewer::layoutTextEntry(U8G2& u8g2, const FeedEntry& e) {
     };
 
     while (p < end && lineCount_ < MAX_LINES) {
-        if ((p + 1 < end) && p[0] == '*' && p[1] == '*') {
+        // Defense-in-depth: strip "**" and "__" even if split across BLE chunks
+        if ((p + 1 < end) && ((p[0] == '*' && p[1] == '*') || (p[0] == '_' && p[1] == '_'))) {
             flushWord();
-            inBold = !inBold;
-            wordBold = inBold;
             p += 2;
             continue;
         }

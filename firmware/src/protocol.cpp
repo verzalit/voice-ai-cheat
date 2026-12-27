@@ -41,24 +41,27 @@ size_t buildFrame(PacketType type, uint16_t seq, const uint8_t* payload, uint16_
     return total;
 }
 
-size_t encodeAudioStart(uint32_t sampleRate, uint8_t codec, uint16_t blockSamples, uint8_t out[7]) {
+size_t encodeAudioStart(uint32_t sampleRate, uint8_t codec, uint16_t blockSamples,
+                        uint32_t sessionId, uint8_t out[11]) {
     writeU32LE(&out[0], sampleRate);
     out[4] = codec;
     writeU16LE(&out[5], blockSamples);
-    return 7;
+    writeU32LE(&out[7], sessionId);
+    return 11;
 }
 
 size_t encodeAudioStop(uint32_t totalChunks, uint32_t totalBytes, uint32_t durationMs,
-                       uint32_t droppedChunks, bool cancelled, uint8_t out[17]) {
+                       uint32_t droppedChunks, bool cancelled, uint32_t sessionId, uint8_t out[21]) {
     writeU32LE(&out[0], totalChunks);
     writeU32LE(&out[4], totalBytes);
     writeU32LE(&out[8], durationMs);
     writeU32LE(&out[12], droppedChunks);
     out[16] = cancelled ? 1 : 0;
-    return 17;
+    writeU32LE(&out[17], sessionId);
+    return 21;
 }
 
-size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[10]) {
+size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[11]) {
     out[0] = cfg.recordMode;
     writeU16LE(&out[1], cfg.pressDebounceMs);
     writeU16LE(&out[3], cfg.releaseDebounceMs);
@@ -66,7 +69,8 @@ size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[10]) {
     out[7] = cfg.oledContrast;
     out[8] = cfg.queryMode;
     out[9] = cfg.micSensitivity;
-    return 10;
+    out[10] = cfg.audioCodec;
+    return 11;
 }
 
 bool decodeConfigSet(const uint8_t* payload, size_t len, DeviceConfig& outCfg) {
@@ -86,6 +90,11 @@ bool decodeConfigSet(const uint8_t* payload, size_t len, DeviceConfig& outCfg) {
         outCfg.micSensitivity = (payload[9] == static_cast<uint8_t>(MicSensitivity::NORMAL))
             ? static_cast<uint8_t>(MicSensitivity::NORMAL)
             : static_cast<uint8_t>(MicSensitivity::WHISPER);
+    }
+    if (len >= 11) {
+        outCfg.audioCodec = (payload[10] == AUDIO_CODEC_IMA_ADPCM)
+            ? AUDIO_CODEC_IMA_ADPCM
+            : AUDIO_CODEC_RAW_PCM_16;
     }
     return true;
 }

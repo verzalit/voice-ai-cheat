@@ -137,6 +137,7 @@ fun SubjectsScreen(
     editingSubject?.let { initial ->
         var name by remember(initial) { mutableStateOf(initial.name) }
         var prompt by remember(initial) { mutableStateOf(initial.systemPrompt) }
+        var glossary by remember(initial) { mutableStateOf(initial.sttGlossary) }
         AlertDialog(
             onDismissRequest = { editingSubject = null },
             containerColor = GlassColors.GlassSurfaceStrong,
@@ -145,11 +146,25 @@ fun SubjectsScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Название") }, singleLine = true)
                     OutlinedTextField(value = prompt, onValueChange = { prompt = it }, label = { Text("Системный промпт") }, minLines = 3)
+                    OutlinedTextField(
+                        value = glossary,
+                        onValueChange = { glossary = it.take(200) },
+                        label = { Text("Словарь STT (подсказка Whisper)") },
+                        minLines = 2
+                    )
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    if (name.isNotBlank()) onSaveSubject(initial.copy(name = name.trim(), systemPrompt = prompt.trim()))
+                    if (name.isNotBlank()) {
+                        onSaveSubject(
+                            initial.copy(
+                                name = name.trim(),
+                                systemPrompt = prompt.trim(),
+                                sttGlossary = glossary.trim()
+                            )
+                        )
+                    }
                     editingSubject = null
                 }) { Text("Сохранить", color = GlassColors.Emerald) }
             },

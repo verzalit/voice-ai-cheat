@@ -16,13 +16,16 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
 import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "subjects")
 data class SubjectEntity(
     @PrimaryKey(autoGenerate = true) val id: Int = 0,
     val name: String,
-    val systemPrompt: String
+    val systemPrompt: String,
+    val sttGlossary: String = ""
 )
 
 @Entity(
@@ -82,7 +85,7 @@ interface ContextDao {
     suspend fun deleteSubprompt(subprompt: SubpromptEntity)
 }
 
-@Database(entities = [SubjectEntity::class, SubpromptEntity::class], version = 1, exportSchema = false)
+@Database(entities = [SubjectEntity::class, SubpromptEntity::class], version = 2, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun contextDao(): ContextDao
 
@@ -93,7 +96,8 @@ abstract class AppDatabase : RoomDatabase() {
         val mathId = dao.insertSubject(
             SubjectEntity(
                 name = "Математика",
-                systemPrompt = "Отвечай как сильный преподаватель высшей математики. Выделяй **ключевые формулы и теоремы** жирным. Пиши максимально компактно для экрана 128x64."
+                systemPrompt = "Отвечай как сильный преподаватель высшей математики. Пиши обычным текстом без Markdown (без **, __, #, *). Максимально компактно для экрана 128x64.",
+                sttGlossary = DEFAULT_MATH_GLOSSARY
             )
         ).toInt()
         dao.insertSubprompt(
@@ -114,7 +118,8 @@ abstract class AppDatabase : RoomDatabase() {
         val physId = dao.insertSubject(
             SubjectEntity(
                 name = "Физика",
-                systemPrompt = "Отвечай как эксперт по общей физике. Указывай единицы СИ, выделяй **законы и формулы** жирным, без вводных фраз."
+                systemPrompt = "Отвечай как эксперт по общей физике. Указывай единицы СИ, без Markdown (без **, __, #, *) и без вводных фраз.",
+                sttGlossary = DEFAULT_PHYS_GLOSSARY
             )
         ).toInt()
         dao.insertSubprompt(
@@ -135,7 +140,8 @@ abstract class AppDatabase : RoomDatabase() {
         val humId = dao.insertSubject(
             SubjectEntity(
                 name = "Гуманитарные",
-                systemPrompt = "История, литература, обществознание. Давай точные **даты, имена и термины** жирным, короткими пунктами."
+                systemPrompt = "История, литература, обществознание. Давай точные даты, имена и термины короткими пунктами без Markdown (без **, __, #, *).",
+                sttGlossary = DEFAULT_HUM_GLOSSARY
             )
         ).toInt()
         dao.insertSubprompt(
@@ -148,6 +154,33 @@ abstract class AppDatabase : RoomDatabase() {
     }
 
     companion object {
+        const val DEFAULT_MATH_GLOSSARY =
+            "Математика, формулы: y = x^2 - 2, f(x), дробь, корень, синус, косинус, логарифм, производная, интеграл, система уравнений, график."
+        const val DEFAULT_PHYS_GLOSSARY =
+            "Физика: скорость, ускорение, сила, масса, энергия, импульс, закон Ома, напряжение, ток, сопротивление, мощность, частота, формула, СИ."
+        const val DEFAULT_HUM_GLOSSARY =
+            "История, литература, обществознание: дата, год, век, реформа, война, договор, автор, роман, термин, понятие, причина, итог."
+
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE subjects ADD COLUMN sttGlossary TEXT NOT NULL DEFAULT ''")
+                db.execSQL(
+                    "UPDATE subjects SET sttGlossary = ? WHERE name LIKE 'Матем%' AND sttGlossary = ''",
+                    arrayOf(DEFAULT_MATH_GLOSSARY)
+                )
+                db.execSQL(
+                    "UPDATE subjects SET sttGlossary = ? WHERE name LIKE 'Физик%' AND sttGlossary = ''",
+                    arrayOf(DEFAULT_PHYS_GLOSSARY)
+                )
+                db.execSQL(
+                    "UPDATE subjects SET sttGlossary = ? WHERE name LIKE 'Гуман%' AND sttGlossary = ''",
+                    arrayOf(DEFAULT_HUM_GLOSSARY)
+                )
+                // Clean old bold-Markdown instructions out of seeded subject prompts
+                db.execSQL("UPDATE subjects SET systemPrompt = REPLACE(systemPrompt, '**', '')")
+            }
+        }
+
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -157,7 +190,9 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "voice_ai_cheat.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build().also { INSTANCE = it }
             }
         }
     }

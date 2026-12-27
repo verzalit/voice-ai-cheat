@@ -41,7 +41,7 @@ class HybridStreamDispatcher(
             inLatexEnv = false
         }
         pendingTableRowX?.let { rx ->
-            onText(stripSimpleDollars(rx) + "\n")
+            onText(stripMarkdownAndDollars(rx) + "\n")
             pendingTableRowX = null
         }
     }
@@ -76,7 +76,7 @@ class HybridStreamDispatcher(
                     return
                 }
             }
-            onText(stripSimpleDollars(rx) + "\n")
+            onText(stripMarkdownAndDollars(rx) + "\n")
         }
         if (isTableRow(trimmed, "x")) {
             pendingTableRowX = trimmed
@@ -106,15 +106,16 @@ class HybridStreamDispatcher(
         }
 
         // Any line with real LaTeX / subscript / superscript / inline math formula -> render 1-bit block
-        when (val classified = classifyLine(trimmed)) {
+        val cleanLine = stripMarkdown(trimmed)
+        when (val classified = classifyLine(cleanLine)) {
             is LineAction.RenderMath -> emitFormulaBlock(classified.expression)
             is LineAction.PlainText -> onText(classified.cleanText + "\n")
         }
     }
 
     private fun emitFormulaBlock(latex: String) {
-        // Strip inline '$' delimiters around sub-expressions while preserving LaTeX commands
-        val clean = latex.replace("$$", "").replace("$", "").trim()
+        // Strip Markdown markers and inline '$' delimiters while preserving LaTeX commands
+        val clean = stripMarkdown(latex).replace("$$", "").replace("$", "").trim()
         val bmp = MathCanvasRenderer.renderFormula(clean)
         val enc = BitmapXbmRleEncoder.encodeBitmap(bmp)
         onBitmap(bmp, enc, clean)
@@ -128,6 +129,23 @@ class HybridStreamDispatcher(
     companion object {
         private val INLINE_MATH_RE = Regex("""\$([^$]+)\$""")
         private val HAS_MATH_SYNTAX_RE = Regex("""(\\[a-zA-Z]+|\^|_|\{|\})""")
+        private val LEADING_HASH_RE = Regex("""^#{1,6}\s+""")
+        private val LEADING_STAR_BULLET_RE = Regex("""^\*\s+""")
+
+        /**
+         * Strips Markdown formatting ("**", "__", leading "# ", "* " -> "- ") cleanly.
+         * Applied before sending ANY text chunk to OLED or rendering ANY formula block.
+         */
+        fun stripMarkdown(raw: String): String {
+            var s = raw.replace("**", "").replace("__", "")
+            s = LEADING_HASH_RE.replace(s, "")
+            s = LEADING_STAR_BULLET_RE.replace(s, "- ")
+            return s.trim()
+        }
+
+        fun stripMarkdownAndDollars(s: String): String {
+            return stripSimpleDollars(stripMarkdown(s))
+        }
 
         fun isTableRow(line: String, prefix: String): Boolean {
             return line.startsWith("$prefix:", ignoreCase = true) && line.contains('|')
@@ -149,7 +167,7 @@ class HybridStreamDispatcher(
          * Never leaves any raw '$' or LaTeX command inside PlainText output!
          */
         fun classifyLine(rawLine: String): LineAction {
-            val trimmed = rawLine.trim()
+            val trimmed = stripMarkdown(rawLine)
             if (looksLike2dFormula(trimmed)) {
                 return LineAction.RenderMath(trimmed)
             }
@@ -165,7 +183,7 @@ class HybridStreamDispatcher(
                 return LineAction.PlainText(stripSimpleDollars(trimmed))
             }
 
-            // Safety net: strip any stray '$' or backslash command leak
+            // Safety net: strip any stray '$' or Markdown leak
             return LineAction.PlainText(stripSimpleDollars(trimmed))
         }
 

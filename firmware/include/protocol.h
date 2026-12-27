@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Unified binary protocol v0.3 (shared/protocol.md)
+// Unified binary protocol v0.5 (shared/protocol.md)
 // Frame layout (Little-Endian):
 //   [MAGIC: 2B = 0xAA 0x55][TYPE: 1B][SEQ: 2B LE][LEN: 2B LE][PAYLOAD: LEN B][CRC16-CCITT: 2B LE]
 
@@ -19,11 +19,15 @@ constexpr size_t MAX_FRAME_SIZE = OVERHEAD_SIZE + MAX_PAYLOAD_SIZE;
 
 // Audio defaults
 constexpr uint32_t AUDIO_SAMPLE_RATE = 16000;
-constexpr uint8_t AUDIO_CODEC_IMA_ADPCM = 1;
-constexpr uint16_t AUDIO_BLOCK_SAMPLES = 481; // 1 predictor + 480 nibbles (240B) = 30.06ms
+constexpr uint8_t AUDIO_CODEC_RAW_PCM_16 = 0;
+constexpr uint8_t AUDIO_CODEC_IMA_ADPCM  = 1;
+constexpr uint16_t AUDIO_PCM_BLOCK_SAMPLES = 240; // 240 * 2 = 480B (fits in 1 BLE packet @ MTU 517, 15ms)
+constexpr size_t AUDIO_PCM_CHUNK_BYTES = AUDIO_PCM_BLOCK_SAMPLES * sizeof(int16_t);
+constexpr uint16_t AUDIO_BLOCK_SAMPLES = 481; // ADPCM: 1 predictor + 480 nibbles (240B) = 30.06ms
 constexpr size_t AUDIO_ADPCM_HEADER_SIZE = 4;
 constexpr size_t AUDIO_ADPCM_DATA_BYTES = (AUDIO_BLOCK_SAMPLES - 1) / 2;
 constexpr size_t AUDIO_CHUNK_PAYLOAD_SIZE = AUDIO_ADPCM_HEADER_SIZE + AUDIO_ADPCM_DATA_BYTES;
+constexpr size_t AUDIO_MAX_CHUNK_BYTES = AUDIO_PCM_CHUNK_BYTES; // 480B >= 244B
 
 constexpr uint16_t ID_NONE = 0xFFFF;
 
@@ -80,6 +84,7 @@ struct DeviceConfig {
     uint8_t oledContrast = 180;
     uint8_t queryMode = static_cast<uint8_t>(QueryMode::TURBO);
     uint8_t micSensitivity = static_cast<uint8_t>(MicSensitivity::WHISPER);
+    uint8_t audioCodec = AUDIO_CODEC_RAW_PCM_16; // Default: lossless 16-bit PCM
 };
 
 struct ParsedFrame {
@@ -121,10 +126,11 @@ uint16_t crc16Ccitt(const uint8_t* data, size_t len, uint16_t init = 0xFFFF);
 size_t buildFrame(PacketType type, uint16_t seq, const uint8_t* payload, uint16_t len,
                   uint8_t* outBuf, size_t outCap);
 
-size_t encodeAudioStart(uint32_t sampleRate, uint8_t codec, uint16_t blockSamples, uint8_t out[7]);
+size_t encodeAudioStart(uint32_t sampleRate, uint8_t codec, uint16_t blockSamples,
+                        uint32_t sessionId, uint8_t out[11]);
 size_t encodeAudioStop(uint32_t totalChunks, uint32_t totalBytes, uint32_t durationMs,
-                       uint32_t droppedChunks, bool cancelled, uint8_t out[17]);
-size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[10]);
+                       uint32_t droppedChunks, bool cancelled, uint32_t sessionId, uint8_t out[21]);
+size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[11]);
 bool decodeConfigSet(const uint8_t* payload, size_t len, DeviceConfig& outCfg);
 size_t encodeContextSelect(uint16_t subjectId, uint16_t subpromptId, uint8_t out[4]);
 size_t encodeSubpromptVoiceStart(uint16_t subjectId, uint8_t out[2]);

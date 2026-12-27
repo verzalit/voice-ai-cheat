@@ -27,6 +27,56 @@ object ImaAdpcmDecoder {
     )
 
     /**
+     * Decode lossless signed 16-bit Little-Endian mono PCM bytes directly (codec = 0).
+     */
+    fun decodeRawPcm16(chunkPayload: ByteArray): ShortArray {
+        val sampleCount = chunkPayload.size / 2
+        if (sampleCount <= 0) return ShortArray(0)
+        val out = ShortArray(sampleCount)
+        for (i in 0 until sampleCount) {
+            val lo = chunkPayload[i * 2].toInt() and 0xFF
+            val hi = chunkPayload[i * 2 + 1].toInt()
+            out[i] = ((hi shl 8) or lo).toShort()
+        }
+        return out
+    }
+
+    /**
+     * Removes mechanical button press/release clicks at recording edges (50ms start / 90ms end
+     * when total duration > 450ms) and applies a smooth 15ms linear fade-in/fade-out.
+     */
+    fun trimAndFadePcm(
+        samples: ShortArray,
+        sampleRate: Int = 16000,
+        trimStartMs: Int = 50,
+        trimEndMs: Int = 90,
+        fadeMs: Int = 15,
+        minTrimDurationMs: Int = 450
+    ): ShortArray {
+        if (samples.isEmpty() || sampleRate <= 0) return samples
+        val totalMs = (samples.size * 1000L) / sampleRate
+        val trimmed = if (totalMs > minTrimDurationMs) {
+            val startIdx = ((sampleRate * trimStartMs) / 1000).coerceIn(0, samples.size)
+            val endTrim = ((sampleRate * trimEndMs) / 1000).coerceIn(0, samples.size - startIdx)
+            val endIdx = samples.size - endTrim
+            if (endIdx > startIdx) samples.copyOfRange(startIdx, endIdx) else samples.copyOf()
+        } else {
+            samples.copyOf()
+        }
+
+        val fadeSamples = ((sampleRate * fadeMs) / 1000).coerceAtMost(trimmed.size / 2)
+        if (fadeSamples > 0) {
+            for (i in 0 until fadeSamples) {
+                val gain = (i.toFloat() / fadeSamples.toFloat())
+                trimmed[i] = (trimmed[i] * gain).toInt().toShort()
+                val tailIdx = trimmed.size - 1 - i
+                trimmed[tailIdx] = (trimmed[tailIdx] * gain).toInt().toShort()
+            }
+        }
+        return trimmed
+    }
+
+    /**
      * Decode one self-synchronizing AUDIO_CHUNK payload into 16-bit signed PCM samples.
      */
     fun decodeChunk(chunkPayload: ByteArray): ShortArray {

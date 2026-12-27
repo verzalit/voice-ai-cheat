@@ -8,12 +8,15 @@ import com.voiceaicheat.app.protocol.ProtocolCodec
 
 data class AppSettings(
     val apiKey: String = "",
+    val groqApiKey: String = "",
+    val sttEngine: String = SettingsStore.STT_ENGINE_GROQ_TURBO,
     val primaryModel: String = "gemini-4-hydrogen",
     val fallbackModel: String = "gemini-3.5-flash-lite",
     val sttModel: String = "gemini-3.5-flash-lite",
     val thinkingLevel: String = "LOW", // LOW / MEDIUM / HIGH
     val queryMode: Int = ProtocolCodec.QUERY_MODE_TURBO,
     val micSensitivity: Int = ProtocolCodec.MIC_SENS_WHISPER,
+    val audioCodec: Int = ProtocolCodec.AUDIO_CODEC_RAW_PCM_16,
     val activeSubjectId: Int = 1,
     val activeSubpromptId: Int = ProtocolCodec.ID_NONE
 )
@@ -45,12 +48,15 @@ class SettingsStore(context: Context) {
     fun load(): AppSettings {
         return AppSettings(
             apiKey = prefs.getString(KEY_API_KEY, "") ?: "",
+            groqApiKey = prefs.getString(KEY_GROQ_API_KEY, "") ?: "",
+            sttEngine = prefs.getString(KEY_STT_ENGINE, STT_ENGINE_GROQ_TURBO) ?: STT_ENGINE_GROQ_TURBO,
             primaryModel = prefs.getString(KEY_PRIMARY_MODEL, "gemini-4-hydrogen") ?: "gemini-4-hydrogen",
             fallbackModel = prefs.getString(KEY_FALLBACK_MODEL, "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite",
             sttModel = prefs.getString(KEY_STT_MODEL, "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite",
             thinkingLevel = prefs.getString(KEY_THINKING_LEVEL, "LOW") ?: "LOW",
             queryMode = prefs.getInt(KEY_QUERY_MODE, ProtocolCodec.QUERY_MODE_TURBO),
             micSensitivity = prefs.getInt(KEY_MIC_SENS, ProtocolCodec.MIC_SENS_WHISPER),
+            audioCodec = prefs.getInt(KEY_AUDIO_CODEC, ProtocolCodec.AUDIO_CODEC_RAW_PCM_16),
             activeSubjectId = prefs.getInt(KEY_ACTIVE_SUBJECT, 1),
             activeSubpromptId = prefs.getInt(KEY_ACTIVE_SUBPROMPT, ProtocolCodec.ID_NONE)
         )
@@ -59,12 +65,15 @@ class SettingsStore(context: Context) {
     fun save(settings: AppSettings) {
         prefs.edit()
             .putString(KEY_API_KEY, settings.apiKey.trim())
+            .putString(KEY_GROQ_API_KEY, settings.groqApiKey.trim())
+            .putString(KEY_STT_ENGINE, settings.sttEngine)
             .putString(KEY_PRIMARY_MODEL, settings.primaryModel.trim().ifEmpty { "gemini-4-hydrogen" })
             .putString(KEY_FALLBACK_MODEL, settings.fallbackModel.trim().ifEmpty { "gemini-3.5-flash-lite" })
             .putString(KEY_STT_MODEL, settings.sttModel.trim().ifEmpty { "gemini-3.5-flash-lite" })
             .putString(KEY_THINKING_LEVEL, settings.thinkingLevel.uppercase())
             .putInt(KEY_QUERY_MODE, settings.queryMode)
             .putInt(KEY_MIC_SENS, settings.micSensitivity)
+            .putInt(KEY_AUDIO_CODEC, settings.audioCodec)
             .putInt(KEY_ACTIVE_SUBJECT, settings.activeSubjectId)
             .putInt(KEY_ACTIVE_SUBPROMPT, settings.activeSubpromptId)
             .apply()
@@ -72,14 +81,21 @@ class SettingsStore(context: Context) {
 
     companion object {
         private const val KEY_API_KEY = "gemini_api_key"
+        private const val KEY_GROQ_API_KEY = "groq_api_key"
+        private const val KEY_STT_ENGINE = "stt_engine"
         private const val KEY_PRIMARY_MODEL = "primary_model"
         private const val KEY_FALLBACK_MODEL = "fallback_model"
         private const val KEY_STT_MODEL = "stt_model"
         private const val KEY_THINKING_LEVEL = "thinking_level"
         private const val KEY_QUERY_MODE = "query_mode"
         private const val KEY_MIC_SENS = "mic_sensitivity"
+        private const val KEY_AUDIO_CODEC = "audio_codec"
         private const val KEY_ACTIVE_SUBJECT = "active_subject_id"
         private const val KEY_ACTIVE_SUBPROMPT = "active_subprompt_id"
+
+        const val STT_ENGINE_GROQ_TURBO = "groq_turbo"
+        const val STT_ENGINE_GROQ_V3 = "groq_v3"
+        const val STT_ENGINE_GEMINI = "gemini"
 
         val MODEL_PRESETS = listOf(
             "gemini-4-hydrogen",

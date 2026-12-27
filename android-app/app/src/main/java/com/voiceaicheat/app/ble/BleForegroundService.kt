@@ -47,14 +47,18 @@ enum class BleConnectionState {
 }
 
 sealed class BleDeviceEvent {
+    data class AudioStarted(val sessionId: Long) : BleDeviceEvent()
     data class AudioRecorded(
+        val sessionId: Long,
         val rawSamples: ShortArray,
         val sampleRate: Int,
+        val codec: Int,
         val stats: ImaAdpcmDecoder.PcmStats,
         val asSubpromptSubjectId: Int?
     ) : BleDeviceEvent()
     data object AudioCancelled : BleDeviceEvent()
     data class ContextSelected(val subjectId: Int, val subpromptId: Int) : BleDeviceEvent()
+    data class ConfigSynced(val config: ProtocolCodec.DeviceConfig) : BleDeviceEvent()
     data class PromptConfirmed(val confirmed: Boolean) : BleDeviceEvent()
     data object Ready : BleDeviceEvent()
 }
@@ -119,14 +123,18 @@ class BleForegroundService : Service() {
     private val parser = ProtocolCodec.FrameParser()
     private val seqTracker = ProtocolCodec.SeqTracker()
 
-    private val txQueue = ArrayDeque<ByteArray>()
+    private data class QueuedTxChunk(val bytes: ByteArray, val onSent: (() -> Unit)? = null)
+
+    private val txQueue = ArrayDeque<QueuedTxChunk>()
     private var txInFlight = false
+    private var txInFlightCallback: (() -> Unit)? = null
     private val txWatchdogRunnable = Runnable {
         val hadStall: Boolean
         synchronized(txQueue) {
             hadStall = txInFlight
             if (txInFlight) {
                 txInFlight = false
+                txInFlightCallback = null
             }
         }
         if (hadStall) {
@@ -137,6 +145,10 @@ class BleForegroundService : Service() {
 
     private val pcmSamples = ArrayList<Short>(16000 * 10)
     private var currentSampleRate = 16000
+    private var currentCodec = ProtocolCodec.AUDIO_CODEC_RAW_PCM_16
+    private var currentSessionId = 0L
+    private var localSessionSeq = 0L
+    private var processedStopSessionId = -1L
     private var currentChunks = 0L
     private var currentBytes = 0L
     private var recStartMs = 0L
@@ -301,7 +313,15 @@ class BleForegroundService : Service() {
         override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
             mainHandler.removeCallbacks(txWatchdogRunnable)
             Log.d(DIAG_TAG, "onCharacteristicWrite status=$status")
-            synchronized(txQueue) { txInFlight = false }
+            val cb: (() -> Unit)?
+            synchronized(txQueue) {
+                txInFlight = false
+                cb = txInFlightCallback
+                txInFlightCallback = null
+            }
+            if (status == BluetoothGatt.GATT_SUCCESS && cb != null) {
+                mainHandler.post(cb)
+            }
             drainTxQueue()
         }
     }
@@ -385,8 +405,8 @@ class BleForegroundService : Service() {
         enqueueFrame(ProtocolCodec.TYPE_CONTEXT_SELECT, ProtocolCodec.encodeContextSelect(subjectId, subpromptId))
     }
 
-    fun sendPromptPreview(autoSendSec: Int, text: String) {
-        enqueueFrame(ProtocolCodec.TYPE_PROMPT_PREVIEW, ProtocolCodec.encodePromptPreview(autoSendSec, text))
+    fun sendPromptPreview(autoSendSec: Int, text: String, onSent: (() -> Unit)? = null) {
+        enqueueFrame(ProtocolCodec.TYPE_PROMPT_PREVIEW, ProtocolCodec.encodePromptPreview(autoSendSec, text), onSent)
     }
 
     fun sendStreamStart(answerId: Long) {
@@ -487,6 +507,7 @@ class BleForegroundService : Service() {
         synchronized(txQueue) {
             txQueue.clear()
             txInFlight = false
+            txInFlightCallback = null
         }
         synchronized(rxLock) {
             parser.reset()
@@ -495,7 +516,7 @@ class BleForegroundService : Service() {
         try { old?.close() } catch (_: Exception) {}
     }
 
-    private fun enqueueFrame(type: Byte, payload: ByteArray) {
+    private fun enqueueFrame(type: Byte, payload: ByteArray, onSent: (() -> Unit)? = null) {
         if (gatt == null || rxChar == null) {
             Log.w(DIAG_TAG, "TX skip TYPE=0x%02X len=${payload.size} (not connected)".format(type.toInt() and 0xFF))
             return
@@ -511,7 +532,8 @@ class BleForegroundService : Service() {
             var count = 0
             while (offset < frame.size) {
                 val end = (offset + maxChunk).coerceAtMost(frame.size)
-                txQueue.addLast(frame.copyOfRange(offset, end))
+                val isLast = (end >= frame.size)
+                txQueue.addLast(QueuedTxChunk(frame.copyOfRange(offset, end), if (isLast) onSent else null))
                 offset = end
                 count++
             }
@@ -524,14 +546,16 @@ class BleForegroundService : Service() {
     private fun drainTxQueue() {
         val activeGatt = gatt ?: return
         val targetChar = rxChar ?: return
-        val chunk: ByteArray
+        val item: QueuedTxChunk
         val remaining: Int
         synchronized(txQueue) {
             if (txInFlight || txQueue.isEmpty()) return
-            chunk = txQueue.removeFirst()
+            item = txQueue.removeFirst()
             txInFlight = true
+            txInFlightCallback = item.onSent
             remaining = txQueue.size
         }
+        val chunk = item.bytes
         mainHandler.removeCallbacks(txWatchdogRunnable)
         mainHandler.postDelayed(txWatchdogRunnable, TX_WATCHDOG_MS)
 
@@ -551,7 +575,11 @@ class BleForegroundService : Service() {
         Log.d(DIAG_TAG, "writeCharacteristic chunk=${chunk.size}B rem=$remaining started=$started code=$statusCode")
         if (!started) {
             mainHandler.removeCallbacks(txWatchdogRunnable)
-            synchronized(txQueue) { txInFlight = false }
+            synchronized(txQueue) {
+                txInFlight = false
+                txInFlightCallback = null
+                txQueue.addFirst(item)
+            }
             mainHandler.postDelayed({ drainTxQueue() }, 30)
         }
     }
@@ -602,13 +630,19 @@ class BleForegroundService : Service() {
 
             ProtocolCodec.TYPE_AUDIO_START -> {
                 val start = ProtocolCodec.decodeAudioStart(frame.payload) ?: return
+                val sid: Long
                 synchronized(pcmSamples) {
                     pcmSamples.clear()
                     currentSampleRate = start.sampleRate
+                    currentCodec = start.codec
+                    localSessionSeq++
+                    sid = if (start.sessionId > 0L) start.sessionId else localSessionSeq
+                    currentSessionId = sid
                     currentChunks = 0
                     currentBytes = 0
                     recStartMs = System.currentTimeMillis()
                 }
+                Log.i(DIAG_TAG, "AUDIO_START sid=$sid rate=${start.sampleRate} codec=${start.codec} block=${start.blockSamples}")
                 _uiState.update {
                     it.copy(
                         isRecording = true,
@@ -620,10 +654,16 @@ class BleForegroundService : Service() {
                         recCancelled = false
                     )
                 }
+                _events.tryEmit(BleDeviceEvent.AudioStarted(sid))
             }
 
             ProtocolCodec.TYPE_AUDIO_CHUNK -> {
-                val decoded = ImaAdpcmDecoder.decodeChunk(frame.payload)
+                val codecNow = synchronized(pcmSamples) { currentCodec }
+                val decoded = if (codecNow == ProtocolCodec.AUDIO_CODEC_RAW_PCM_16) {
+                    ImaAdpcmDecoder.decodeRawPcm16(frame.payload)
+                } else {
+                    ImaAdpcmDecoder.decodeChunk(frame.payload)
+                }
                 val chunksNow: Long
                 val bytesNow: Long
                 val durNow: Long
@@ -647,32 +687,51 @@ class BleForegroundService : Service() {
 
             ProtocolCodec.TYPE_AUDIO_STOP -> {
                 val stop = ProtocolCodec.decodeAudioStop(frame.payload) ?: return
+                val sid: Long
+                val rate: Int
+                val codecNow: Int
+                val sampleArray: ShortArray
+                val isDuplicateStop: Boolean
+                synchronized(pcmSamples) {
+                    sid = if (stop.sessionId > 0L) stop.sessionId else currentSessionId
+                    if (sid <= 0L || sid == processedStopSessionId) {
+                        isDuplicateStop = true
+                        rate = currentSampleRate
+                        codecNow = currentCodec
+                        sampleArray = ShortArray(0)
+                    } else {
+                        isDuplicateStop = false
+                        processedStopSessionId = sid
+                        rate = currentSampleRate
+                        codecNow = currentCodec
+                        sampleArray = ShortArray(pcmSamples.size) { pcmSamples[it] }
+                        pcmSamples.clear()
+                    }
+                }
+                if (isDuplicateStop) {
+                    Log.w(DIAG_TAG, "Ignored duplicate AUDIO_STOP for sid=$sid")
+                    return
+                }
+
                 val asSubprompt = pendingSubpromptSubjectId
                 pendingSubpromptSubjectId = null
-                var rawSamplesOut: ShortArray? = null
-                var rateOut = 16000
+                var trimmedSamplesOut: ShortArray? = null
                 var pcmStats = ImaAdpcmDecoder.PcmStats(0L, 0.0, 0, 0)
                 var savedPath: String? = null
                 var savedSize = 0L
 
-                if (!stop.cancelled) {
-                    val sampleArray: ShortArray
-                    val rate: Int
-                    synchronized(pcmSamples) {
-                        sampleArray = ShortArray(pcmSamples.size) { pcmSamples[it] }
-                        rate = currentSampleRate
-                    }
-                    if (sampleArray.isNotEmpty()) {
-                        rawSamplesOut = sampleArray
-                        rateOut = rate
-                        pcmStats = ImaAdpcmDecoder.computePcmStats(sampleArray, rate)
-                        val wavBytes = ImaAdpcmDecoder.pcmToWav(sampleArray, rate)
-                        val outFile = File(cacheDir, "last_recording.wav")
-                        outFile.writeBytes(wavBytes)
-                        savedPath = outFile.absolutePath
-                        savedSize = wavBytes.size.toLong()
-                    }
+                if (!stop.cancelled && sampleArray.isNotEmpty()) {
+                    // Remove mechanical button clicks (50ms start / 90ms end if >450ms) + 15ms fades
+                    val trimmed = ImaAdpcmDecoder.trimAndFadePcm(sampleArray, rate)
+                    trimmedSamplesOut = trimmed
+                    pcmStats = ImaAdpcmDecoder.computePcmStats(trimmed, rate)
+                    val wavBytes = ImaAdpcmDecoder.pcmToWav(trimmed, rate)
+                    val outFile = File(cacheDir, "last_recording.wav")
+                    outFile.writeBytes(wavBytes)
+                    savedPath = outFile.absolutePath
+                    savedSize = wavBytes.size.toLong()
                 }
+                Log.i(DIAG_TAG, "AUDIO_STOP sid=$sid codec=$codecNow chunks=${stop.totalChunks} dur=${stop.durationMs}ms rms=${pcmStats.rms.toInt()} p98=${pcmStats.peak98} cancel=${stop.cancelled}")
 
                 _uiState.update {
                     it.copy(
@@ -688,8 +747,8 @@ class BleForegroundService : Service() {
                     )
                 }
 
-                if (rawSamplesOut != null && !stop.cancelled) {
-                    _events.tryEmit(BleDeviceEvent.AudioRecorded(rawSamplesOut, rateOut, pcmStats, asSubprompt))
+                if (trimmedSamplesOut != null && !stop.cancelled) {
+                    _events.tryEmit(BleDeviceEvent.AudioRecorded(sid, trimmedSamplesOut, rate, codecNow, pcmStats, asSubprompt))
                 } else {
                     _events.tryEmit(BleDeviceEvent.AudioCancelled)
                 }
@@ -697,6 +756,7 @@ class BleForegroundService : Service() {
 
             ProtocolCodec.TYPE_AUDIO_CANCEL -> {
                 pendingSubpromptSubjectId = null
+                synchronized(pcmSamples) { pcmSamples.clear() }
                 _uiState.update { it.copy(isRecording = false, recCancelled = true) }
                 _events.tryEmit(BleDeviceEvent.AudioCancelled)
             }
@@ -704,6 +764,7 @@ class BleForegroundService : Service() {
             ProtocolCodec.TYPE_CONFIG_STATE -> {
                 val cfg = ProtocolCodec.decodeConfigState(frame.payload) ?: return
                 _uiState.update { it.copy(config = cfg, configSynced = true) }
+                _events.tryEmit(BleDeviceEvent.ConfigSynced(cfg))
             }
 
             ProtocolCodec.TYPE_CONTEXT_SELECT -> {

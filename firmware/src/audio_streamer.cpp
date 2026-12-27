@@ -6,7 +6,6 @@
 
 namespace {
 
-// Standard IMA-ADPCM step size table (89 entries)
 const int16_t kStepTable[89] = {
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
     19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
@@ -19,7 +18,6 @@ const int16_t kStepTable[89] = {
     15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
 };
 
-// Standard IMA-ADPCM index adjustment table (16 entries)
 const int8_t kIndexTable[16] = {
     -1, -1, -1, -1, 2, 4, 6, 8,
     -1, -1, -1, -1, 2, 4, 6, 8
@@ -81,16 +79,14 @@ AudioStreamer::~AudioStreamer() {
         vTaskDelete(captureTask_);
         captureTask_ = nullptr;
     }
-    if (chunkQueue_ != nullptr) {
-        vQueueDelete(chunkQueue_);
-        chunkQueue_ = nullptr;
-    }
+    free(ringBuf_);
+    ringBuf_ = nullptr;
 }
 
 bool AudioStreamer::initI2s() {
     i2s_chan_handle_t chan = nullptr;
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num = 6;
+    chan_cfg.dma_desc_num = 8;
     chan_cfg.dma_frame_num = 256;
 
     if (i2s_new_channel(&chan_cfg, nullptr, &chan) != ESP_OK) {
@@ -128,11 +124,24 @@ bool AudioStreamer::initI2s() {
 
 bool AudioStreamer::begin() {
     i2sOk_ = initI2s();
-    chunkQueue_ = xQueueCreate(kChunkQueueDepth, sizeof(AdpcmChunk));
-    if (!chunkQueue_) {
-        Serial.println("[AUDIO] Failed to create chunk queue");
+
+    ringBuf_ = static_cast<uint8_t*>(ps_malloc(kPsramRingBytes));
+    if (ringBuf_ != nullptr) {
+        ringCapBytes_ = kPsramRingBytes;
+        usingPsram_ = true;
+    } else {
+        ringBuf_ = static_cast<uint8_t*>(malloc(kFallbackSramBytes));
+        if (ringBuf_ != nullptr) {
+            ringCapBytes_ = kFallbackSramBytes;
+            usingPsram_ = false;
+        }
+    }
+    if (!ringBuf_ || ringCapBytes_ == 0) {
+        Serial.println("[AUDIO] Failed to allocate TX ring buffer");
         return false;
     }
+    ringMask_ = ringCapBytes_ - 1;
+    ringReset();
 
     BaseType_t ok = xTaskCreatePinnedToCore(
         captureTaskEntry,
@@ -148,39 +157,114 @@ bool AudioStreamer::begin() {
         return false;
     }
 
-    Serial.printf("[AUDIO] I2S=%s sampleRate=%lu block=%u LINEAR gain=%.1fx knee=%.0f\n",
+    Serial.printf("[AUDIO] I2S=%s ring=%luKB(%s) rate=%lu LINEAR(raw>>13) knee=%.0f codec=%u\n",
                   i2sOk_ ? "OK" : "ERR",
+                  static_cast<unsigned long>(ringCapBytes_ / 1024),
+                  usingPsram_ ? "PSRAM" : "SRAM",
                   static_cast<unsigned long>(proto::AUDIO_SAMPLE_RATE),
-                  proto::AUDIO_BLOCK_SAMPLES,
-                  kLinearGain,
-                  kLimiterKnee);
+                  kLimiterKnee,
+                  static_cast<unsigned>(configuredCodec_));
     return i2sOk_;
+}
+
+size_t AudioStreamer::ringAvailable() const {
+    const size_t head = __atomic_load_n(&ringHead_, __ATOMIC_ACQUIRE);
+    const size_t tail = __atomic_load_n(&ringTail_, __ATOMIC_RELAXED);
+    return (head - tail) & ringMask_;
+}
+
+size_t AudioStreamer::ringFree() const {
+    const size_t head = __atomic_load_n(&ringHead_, __ATOMIC_RELAXED);
+    const size_t tail = __atomic_load_n(&ringTail_, __ATOMIC_ACQUIRE);
+    const size_t used = (head - tail) & ringMask_;
+    return (ringCapBytes_ - 1) - used;
+}
+
+size_t AudioStreamer::getRingUsedBytes() const {
+    return ringAvailable();
+}
+
+void AudioStreamer::ringReset() {
+    __atomic_store_n(&ringHead_, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&ringTail_, 0, __ATOMIC_RELEASE);
+}
+
+size_t AudioStreamer::ringWrite(const uint8_t* src, size_t len) {
+    const size_t avail = ringFree();
+    if (len > avail) return 0; // Never write partial samples/blocks
+    size_t head = __atomic_load_n(&ringHead_, __ATOMIC_RELAXED);
+    const size_t first = ((ringCapBytes_ - head) < len) ? (ringCapBytes_ - head) : len;
+    memcpy(&ringBuf_[head], src, first);
+    if (len > first) {
+        memcpy(&ringBuf_[0], src + first, len - first);
+    }
+    head = (head + len) & ringMask_;
+    __atomic_store_n(&ringHead_, head, __ATOMIC_RELEASE);
+    return len;
+}
+
+size_t AudioStreamer::ringPeek(uint8_t* dst, size_t len) const {
+    const size_t avail = ringAvailable();
+    const size_t toRead = (len < avail) ? len : avail;
+    if (toRead == 0) return 0;
+    const size_t tail = __atomic_load_n(&ringTail_, __ATOMIC_RELAXED);
+    const size_t first = ((ringCapBytes_ - tail) < toRead) ? (ringCapBytes_ - tail) : toRead;
+    memcpy(dst, &ringBuf_[tail], first);
+    if (toRead > first) {
+        memcpy(dst + first, &ringBuf_[0], toRead - first);
+    }
+    return toRead;
+}
+
+void AudioStreamer::ringAdvanceTail(size_t len) {
+    size_t tail = __atomic_load_n(&ringTail_, __ATOMIC_RELAXED);
+    tail = (tail + len) & ringMask_;
+    __atomic_store_n(&ringTail_, tail, __ATOMIC_RELEASE);
 }
 
 bool AudioStreamer::startRecording() {
     if (!i2sOk_ || recording_) return false;
 
-    xQueueReset(chunkQueue_);
-    adpcmStepIndex_ = 0; // Reset once per recording; carried continuously between chunks
+    // If a previous recording was still flushing tail, finish/abort it cleanly first
+    if (flushing_) {
+        finalizeStop(false);
+    }
+
+    ringReset();
+    adpcmStepIndex_ = 0;
+    activeCodec_ = configuredCodec_;
+    sessionId_ = sessionId_ + 1;
+    if (sessionId_ == 0) sessionId_ = 1;
+
     chunksSent_ = 0;
     bytesSent_ = 0;
     droppedChunks_ = 0;
     lastDurationMs_ = 0;
+    lastTxFailMs_ = 0;
     recStartMs_ = millis();
     stopRequested_ = false;
     cancelRequested_ = false;
+    flushing_ = false;
     recording_ = true;
 
-    uint8_t startPayload[7];
+    const uint16_t blockSamples = (activeCodec_ == proto::AUDIO_CODEC_IMA_ADPCM)
+        ? proto::AUDIO_BLOCK_SAMPLES
+        : proto::AUDIO_PCM_BLOCK_SAMPLES;
+
+    uint8_t startPayload[11];
     const size_t len = proto::encodeAudioStart(
         proto::AUDIO_SAMPLE_RATE,
-        proto::AUDIO_CODEC_IMA_ADPCM,
-        proto::AUDIO_BLOCK_SAMPLES,
+        activeCodec_,
+        blockSamples,
+        sessionId_,
         startPayload
     );
     transport_.sendFrame(proto::PacketType::AUDIO_START, startPayload, static_cast<uint16_t>(len));
 
-    Serial.println("[AUDIO] Recording STARTED");
+    Serial.printf("[AUDIO] REC START sid=%lu codec=%u block=%u\n",
+                  static_cast<unsigned long>(sessionId_),
+                  static_cast<unsigned>(activeCodec_),
+                  static_cast<unsigned>(blockSamples));
     return true;
 }
 
@@ -198,98 +282,168 @@ uint32_t AudioStreamer::getRecordingDurationMs() const {
 }
 
 int16_t AudioStreamer::processSample(int32_t rawWord) {
-    // INMP441 sends 24-bit signed audio aligned in MSB of 32-bit word
-    const int32_t s24 = rawWord >> 8;
-    // Fixed linear scaling: equivalent to s24 >> 6 (~4x over s24 >> 8)
-    const float raw = (static_cast<float>(s24) / 256.0f) * kLinearGain;
+    // INMP441 outputs 24-bit signed audio aligned in MSB of 32-bit word
+    const float s24 = static_cast<float>(rawWord >> 8);
 
-    // 1st-order DC blocker (~80 Hz high-pass at 16 kHz)
-    const float hp = raw - dcPrevX_ + kDcBlockR * dcPrevY_;
-    dcPrevX_ = raw;
+    // 1st-order DC blocker (~80 Hz high-pass at 16 kHz) in float (exact 24-bit mantissa)
+    const float hp = s24 - dcPrevX_ + kDcBlockR * dcPrevY_;
+    dcPrevX_ = s24;
     dcPrevY_ = hp;
 
-    // Purely linear inside [-26000, +26000]; smooth soft-limiter only on extreme peaks
-    float limited = hp;
-    if (hp > kLimiterKnee) {
+    // Pure linear scaling: s24 / 32 == s24 >> 5 == rawWord >> 13 (2x louder than V1)
+    const float scaled = hp / kRawToPcmDiv;
+
+    // Protective soft-limiter ONLY outside ±28000 (100% linear below ±28000)
+    float limited = scaled;
+    if (scaled > kLimiterKnee) {
         const float headroom = kLimiterMax - kLimiterKnee;
-        limited = kLimiterKnee + headroom * tanhf((hp - kLimiterKnee) / headroom);
-    } else if (hp < -kLimiterKnee) {
+        limited = kLimiterKnee + headroom * tanhf((scaled - kLimiterKnee) / headroom);
+    } else if (scaled < -kLimiterKnee) {
         const float headroom = kLimiterMax - kLimiterKnee;
-        limited = -kLimiterKnee + headroom * tanhf((hp + kLimiterKnee) / headroom);
+        limited = -kLimiterKnee + headroom * tanhf((scaled + kLimiterKnee) / headroom);
     }
 
     const int32_t out = static_cast<int32_t>(lrintf(limited));
     return static_cast<int16_t>(clampI32(out, -32768, 32767));
 }
 
-void AudioStreamer::encodeBlock(const int16_t* pcm, size_t count, AdpcmChunk& outChunk) {
-    // Self-synchronizing block header: initial predictor + step_index + reserved
+size_t AudioStreamer::encodeAdpcmBlock(const int16_t* pcm, size_t count, uint8_t* outBuf) {
     int32_t predictor = pcm[0];
     if (adpcmStepIndex_ < 0) adpcmStepIndex_ = 0;
     if (adpcmStepIndex_ > 88) adpcmStepIndex_ = 88;
 
-    proto::writeI16LE(&outChunk.data[0], static_cast<int16_t>(predictor));
-    outChunk.data[2] = static_cast<uint8_t>(adpcmStepIndex_);
-    outChunk.data[3] = 0;
+    proto::writeI16LE(&outBuf[0], static_cast<int16_t>(predictor));
+    outBuf[2] = static_cast<uint8_t>(adpcmStepIndex_);
+    outBuf[3] = 0;
 
     size_t bytePos = proto::AUDIO_ADPCM_HEADER_SIZE;
     const size_t pairCount = (count - 1) / 2;
     for (size_t i = 0; i < pairCount; ++i) {
         const uint8_t lo = encodeAdpcmNibble(pcm[1 + i * 2], predictor, adpcmStepIndex_);
         const uint8_t hi = encodeAdpcmNibble(pcm[2 + i * 2], predictor, adpcmStepIndex_);
-        outChunk.data[bytePos++] = static_cast<uint8_t>((lo & 0x0F) | ((hi & 0x0F) << 4));
+        outBuf[bytePos++] = static_cast<uint8_t>((lo & 0x0F) | ((hi & 0x0F) << 4));
     }
-    outChunk.len = static_cast<uint16_t>(bytePos);
+    return bytePos;
 }
 
-void AudioStreamer::drainChunkQueue(bool flushAll) {
-    if (!chunkQueue_) return;
-    AdpcmChunk chunk;
-    int budget = flushAll ? kChunkQueueDepth : 4;
-    while (budget-- > 0 && xQueueReceive(chunkQueue_, &chunk, 0) == pdTRUE) {
-        if (transport_.sendFrame(proto::PacketType::AUDIO_CHUNK, chunk.data, chunk.len)) {
-            chunksSent_ = chunksSent_ + 1;
-            bytesSent_ = bytesSent_ + chunk.len;
+void AudioStreamer::drainRing(bool flushTail) {
+    if (!ringBuf_) return;
+    if (!transport_.isConnected()) return;
+
+    const uint32_t now = millis();
+    // Brief backoff if BLE notify queue is temporarily congested
+    if (lastTxFailMs_ != 0 && (now - lastTxFailMs_) < 12) {
+        return;
+    }
+
+    const size_t targetChunk = (activeCodec_ == proto::AUDIO_CODEC_IMA_ADPCM)
+        ? proto::AUDIO_CHUNK_PAYLOAD_SIZE
+        : proto::AUDIO_PCM_CHUNK_BYTES;
+
+    uint8_t chunkBuf[proto::AUDIO_MAX_CHUNK_BYTES];
+    int budget = flushTail ? 6 : 4;
+
+    while (budget-- > 0) {
+        const size_t avail = ringAvailable();
+        if (avail == 0) break;
+
+        size_t toSend = 0;
+        if (activeCodec_ == proto::AUDIO_CODEC_IMA_ADPCM) {
+            // Each ADPCM block is self-framed inside the ring buffer
+            if (avail < targetChunk) break;
+            toSend = targetChunk;
         } else {
-            droppedChunks_ = droppedChunks_ + 1;
+            if (avail >= targetChunk) {
+                toSend = targetChunk;
+            } else if (flushTail) {
+                // Ensure even byte count for signed 16-bit PCM tail
+                toSend = avail & ~static_cast<size_t>(1);
+                if (toSend == 0) {
+                    ringAdvanceTail(avail);
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        ringPeek(chunkBuf, toSend);
+        if (transport_.sendFrame(proto::PacketType::AUDIO_CHUNK, chunkBuf, static_cast<uint16_t>(toSend))) {
+            ringAdvanceTail(toSend);
+            chunksSent_ = chunksSent_ + 1;
+            bytesSent_ = bytesSent_ + toSend;
+            lastTxFailMs_ = 0;
+        } else {
+            // Keep bytes safely in the 512 KB PSRAM ring buffer and retry next tick!
+            lastTxFailMs_ = now;
+            break;
         }
     }
 }
 
-void AudioStreamer::poll() {
-    drainChunkQueue(false);
+void AudioStreamer::finalizeStop(bool cancelled) {
+    flushing_ = false;
+    recording_ = false;
+    stopRequested_ = false;
+    cancelRequested_ = false;
 
+    if (cancelled) {
+        ringReset();
+    }
+
+    uint8_t stopPayload[21];
+    const size_t len = proto::encodeAudioStop(
+        chunksSent_,
+        bytesSent_,
+        lastDurationMs_,
+        droppedChunks_,
+        cancelled,
+        sessionId_,
+        stopPayload
+    );
+    transport_.sendFrame(proto::PacketType::AUDIO_STOP, stopPayload, static_cast<uint16_t>(len));
+
+    Serial.printf("[AUDIO] REC %s sid=%lu codec=%u chunks=%lu bytes=%lu dur=%lums dropped=%lu\n",
+                  cancelled ? "CANCELLED" : "STOPPED",
+                  static_cast<unsigned long>(sessionId_),
+                  static_cast<unsigned>(activeCodec_),
+                  static_cast<unsigned long>(chunksSent_),
+                  static_cast<unsigned long>(bytesSent_),
+                  static_cast<unsigned long>(lastDurationMs_),
+                  static_cast<unsigned long>(droppedChunks_));
+}
+
+void AudioStreamer::poll() {
     if (stopRequested_) {
         const bool cancelled = cancelRequested_;
         recording_ = false;
         stopRequested_ = false;
         cancelRequested_ = false;
-
-        if (!cancelled) {
-            drainChunkQueue(true);
-        } else {
-            xQueueReset(chunkQueue_);
-        }
-
         lastDurationMs_ = millis() - recStartMs_;
 
-        uint8_t stopPayload[17];
-        const size_t len = proto::encodeAudioStop(
-            chunksSent_,
-            bytesSent_,
-            lastDurationMs_,
-            droppedChunks_,
-            cancelled,
-            stopPayload
-        );
-        transport_.sendFrame(proto::PacketType::AUDIO_STOP, stopPayload, static_cast<uint16_t>(len));
+        if (cancelled) {
+            finalizeStop(true);
+            return;
+        }
 
-        Serial.printf("[AUDIO] Recording %s | chunks=%lu bytes=%lu dur=%lums dropped=%lu\n",
-                      cancelled ? "CANCELLED" : "STOPPED",
-                      static_cast<unsigned long>(chunksSent_),
-                      static_cast<unsigned long>(bytesSent_),
-                      static_cast<unsigned long>(lastDurationMs_),
-                      static_cast<unsigned long>(droppedChunks_));
+        flushing_ = true;
+        flushStartMs_ = millis();
+        Serial.printf("[AUDIO] Flushing PSRAM ring (%luB queued)...\n",
+                      static_cast<unsigned long>(ringAvailable()));
+    }
+
+    // Stream live while recording, or calmly drain the tail after stopping
+    if (recording_ || flushing_) {
+        drainRing(flushing_);
+    }
+
+    if (flushing_) {
+        const bool ringEmpty = (ringAvailable() < 2);
+        const bool captureDone = !captureActive_;
+        const bool timedOut = !transport_.isConnected() || ((millis() - flushStartMs_) > 18000UL);
+        if ((ringEmpty && captureDone) || timedOut) {
+            finalizeStop(false);
+        }
     }
 }
 
@@ -299,8 +453,9 @@ void AudioStreamer::captureTaskEntry(void* arg) {
 
 void AudioStreamer::captureTaskLoop() {
     static int32_t rawBuf[256];
-    static int16_t blockBuf[proto::AUDIO_BLOCK_SAMPLES];
-    size_t blockPos = 0;
+    static int16_t pcmBlock[proto::AUDIO_BLOCK_SAMPLES];
+    static uint8_t adpcmBuf[proto::AUDIO_CHUNK_PAYLOAD_SIZE];
+    size_t adpcmPos = 0;
 
     while (true) {
         if (!i2sOk_ || rxChan_ == nullptr) {
@@ -322,24 +477,46 @@ void AudioStreamer::captureTaskLoop() {
 
         const size_t count = bytesRead / sizeof(int32_t);
         double sumSq = 0.0;
-        for (size_t i = 0; i < count; ++i) {
-            const int16_t s16 = processSample(rawBuf[i]);
-            const double norm = static_cast<double>(s16) / 32768.0;
-            sumSq += norm * norm;
+        const bool recNow = recording_ && !stopRequested_;
+        captureActive_ = recNow;
 
-            if (recording_ && !stopRequested_) {
-                blockBuf[blockPos++] = s16;
-                if (blockPos >= proto::AUDIO_BLOCK_SAMPLES) {
-                    AdpcmChunk chunk;
-                    encodeBlock(blockBuf, proto::AUDIO_BLOCK_SAMPLES, chunk);
-                    if (xQueueSend(chunkQueue_, &chunk, 0) != pdTRUE) {
+        if (recNow && activeCodec_ == proto::AUDIO_CODEC_RAW_PCM_16) {
+            int16_t outSamples[256];
+            for (size_t i = 0; i < count; ++i) {
+                const int16_t s16 = processSample(rawBuf[i]);
+                outSamples[i] = s16;
+                const double norm = static_cast<double>(s16) / 32768.0;
+                sumSq += norm * norm;
+            }
+            const size_t bytes = count * sizeof(int16_t);
+            if (ringWrite(reinterpret_cast<const uint8_t*>(outSamples), bytes) == 0) {
+                droppedChunks_ = droppedChunks_ + 1;
+            }
+            adpcmPos = 0;
+        } else if (recNow) {
+            for (size_t i = 0; i < count; ++i) {
+                const int16_t s16 = processSample(rawBuf[i]);
+                const double norm = static_cast<double>(s16) / 32768.0;
+                sumSq += norm * norm;
+
+                pcmBlock[adpcmPos++] = s16;
+                if (adpcmPos >= proto::AUDIO_BLOCK_SAMPLES) {
+                    const size_t encodedLen = encodeAdpcmBlock(pcmBlock, proto::AUDIO_BLOCK_SAMPLES, adpcmBuf);
+                    if (ringWrite(adpcmBuf, encodedLen) == 0) {
                         droppedChunks_ = droppedChunks_ + 1;
                     }
-                    blockPos = 0;
+                    adpcmPos = 0;
                 }
-            } else {
-                blockPos = 0;
             }
+        } else {
+            // Keep DC-blocker warm and live VU meter active while idle
+            for (size_t i = 0; i < count; ++i) {
+                const int16_t s16 = processSample(rawBuf[i]);
+                const double norm = static_cast<double>(s16) / 32768.0;
+                sumSq += norm * norm;
+            }
+            adpcmPos = 0;
+            captureActive_ = false;
         }
 
         currentRms_ = static_cast<float>(sqrt(sumSq / static_cast<double>(count))) * 1000.0f;

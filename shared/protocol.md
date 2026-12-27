@@ -1,4 +1,4 @@
-# Voice AI Cheat — Binary Protocol Specification (v0.4)
+# Voice AI Cheat — Binary Protocol Specification (v0.5)
 
 Единый транспортно-независимый бинарный протокол поверх абстракции `ITransport` (**BLE 5.0 GATT** / будущий **Wi-Fi TCP/WebSocket**).
 
@@ -35,13 +35,13 @@
 
 | Код | Название | Направление | Описание |
 | :---: | :--- | :---: | :--- |
-| `0x01` | `AUDIO_START` | ESP32 → Phone | Начало аудиопотока (`sample_rate`, `codec`, `block_samples`) |
-| `0x02` | `AUDIO_CHUNK` | ESP32 → Phone | Самосинхронизирующийся блок IMA-ADPCM |
-| `0x03` | `AUDIO_STOP` | ESP32 → Phone | Завершение потока (`total_chunks`, `total_bytes`, `duration_ms`, `dropped_chunks`, `cancelled`) |
+| `0x01` | `AUDIO_START` | ESP32 → Phone | Начало аудиопотока (`sample_rate: u32`, `codec: u8`, `block_samples: u16`[, `session_id: u32`]) |
+| `0x02` | `AUDIO_CHUNK` | ESP32 → Phone | Блок аудио (`codec=0`: RAW_PCM_16 LE 480Б; `codec=1`: самосинхронизирующийся IMA-ADPCM 244Б) |
+| `0x03` | `AUDIO_STOP` | ESP32 → Phone | Завершение потока (`total_chunks`, `total_bytes`, `duration_ms`, `dropped_chunks`, `cancelled`[, `session_id: u32`]) |
 | `0x04` | `AUDIO_CANCEL` | ESP32 → Phone | Отмена записи или ожидания |
-| `0x10` | `CONFIG_SET` | Phone → ESP32 | Записать конфиг (сохраняется в NVS) |
+| `0x10` | `CONFIG_SET` | Phone → ESP32 | Записать конфиг (сохраняется в NVS, 11 байт) |
 | `0x11` | `CONFIG_GET` | Phone → ESP32 | Запросить текущий конфиг |
-| `0x12` | `CONFIG_STATE` | ESP32 → Phone | Текущий конфиг (10 байт, обратная совместимость с 8/9 Б) |
+| `0x12` | `CONFIG_STATE` | ESP32 → Phone | Текущий конфиг (11 байт, обратная совместимость с 8/9/10 Б) |
 | `0x13` | `CONTEXT_SYNC` | Phone → ESP32 | Компактный индекс предметов/подпромптов (ID + имя ≤ 20 Б) |
 | `0x14` | `CONTEXT_SELECT` | ESP32 ↔ Phone | Смена активного `subject_id` / `subprompt_id` |
 | `0x15` | `SUBPROMPT_VOICE_START` | ESP32 → Phone | Следующая запись создаёт новый подпромпт в активном предмете |
@@ -56,9 +56,13 @@
 
 ---
 
-## 4. Новые / обновлённые поля v0.4
+## 4. Новые / обновлённые поля v0.5
 
-### `0x10 CONFIG_SET` / `0x12 CONFIG_STATE` (10 байт)
+### Кодеки аудио (`0x01 AUDIO_START` / `0x10 CONFIG_SET`)
+- `codec = 0` (**`RAW_PCM_16`**, по умолчанию): 16 kHz, mono, signed 16-bit LE без потерь. Блок `240` сэмплов = `480` байт (15 мс, ~67 пакетов/с, помещается в 1 BLE-пакет при `MTU = 517`). Буферизуется в 512 КБ кольцевом буфере PSRAM на ESP32.
+- `codec = 1` (**`IMA_ADPCM`**, опционально): 4-bit ADPCM, блок `481` сэмпл = `4 + 240 = 244` байта (30.06 мс) для экономии канала.
+
+### `0x10 CONFIG_SET` / `0x12 CONFIG_STATE` (11 байт)
 | Поле | Тип | Описание |
 | :--- | :--- | :--- |
 | `record_mode` | `u8` | `0=TOGGLE`, `1=HOLD` |
@@ -67,7 +71,8 @@
 | `long_press_ms` | `u16` | Порог долгого нажатия (default `550`) |
 | `oled_contrast` | `u8` | Контраст OLED (`0..255`, default `180`) |
 | `query_mode` | `u8` | `0=TURBO`, `1=VERIFY`, `2=VERIFY_AUTO_2S` |
-| `mic_sensitivity` | `u8` | `0=WHISPER` (default, noise floor ~110), `1=NORMAL` (noise floor ~220) |
+| `mic_sensitivity` | `u8` | `0=WHISPER` (default), `1=NORMAL` |
+| `audio_codec` | `u8` | `0=RAW_PCM_16` (default), `1=IMA_ADPCM` |
 
 ### `0x25 STREAM_BITMAP_RLE` (10 + `rle_len` байт, до 1500 Б)
 | Поле | Тип | Описание |

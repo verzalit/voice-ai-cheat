@@ -1,6 +1,7 @@
 package com.voiceaicheat.app
 
 import com.voiceaicheat.app.audio.ImaAdpcmDecoder
+import com.voiceaicheat.app.gemini.GroqWhisperClient
 import com.voiceaicheat.app.protocol.ProtocolCodec
 import com.voiceaicheat.app.render.BitmapXbmRleEncoder
 import com.voiceaicheat.app.render.HybridStreamDispatcher
@@ -87,5 +88,75 @@ class RenderAndProtocolTest {
         // gain = min(6.0, 22000 / 2000) = 6.0 -> 2000 * 6 = 12000
         assertEquals(12000, norm[0].toInt())
         assertEquals(-12000, norm[1].toInt())
+    }
+
+    @Test
+    fun markdownStrippingHandlesCrossChunkBoldAndBullets() {
+        val emitted = mutableListOf<String>()
+        val dispatcher = HybridStreamDispatcher(
+            onText = { emitted.add(it) },
+            onBitmap = { _, _, _ -> }
+        )
+        // Simulate "**" split cleanly across two SSE/BLE chunks
+        dispatcher.feedDelta("## Заголовок\n* Важный *")
+        dispatcher.feedDelta("*термин** и __подчерк__\n")
+        dispatcher.finish()
+
+        val joined = emitted.joinToString("")
+        assertFalse("No '**' allowed: $joined", joined.contains("**"))
+        assertFalse("No '__' allowed: $joined", joined.contains("__"))
+        assertFalse("No leading '##' allowed: $joined", joined.contains("##"))
+        assertTrue("Leading '* ' must become '- ': $joined", joined.contains("- Важный термин и подчерк"))
+    }
+
+    @Test
+    fun rawPcm16DecodeAndClickTrimWork() {
+        // 1000 samples (62.5 ms) LE round-trip
+        val bytes = byteArrayOf(0x00, 0x00, 0xE8.toByte(), 0x03, 0x18, 0xFC.toByte())
+        val decoded = ImaAdpcmDecoder.decodeRawPcm16(bytes)
+        assertArrayEquals(shortArrayOf(0, 1000, -1000), decoded)
+
+        // 1000 ms signal with loud button clicks at start (0..50ms) and end (910..1000ms)
+        val sr = 16000
+        val samples = ShortArray(sr) { i ->
+            when {
+                i < 800 -> 30000 // press click
+                i >= sr - 1440 -> -30000 // release click
+                else -> 1000
+            }
+        }
+        val trimmed = ImaAdpcmDecoder.trimAndFadePcm(samples, sr)
+        // Expected length: 16000 - 800 (50ms) - 1440 (90ms) = 13760
+        assertEquals(13760, trimmed.size)
+        // Fade-in starts at 0 and reaches 1000 cleanly; fade-out ends near 0
+        assertEquals(0, trimmed[0].toInt())
+        assertEquals(0, trimmed[trimmed.lastIndex].toInt())
+        assertEquals(1000, trimmed[trimmed.size / 2].toInt())
+
+        // Short clip (300ms <= 450ms) must NOT be trimmed
+        val shortClip = ShortArray(4800) { 500 }
+        assertEquals(4800, ImaAdpcmDecoder.trimAndFadePcm(shortClip, sr).size)
+    }
+
+    @Test
+    fun protocolConfigV05AndSessionIdRoundTrip() {
+        val cfg = ProtocolCodec.DeviceConfig(
+            recordMode = ProtocolCodec.RECORD_MODE_HOLD,
+            pressDebounceMs = 25,
+            releaseDebounceMs = 90,
+            longPressMs = 550,
+            oledContrast = 200,
+            queryMode = ProtocolCodec.QUERY_MODE_VERIFY,
+            micSensitivity = ProtocolCodec.MIC_SENS_WHISPER,
+            audioCodec = ProtocolCodec.AUDIO_CODEC_RAW_PCM_16
+        )
+        val encoded = ProtocolCodec.encodeConfigSet(cfg)
+        assertEquals(11, encoded.size)
+        val decoded = ProtocolCodec.decodeConfigState(encoded)!!
+        assertEquals(ProtocolCodec.AUDIO_CODEC_RAW_PCM_16, decoded.audioCodec)
+        assertEquals(ProtocolCodec.QUERY_MODE_VERIFY, decoded.queryMode)
+
+        val prompt = GroqWhisperClient.buildPrompt("A".repeat(250), "Математика", "Графики")
+        assertTrue(prompt.length <= 200)
     }
 }

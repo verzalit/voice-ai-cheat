@@ -42,6 +42,7 @@ import com.voiceaicheat.app.data.SubjectEntity
 import com.voiceaicheat.app.data.SubjectWithSubprompts
 import com.voiceaicheat.app.data.SubpromptEntity
 import com.voiceaicheat.app.gemini.GeminiStreamingClient
+import com.voiceaicheat.app.gemini.GroqWhisperClient
 import com.voiceaicheat.app.protocol.ProtocolCodec
 import com.voiceaicheat.app.render.HybridStreamDispatcher
 import com.voiceaicheat.app.render.RenderFonts
@@ -67,6 +68,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var settingsStore: SettingsStore
     private lateinit var db: AppDatabase
     private val gemini = GeminiStreamingClient()
+    private val groq = GroqWhisperClient()
     private val phoneMic = PhoneMicRecorder()
 
     private var appSettings by mutableStateOf(AppSettings())
@@ -81,6 +83,9 @@ class MainActivity : ComponentActivity() {
     private var currentTab by mutableIntStateOf(0)
 
     private var eventCollectorJob: Job? = null
+    private var activeQueryJob: Job? = null
+    private var activeRecordingSessionId = 0L
+    private var pendingPreviewSessionId = 0L
     private var pendingPreviewWav: ByteArray? = null
     private var pendingPreviewText: String? = null
     private var answerSeq = 1L
@@ -230,7 +235,11 @@ class MainActivity : ComponentActivity() {
                                     queryStatus = "Настройки сохранены"
                                 },
                                 onApplyBoardConfig = { cfg ->
-                                    appSettings = appSettings.copy(queryMode = cfg.queryMode)
+                                    appSettings = appSettings.copy(
+                                        queryMode = cfg.queryMode,
+                                        micSensitivity = cfg.micSensitivity,
+                                        audioCodec = cfg.audioCodec
+                                    )
                                     settingsStore.save(appSettings)
                                     bleServiceState.value?.sendConfigSet(cfg)
                                     queryStatus = "Конфиг отправлен на плату"
@@ -263,12 +272,41 @@ class MainActivity : ComponentActivity() {
         when (ev) {
             BleDeviceEvent.Ready -> syncContextToEsp32()
 
+            is BleDeviceEvent.ConfigSynced -> {
+                // Keep appSettings strictly synced with ESP32 NVS (prevents OLED VERIFY vs Android TURBO desync!)
+                val cfg = ev.config
+                if (appSettings.queryMode != cfg.queryMode ||
+                    appSettings.micSensitivity != cfg.micSensitivity ||
+                    appSettings.audioCodec != cfg.audioCodec
+                ) {
+                    appSettings = appSettings.copy(
+                        queryMode = cfg.queryMode,
+                        micSensitivity = cfg.micSensitivity,
+                        audioCodec = cfg.audioCodec
+                    )
+                    settingsStore.save(appSettings)
+                }
+            }
+
+            is BleDeviceEvent.AudioStarted -> {
+                activeRecordingSessionId = ev.sessionId
+                activeQueryJob?.cancel()
+                activeQueryJob = null
+                pendingPreviewSessionId = 0L
+                pendingPreviewWav = null
+                pendingPreviewText = null
+                awaitingConfirm = false
+            }
+
             is BleDeviceEvent.ContextSelected -> {
                 appSettings = appSettings.copy(activeSubjectId = ev.subjectId, activeSubpromptId = ev.subpromptId)
                 settingsStore.save(appSettings)
             }
 
             BleDeviceEvent.AudioCancelled -> {
+                activeQueryJob?.cancel()
+                activeQueryJob = null
+                pendingPreviewSessionId = 0L
                 pendingPreviewWav = null
                 pendingPreviewText = null
                 awaitingConfirm = false
@@ -276,24 +314,31 @@ class MainActivity : ComponentActivity() {
             }
 
             is BleDeviceEvent.PromptConfirmed -> {
-                val wav = pendingPreviewWav
                 val text = pendingPreviewText
+                pendingPreviewSessionId = 0L
                 pendingPreviewWav = null
                 pendingPreviewText = null
                 awaitingConfirm = false
                 if (ev.confirmed && !text.isNullOrBlank()) {
-                    runStreamQuery(questionText = text, wavBytes = wav)
+                    runStreamQuery(questionText = text, wavBytes = null)
                 } else {
                     queryStatus = "Отправка отменена"
                 }
             }
 
             is BleDeviceEvent.AudioRecorded -> {
+                activeRecordingSessionId = ev.sessionId
+                activeQueryJob?.cancel()
+                activeQueryJob = null
+
                 val isWhisper = (appSettings.micSensitivity == ProtocolCodec.MIC_SENS_WHISPER)
                 val minDurMs = if (isWhisper) 350L else 400L
-                val minPeak98 = if (isWhisper) 320 else 650
-                val minRms = if (isWhisper) 45.0 else 95.0
-                if (ev.stats.durationMs < minDurMs || ev.stats.peak98 < minPeak98 || ev.stats.rms < minRms) {
+                val tooQuiet = if (isWhisper) {
+                    ev.stats.peak98 < 180 && ev.stats.rms < 28.0
+                } else {
+                    ev.stats.peak98 < 380 && ev.stats.rms < 65.0
+                }
+                if (ev.stats.durationMs < minDurMs || tooQuiet) {
                     val msg = "Тишина / Не расслышал"
                     queryStatus = "$msg (${ev.stats.durationMs}мс, RMS=${ev.stats.rms.toInt()}, P98=${ev.stats.peak98})"
                     feedItems = emptyList()
@@ -314,10 +359,13 @@ class MainActivity : ComponentActivity() {
                         .firstOrNull { it.subject.id == ev.asSubpromptSubjectId }?.subject?.name
                     generateSubpromptFromWav(ev.asSubpromptSubjectId, subjectName, normWav)
                 } else {
-                    when (appSettings.queryMode) {
-                        ProtocolCodec.QUERY_MODE_VERIFY -> runVerifyMode(normWav, autoSendSec = 0)
-                        ProtocolCodec.QUERY_MODE_VERIFY_AUTO_2S -> runVerifyMode(normWav, autoSendSec = 2)
-                        else -> runStreamQuery(questionText = null, wavBytes = normWav)
+                    val modeNow = bleServiceState.value?.uiState?.value?.let {
+                        if (it.configSynced) it.config.queryMode else appSettings.queryMode
+                    } ?: appSettings.queryMode
+                    when (modeNow) {
+                        ProtocolCodec.QUERY_MODE_VERIFY -> runVerifyMode(ev.sessionId, normWav, autoSendSec = 0)
+                        ProtocolCodec.QUERY_MODE_VERIFY_AUTO_2S -> runVerifyMode(ev.sessionId, normWav, autoSendSec = 2)
+                        else -> runTurboVoiceQuery(ev.sessionId, normWav)
                     }
                 }
             }
@@ -332,33 +380,119 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun activeContextInfo(): Triple<String?, String?, String?> {
+    private data class ActiveContextInfo(
+        val subjectName: String?,
+        val subjectPrompt: String?,
+        val subpromptName: String?,
+        val subpromptInstruction: String?,
+        val sttGlossary: String?
+    )
+
+    private fun activeContextInfo(): ActiveContextInfo {
         val entry = subjectsFlow.value.firstOrNull { it.subject.id == appSettings.activeSubjectId }
             ?: subjectsFlow.value.firstOrNull()
         val sp = entry?.subprompts?.firstOrNull { it.id == appSettings.activeSubpromptId }
-        return Triple(entry?.subject?.name, entry?.subject?.systemPrompt, sp?.instruction)
+        return ActiveContextInfo(
+            subjectName = entry?.subject?.name,
+            subjectPrompt = entry?.subject?.systemPrompt,
+            subpromptName = sp?.name,
+            subpromptInstruction = sp?.instruction,
+            sttGlossary = entry?.subject?.sttGlossary
+        )
     }
 
-    private fun runVerifyMode(wavBytes: ByteArray, autoSendSec: Int) {
+    private suspend fun transcribeWithSelectedEngine(
+        wavBytes: ByteArray,
+        onStatus: (String) -> Unit
+    ): Result<String> {
+        val ctx = activeContextInfo()
+        val engine = appSettings.sttEngine
+        val useGroq = engine == SettingsStore.STT_ENGINE_GROQ_TURBO || engine == SettingsStore.STT_ENGINE_GROQ_V3
+        if (useGroq) {
+            if (appSettings.groqApiKey.isNotBlank()) {
+                val model = if (engine == SettingsStore.STT_ENGINE_GROQ_V3) {
+                    GroqWhisperClient.MODEL_V3
+                } else {
+                    GroqWhisperClient.MODEL_TURBO
+                }
+                val prompt = GroqWhisperClient.buildPrompt(ctx.sttGlossary, ctx.subjectName, ctx.subpromptName)
+                onStatus(if (engine == SettingsStore.STT_ENGINE_GROQ_V3) "Groq Whisper v3..." else "Groq Whisper Turbo...")
+                val groqRes = groq.transcribe(appSettings.groqApiKey, model, wavBytes, prompt)
+                if (groqRes.isSuccess) return groqRes
+                val reason = groqRes.exceptionOrNull()?.message ?: "ошибка"
+                onStatus("Groq ($reason) → Gemini STT...")
+            } else {
+                onStatus("Нет Groq ключа → Gemini STT...")
+            }
+        } else {
+            onStatus("Gemini STT...")
+        }
+        return gemini.transcribeWhisper(
+            apiKey = appSettings.apiKey,
+            sttModel = appSettings.sttModel,
+            wavBytes = wavBytes
+        )
+    }
+
+    private fun runTurboVoiceQuery(sessionId: Long, wavBytes: ByteArray) {
+        val useGroq = (appSettings.sttEngine == SettingsStore.STT_ENGINE_GROQ_TURBO ||
+            appSettings.sttEngine == SettingsStore.STT_ENGINE_GROQ_V3) &&
+            appSettings.groqApiKey.isNotBlank()
+        if (!useGroq) {
+            // Direct WAV -> Gemini stream when Groq isn't configured
+            runStreamQuery(questionText = null, wavBytes = wavBytes)
+            return
+        }
+        activeQueryJob?.cancel()
+        queryStatus = "Groq Whisper Turbo..."
+        activeQueryJob = lifecycleScope.launch {
+            val sttRes = transcribeWithSelectedEngine(wavBytes) { st -> runOnUiThread { queryStatus = st } }
+            if (sessionId != activeRecordingSessionId) return@launch
+            sttRes.onSuccess { text ->
+                if (text.contains("CMD:SILENCE") || text.isBlank()) {
+                    queryStatus = "Не расслышал"
+                    bleServiceState.value?.sendDisplayText("Не расслышал")
+                    return@onSuccess
+                }
+                lastQuestion = text
+                // Fast text-only Gemini stream after ~0.4s Groq Whisper transcription
+                runStreamQuery(questionText = text, wavBytes = null)
+            }.onFailure { err ->
+                val shortErr = err.message ?: "Ошибка STT"
+                queryStatus = "$shortErr → аудио Gemini"
+                runStreamQuery(questionText = null, wavBytes = wavBytes)
+            }
+        }
+    }
+
+    private fun runVerifyMode(sessionId: Long, wavBytes: ByteArray, autoSendSec: Int) {
+        activeQueryJob?.cancel()
         queryStatus = "Распознавание речи..."
-        lifecycleScope.launch {
-            val res = gemini.transcribeWhisper(
-                apiKey = appSettings.apiKey,
-                sttModel = appSettings.sttModel,
-                wavBytes = wavBytes
-            )
+        activeQueryJob = lifecycleScope.launch {
+            val res = transcribeWithSelectedEngine(wavBytes) { st -> runOnUiThread { queryStatus = st } }
+            if (sessionId != activeRecordingSessionId) return@launch
             res.onSuccess { text ->
                 if (text.contains("CMD:SILENCE") || text.isBlank()) {
                     queryStatus = "Не расслышал"
                     bleServiceState.value?.sendDisplayText("Не расслышал")
                     return@onSuccess
                 }
+                pendingPreviewSessionId = sessionId
                 pendingPreviewWav = wavBytes
                 pendingPreviewText = text
                 awaitingConfirm = true
                 lastQuestion = text
-                queryStatus = if (autoSendSec > 0) "Автоотправка через ${autoSendSec}с..." else "Подтвердите на OLED (OK/DN)"
-                bleServiceState.value?.sendPromptPreview(autoSendSec, text)
+                if (autoSendSec > 0) {
+                    queryStatus = "Отправка превью на OLED..."
+                    bleServiceState.value?.sendPromptPreview(autoSendSec, text) {
+                        if (pendingPreviewSessionId == sessionId && awaitingConfirm) {
+                            queryStatus = "Автоотправка через 2.5с (OK/DN)..."
+                        }
+                    }
+                } else {
+                    queryStatus = "Подтвердите на OLED (OK/DN)"
+                    bleServiceState.value?.sendPromptPreview(0, text)
+                }
             }.onFailure { err ->
                 val shortErr = err.message ?: "Ошибка STT"
                 queryStatus = shortErr
@@ -391,7 +525,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun runStreamQuery(questionText: String?, wavBytes: ByteArray?) {
-        val (subjName, subjPrompt, spInstr) = activeContextInfo()
+        activeQueryJob?.cancel()
+        val ctx = activeContextInfo()
         val ansId = answerSeq++
         if (!questionText.isNullOrBlank()) lastQuestion = questionText
         else lastQuestion = "[Голосовой вопрос]"
@@ -418,15 +553,15 @@ class MainActivity : ComponentActivity() {
             }
         )
 
-        lifecycleScope.launch {
+        activeQueryJob = lifecycleScope.launch {
             val res = gemini.streamAnswer(
                 apiKey = appSettings.apiKey,
                 primaryModel = appSettings.primaryModel,
                 fallbackModel = appSettings.fallbackModel,
                 thinkingLevel = appSettings.thinkingLevel,
-                subjectName = subjName,
-                subjectPrompt = subjPrompt,
-                subpromptInstruction = spInstr,
+                subjectName = ctx.subjectName,
+                subjectPrompt = ctx.subjectPrompt,
+                subpromptInstruction = ctx.subpromptInstruction,
                 questionText = questionText,
                 wavBytes = wavBytes,
                 onStatus = { st -> runOnUiThread { queryStatus = st } },
@@ -434,6 +569,7 @@ class MainActivity : ComponentActivity() {
                 onChunk = { chunk -> dispatcher.feedDelta(chunk) }
             )
             res.onSuccess { sr ->
+                if (ansId != answerSeq - 1L) return@onSuccess
                 if (sr.isSilence) {
                     runOnUiThread {
                         feedItems = listOf(HybridFeedItem.TextBlock("Не расслышал"))
@@ -447,6 +583,7 @@ class MainActivity : ComponentActivity() {
                     queryStatus = "Готово"
                 }
             }.onFailure { err ->
+                if (ansId != answerSeq - 1L) return@onFailure
                 // Never send raw JSON or concatenate onto previous answer
                 val shortErr = err.message ?: "Обрыв сети / VPN"
                 runOnUiThread {

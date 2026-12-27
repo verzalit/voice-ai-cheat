@@ -121,7 +121,7 @@ void refreshContextLabel() {
 }
 
 void sendConfigState() {
-    uint8_t payload[10];
+    uint8_t payload[11];
     const size_t len = proto::encodeConfigState(deviceCfg, payload);
     transport.sendFrame(proto::PacketType::CONFIG_STATE, payload, static_cast<uint16_t>(len));
 }
@@ -282,6 +282,7 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
                     deviceCfg = buttons.loadDeviceConfig();
                     oled.setContrast(deviceCfg.oledContrast);
                     audio.setMicSensitivity(static_cast<proto::MicSensitivity>(deviceCfg.micSensitivity));
+                    audio.setAudioCodec(deviceCfg.audioCodec);
                     oledDirty = true;
                     sendConfigState();
                 }
@@ -325,19 +326,20 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
             break;
 
         case proto::PacketType::PROMPT_PREVIEW:
-            // Only ignore duplicate preview if user ALREADY confirmed or answer stream is active.
-            // WAITING ("Распознаю...") MUST accept PROMPT_PREVIEW!
-            if (previewAccepted || feed.isStreaming()) {
-                Serial.printf("[OLED] Ignored duplicate PROMPT_PREVIEW (accepted=%d streaming=%d)\n",
-                              previewAccepted ? 1 : 0, feed.isStreaming() ? 1 : 0);
+            // Only ignore duplicate preview if answer stream is actively running.
+            // Reset previewAccepted and feed scroll so the question is ALWAYS visible on OLED.
+            if (feed.isStreaming()) {
+                Serial.printf("[OLED] Ignored PROMPT_PREVIEW while streaming answer\n");
                 break;
             }
             if (frame.len >= 1 && frame.payload) {
+                previewAccepted = false;
                 previewAutoSec = frame.payload[0];
                 const size_t textLen = frame.len - 1;
                 const size_t cpy = (textLen < proto::MAX_PAYLOAD_SIZE) ? textLen : proto::MAX_PAYLOAD_SIZE;
                 if (cpy > 0) memcpy(previewBuf, &frame.payload[1], cpy);
                 previewBuf[cpy] = '\0';
+                feed.scrollToTop();
                 previewStartMs = millis();
                 setScreenMode(UiScreenMode::PREVIEW);
                 oled.setPowerSave(false);
@@ -615,12 +617,13 @@ void setup() {
     const bool feedOk = feed.begin();
     const bool i2cOk = oled.begin(deviceCfg.oledContrast);
     audio.setMicSensitivity(static_cast<proto::MicSensitivity>(deviceCfg.micSensitivity));
+    audio.setAudioCodec(deviceCfg.audioCodec);
     const bool i2sOk = audio.begin();
 
     transport.onFrameReceived(handleIncomingFrame);
     const bool bleOk = transport.begin();
 
-    Serial.println("=== Voice AI Cheat: Stage 2.2 Firmware ===");
+    Serial.println("=== Voice AI Cheat: Stage 2.2.3 Firmware ===");
     Serial.printf("I2C:%s I2S:%s BLE:%s FEED:%s(%s) PSRAM_FREE:%luKB\n",
                   i2cOk ? "OK" : "ER",
                   i2sOk ? "OK" : "ER",
@@ -658,17 +661,18 @@ void loop() {
         oledDirty = true;
     }
 
-    // Preview auto-send countdown
+    // Preview auto-send countdown (VERIFY_AUTO_2S gives 2.5s real reading time on OLED)
     uint8_t previewCountdown = 0;
     if (screenMode == UiScreenMode::PREVIEW && previewAutoSec > 0) {
-        const uint32_t elapsedSec = (now - previewStartMs) / 1000;
-        if (elapsedSec >= previewAutoSec) {
+        const uint32_t autoMs = (previewAutoSec == 2) ? 2500UL : (static_cast<uint32_t>(previewAutoSec) * 1000UL);
+        const uint32_t elapsedMs = now - previewStartMs;
+        if (elapsedMs >= autoMs) {
             previewAccepted = true;
             uint8_t act = 1;
             transport.sendFrame(proto::PacketType::PROMPT_CONFIRM, &act, 1);
             enterWaiting("Думаю");
         } else {
-            previewCountdown = static_cast<uint8_t>(previewAutoSec - elapsedSec);
+            previewCountdown = static_cast<uint8_t>((autoMs - elapsedMs + 999UL) / 1000UL);
         }
     }
 

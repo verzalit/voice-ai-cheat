@@ -114,17 +114,67 @@ class GroqWhisperClient {
             "егорова",
             "субтиры",
             "звуки музыки",
-            "аплодисменты"
+            "аплодисменты",
+            "телефонный звонок",
+            "звонок телефона",
+            "играет музыка",
+            "весёлая музыка",
+            "грустная музыка",
+            "динамичная музыка",
+            "тихая музыка",
+            "шум ветра",
+            "шум дождя",
+            "лай собаки",
+            "стук в дверь",
+            "смех в зале"
         )
 
+        private val SDH_SINGLE_WORDS = setOf(
+            "МУЗЫКА", "СМЕХ", "ЗВОНОК", "ГУДОК", "ШУМ", "ТИШИНА",
+            "ПИСК", "СТУК", "КАШЕЛЬ", "ВЗДОХ", "СВИСТ", "СИРЕНА",
+            "ЛАЙ", "МЯУКАНЬЕ", "АПЛОДИСМЕНТЫ", "ВЗРЫВ", "ВЫСТРЕЛ",
+            "ТОПОТ", "ШОРОХ"
+        )
+
+        private val MATH_OPS_SET = setOf('=', '+', '-', '*', '/', '^')
+
         /**
-         * Detects classic Russian Whisper silence hallucinations and punctuation-only output.
+         * Detects classic Russian Whisper silence hallucinations, punctuation-only output,
+         * and SDH sound-effect captions (e.g. "[МУЗЫКА]", "(смех)", "ТЕЛЕФОННЫЙ ЗВОНОК").
          */
         fun isWhisperHallucination(text: String): Boolean {
             val trimmed = text.trim()
             if (trimmed.isEmpty()) return true
+            // 1) Whole text wrapped in (), [], *, or ♪
+            if (trimmed.length >= 2) {
+                val first = trimmed.first()
+                val last = trimmed.last()
+                if ((first == '(' && last == ')') ||
+                    (first == '[' && last == ']') ||
+                    (first == '*' && last == '*') ||
+                    (first == '♪' && last == '♪')
+                ) return true
+            }
             // Punctuation/symbols only (no Cyrillic/Latin letters or digits)
             if (trimmed.none { it.isLetterOrDigit() }) return true
+
+            val letters = trimmed.filter { it.isLetter() }
+            val hasDigitsOrMath = trimmed.any { it.isDigit() || it in MATH_OPS_SET }
+            val allLettersUpper = letters.isNotEmpty() && letters.all { it == it.uppercaseChar() }
+
+            // 2) Multi-word ALL-CAPS SDH effect: space + >=5 Cyrillic letters + all caps + no digits/math ops
+            if (allLettersUpper && !hasDigitsOrMath && trimmed.contains(' ')) {
+                val cyrillicCount = letters.count { it in '\u0400'..'\u04FF' }
+                if (cyrillicCount >= 5) return true
+            }
+
+            // 3) Single-word ALL-CAPS SDH effect (preserves real acronyms like КПД, ОДЗ, ЭДС, ДНК)
+            val singleWordClean = trimmed.trim('.', '!', '?', ',', ':', ';', '"', '«', '»', '—', '-')
+            if (allLettersUpper && !singleWordClean.contains(' ') && singleWordClean in SDH_SINGLE_WORDS) {
+                return true
+            }
+
+            // 4) Known multi-word hallucination phrases
             val low = trimmed.lowercase()
             return HALLUCINATION_SUBSTRINGS.any { low.contains(it) }
         }

@@ -68,6 +68,8 @@ object MathCanvasRenderer {
         '∠', '△', '⊥', '∥', '∫', '∑', '∏'
     )
 
+    private val VECTOR_MATH_OPS = setOf('-', '−', '+', '=')
+
     private val UNICODE_SUP = mapOf(
         '⁰' to "0", '¹' to "1", '²' to "2", '³' to "3", '⁴' to "4",
         '⁵' to "5", '⁶' to "6", '⁷' to "7", '⁸' to "8", '⁹' to "9",
@@ -260,26 +262,36 @@ object MathCanvasRenderer {
             val descent = ceil(fm.descent).toInt().coerceAtLeast(2)
             var w = 0
             for (ch in text) {
-                w += if (ch in VECTOR_SYMBOLS) {
-                    (sz * 0.9f).roundToInt().coerceAtLeast(7)
-                } else {
-                    ceil(local.measureText(ch.toString())).toInt().coerceAtLeast(1)
+                w += when {
+                    ch in VECTOR_MATH_OPS -> if (sz <= 9f) 6 else 8
+                    ch in VECTOR_SYMBOLS -> (sz * 0.9f).roundToInt().coerceAtLeast(7)
+                    else -> ceil(local.measureText(ch.toString())).toInt().coerceAtLeast(1)
                 }
             }
             val h = (ascent + descent).coerceAtLeast(8)
+            val axisOffset = (ascent * 0.62f).roundToInt()
             return LayoutBox(w, h, ascent) { canvas, ox, oy, p ->
                 val lp = copyPaint(p, sz)
                 var cx = ox
                 val baseY = oy + ascent
+                val axisY = oy + axisOffset
                 for (ch in text) {
-                    if (ch in VECTOR_SYMBOLS) {
-                        val gw = (sz * 0.9f).roundToInt().coerceAtLeast(7)
-                        drawVectorSymbol(canvas, ch, cx, oy + 1, gw, (ascent).coerceAtLeast(7), lp)
-                        cx += gw
-                    } else {
-                        val s = ch.toString()
-                        canvas.drawText(s, cx.toFloat(), baseY.toFloat(), lp)
-                        cx += ceil(lp.measureText(s)).toInt().coerceAtLeast(1)
+                    when {
+                        ch in VECTOR_MATH_OPS -> {
+                            val adv = if (sz <= 9f) 6 else 8
+                            drawVectorMathOp(canvas, ch, cx, axisY, adv, sz)
+                            cx += adv
+                        }
+                        ch in VECTOR_SYMBOLS -> {
+                            val gw = (sz * 0.9f).roundToInt().coerceAtLeast(7)
+                            drawVectorSymbol(canvas, ch, cx, oy + 1, gw, ascent.coerceAtLeast(7), lp)
+                            cx += gw
+                        }
+                        else -> {
+                            val s = ch.toString()
+                            canvas.drawText(s, cx.toFloat(), baseY.toFloat(), lp)
+                            cx += ceil(lp.measureText(s)).toInt().coerceAtLeast(1)
+                        }
                     }
                 }
             }
@@ -309,17 +321,27 @@ object MathCanvasRenderer {
             val subSize = (fontSize * 0.88f).coerceAtLeast(10f)
             val nb = num.layout(paint, subSize)
             val db = den.layout(paint, subSize)
-            val w = max(nb.width, db.width) + 4
+            val padX = 2 // Always >= 2 black px gap on left & right of fraction bar (never glues to '-')
+            val w = max(nb.width, db.width) + 4 + padX * 2
             val gap = 2
             val h = nb.height + gap + 1 + gap + db.height
-            val base = nb.height + gap + (subSize * 0.25f).roundToInt()
+            // Align barY strictly with center of vector '-', '+', '=' in RowNode
+            val refAscent = ceil(-copyPaint(paint, fontSize).fontMetrics.ascent).toInt().coerceAtLeast(fontSize.roundToInt())
+            val axisAboveBase = (refAscent * 0.38f).roundToInt()
+            val base = (nb.height + gap) + axisAboveBase
             return LayoutBox(w, h, base) { canvas, ox, oy, p ->
                 val nx = ox + (w - nb.width) / 2
                 val dx = ox + (w - db.width) / 2
                 nb.draw(canvas, nx, oy, p)
                 val barY = oy + nb.height + gap
-                // Crisp 1px pure-white fraction bar (isAntiAlias = false so threshold 152 never erases it!)
-                canvas.drawLine(ox.toFloat(), barY.toFloat(), (ox + w - 1).toFloat(), barY.toFloat(), linePaint)
+                // Crisp 1px pure-white fraction bar inset by padX on both sides
+                canvas.drawLine(
+                    (ox + padX).toFloat(),
+                    barY.toFloat(),
+                    (ox + w - 1 - padX).toFloat(),
+                    barY.toFloat(),
+                    linePaint
+                )
                 db.draw(canvas, dx, barY + 1 + gap, p)
             }
         }
@@ -557,6 +579,31 @@ object MathCanvasRenderer {
             style = Paint.Style.STROKE
             strokeWidth = 1f
         }
+
+    private fun drawVectorMathOp(canvas: Canvas, op: Char, ox: Int, axisY: Int, advance: Int, sz: Float) {
+        val sp = linePaint
+        val barW = if (sz <= 9f) 4 else 5
+        val x0 = ox + (advance - barW) / 2
+        val x1 = x0 + barW - 1
+        when (op) {
+            '-', '−' -> {
+                canvas.drawLine(x0.toFloat(), axisY.toFloat(), x1.toFloat(), axisY.toFloat(), sp)
+            }
+            '+' -> {
+                val midX = x0 + barW / 2
+                val half = barW / 2
+                canvas.drawLine(x0.toFloat(), axisY.toFloat(), x1.toFloat(), axisY.toFloat(), sp)
+                canvas.drawLine(midX.toFloat(), (axisY - half).toFloat(), midX.toFloat(), (axisY + half).toFloat(), sp)
+            }
+            '=' -> {
+                // Two parallel 1px lines separated by a crisp 2px gap
+                val yTop = axisY - 1
+                val yBot = axisY + 2
+                canvas.drawLine(x0.toFloat(), yTop.toFloat(), x1.toFloat(), yTop.toFloat(), sp)
+                canvas.drawLine(x0.toFloat(), yBot.toFloat(), x1.toFloat(), yBot.toFloat(), sp)
+            }
+        }
+    }
 
     private fun drawVectorSymbol(canvas: Canvas, sym: Char, x: Int, y: Int, w: Int, h: Int, p: Paint) {
         val sp = linePaint

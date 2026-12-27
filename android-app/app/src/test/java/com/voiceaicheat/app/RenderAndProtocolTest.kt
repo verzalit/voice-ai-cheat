@@ -264,6 +264,17 @@ class RenderAndProtocolTest {
         assertTrue(GroqWhisperClient.isWhisperHallucination("Спасибо за просмотр"))
         assertTrue(GroqWhisperClient.isWhisperHallucination("..."))
         assertFalse(GroqWhisperClient.isWhisperHallucination("Штурм Зимнего дворца"))
+        // SDH sound-effect filters (Stage 2.2.8)
+        assertTrue(GroqWhisperClient.isWhisperHallucination("ТЕЛЕФОННЫЙ ЗВОНОК"))
+        assertTrue(GroqWhisperClient.isWhisperHallucination("[МУЗЫКА]"))
+        assertTrue(GroqWhisperClient.isWhisperHallucination("(смех)"))
+        assertTrue(GroqWhisperClient.isWhisperHallucination("СТУК В ДВЕРЬ"))
+        assertTrue(GroqWhisperClient.isWhisperHallucination("МУЗЫКА"))
+        // Real acronyms & physics/math questions must pass
+        assertFalse(GroqWhisperClient.isWhisperHallucination("КПД"))
+        assertFalse(GroqWhisperClient.isWhisperHallucination("ОДЗ"))
+        assertFalse(GroqWhisperClient.isWhisperHallucination("Скорость звука в воздухе"))
+        assertFalse(GroqWhisperClient.isWhisperHallucination("Найди x = -(b/a)"))
     }
 
     @Test

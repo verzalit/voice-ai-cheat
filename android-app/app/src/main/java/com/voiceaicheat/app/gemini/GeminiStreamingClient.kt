@@ -166,22 +166,28 @@ class GeminiStreamingClient {
             parts.put(JSONObject().put("text", questionText ?: ""))
         }
 
-        val genCfg = JSONObject()
-            .put("thinkingConfig", JSONObject().put("thinkingLevel", thinkingLevel.lowercase().let {
-                when (it) {
-                    "medium" -> "MEDIUM"
-                    "high" -> "HIGH"
-                    else -> "LOW"
-                }
-            }))
-
         val bodyJson = JSONObject()
             .put(
                 "system_instruction",
                 JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemBuilder.toString())))
             )
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
-            .put("generationConfig", genCfg)
+
+        // Pass thinkingConfig ONLY for gemini-4-* models (avoids HTTP 400 on fallback/flash-lite models)
+        if (model.startsWith("gemini-4-", ignoreCase = true)) {
+            val genCfg = JSONObject().put(
+                "thinkingConfig",
+                JSONObject().put(
+                    "thinkingLevel",
+                    when (thinkingLevel.lowercase()) {
+                        "medium" -> "MEDIUM"
+                        "high" -> "HIGH"
+                        else -> "LOW"
+                    }
+                )
+            )
+            bodyJson.put("generationConfig", genCfg)
+        }
 
         val url = "https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=$apiKey"
         val reqBuilder = Request.Builder()

@@ -86,16 +86,17 @@ AudioStreamer::~AudioStreamer() {
 bool AudioStreamer::initI2s() {
     i2s_chan_handle_t chan = nullptr;
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num = 8;
-    chan_cfg.dma_frame_num = 256;
+    chan_cfg.dma_desc_num = 16;
+    chan_cfg.dma_frame_num = 512;
 
     if (i2s_new_channel(&chan_cfg, nullptr, &chan) != ESP_OK) {
         return false;
     }
 
+    // Proven V1 STEREO Philips config — read non-zero left channel from each stereo pair
     i2s_std_config_t std_cfg = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(proto::AUDIO_SAMPLE_RATE),
-        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
             .mclk = I2S_GPIO_UNUSED,
             .bclk = static_cast<gpio_num_t>(I2S_SCK),
@@ -109,8 +110,7 @@ bool AudioStreamer::initI2s() {
             },
         },
     };
-    // INMP441 with L/R tied to GND outputs on Left channel
-    std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
+    std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_BOTH;
 
     if (i2s_channel_init_std_mode(chan, &std_cfg) != ESP_OK) {
         return false;
@@ -233,6 +233,7 @@ bool AudioStreamer::startRecording() {
     ringReset();
     adpcmStepIndex_ = 0;
     activeCodec_ = configuredCodec_;
+    activeTxMode_ = configuredTxMode_;
     sessionId_ = sessionId_ + 1;
     if (sessionId_ == 0) sessionId_ = 1;
 
@@ -241,6 +242,7 @@ bool AudioStreamer::startRecording() {
     droppedChunks_ = 0;
     lastDurationMs_ = 0;
     lastTxFailMs_ = 0;
+    lastTxOkMs_ = 0;
     recStartMs_ = millis();
     stopRequested_ = false;
     cancelRequested_ = false;
@@ -331,8 +333,11 @@ void AudioStreamer::drainRing(bool flushTail) {
     if (!transport_.isConnected()) return;
 
     const uint32_t now = millis();
-    // Brief backoff if BLE notify queue is temporarily congested
+    // Max 1 packet per call with >=10ms pacing to prevent TX mbuf overflow / SEQ drops
     if (lastTxFailMs_ != 0 && (now - lastTxFailMs_) < 12) {
+        return;
+    }
+    if (lastTxOkMs_ != 0 && (now - lastTxOkMs_) < kMinTxIntervalMs) {
         return;
     }
 
@@ -341,43 +346,37 @@ void AudioStreamer::drainRing(bool flushTail) {
         : proto::AUDIO_PCM_CHUNK_BYTES;
 
     uint8_t chunkBuf[proto::AUDIO_MAX_CHUNK_BYTES];
-    int budget = flushTail ? 6 : 4;
+    const size_t avail = ringAvailable();
+    if (avail == 0) return;
 
-    while (budget-- > 0) {
-        const size_t avail = ringAvailable();
-        if (avail == 0) break;
-
-        size_t toSend = 0;
-        if (activeCodec_ == proto::AUDIO_CODEC_IMA_ADPCM) {
-            // Each ADPCM block is self-framed inside the ring buffer
-            if (avail < targetChunk) break;
+    size_t toSend = 0;
+    if (activeCodec_ == proto::AUDIO_CODEC_IMA_ADPCM) {
+        if (avail < targetChunk) return;
+        toSend = targetChunk;
+    } else {
+        if (avail >= targetChunk) {
             toSend = targetChunk;
-        } else {
-            if (avail >= targetChunk) {
-                toSend = targetChunk;
-            } else if (flushTail) {
-                // Ensure even byte count for signed 16-bit PCM tail
-                toSend = avail & ~static_cast<size_t>(1);
-                if (toSend == 0) {
-                    ringAdvanceTail(avail);
-                    break;
-                }
-            } else {
-                break;
+        } else if (flushTail) {
+            toSend = avail & ~static_cast<size_t>(1);
+            if (toSend == 0) {
+                ringAdvanceTail(avail);
+                return;
             }
-        }
-
-        ringPeek(chunkBuf, toSend);
-        if (transport_.sendFrame(proto::PacketType::AUDIO_CHUNK, chunkBuf, static_cast<uint16_t>(toSend))) {
-            ringAdvanceTail(toSend);
-            chunksSent_ = chunksSent_ + 1;
-            bytesSent_ = bytesSent_ + toSend;
-            lastTxFailMs_ = 0;
         } else {
-            // Keep bytes safely in the 512 KB PSRAM ring buffer and retry next tick!
-            lastTxFailMs_ = now;
-            break;
+            return;
         }
+    }
+
+    ringPeek(chunkBuf, toSend);
+    if (transport_.sendFrame(proto::PacketType::AUDIO_CHUNK, chunkBuf, static_cast<uint16_t>(toSend))) {
+        ringAdvanceTail(toSend);
+        chunksSent_ = chunksSent_ + 1;
+        bytesSent_ = bytesSent_ + toSend;
+        lastTxFailMs_ = 0;
+        lastTxOkMs_ = now;
+    } else {
+        // Keep bytes safely in the 512 KB PSRAM ring buffer and retry next tick!
+        lastTxFailMs_ = now;
     }
 }
 
@@ -432,8 +431,8 @@ void AudioStreamer::poll() {
                       static_cast<unsigned long>(ringAvailable()));
     }
 
-    // Stream live while recording, or calmly drain the tail after stopping
-    if (recording_ || flushing_) {
+    // AFTER_STOP (default): keep BLE completely silent while recording for zero RF noise in mic!
+    if (flushing_ || (recording_ && activeTxMode_ == proto::AUDIO_TX_LIVE_STREAM)) {
         drainRing(flushing_);
     }
 
@@ -452,7 +451,7 @@ void AudioStreamer::captureTaskEntry(void* arg) {
 }
 
 void AudioStreamer::captureTaskLoop() {
-    static int32_t rawBuf[256];
+    static int32_t rawBuf[512]; // 256 stereo pairs (32-bit L/R)
     static int16_t pcmBlock[proto::AUDIO_BLOCK_SAMPLES];
     static uint8_t adpcmBuf[proto::AUDIO_CHUNK_PAYLOAD_SIZE];
     size_t adpcmPos = 0;
@@ -475,27 +474,36 @@ void AudioStreamer::captureTaskLoop() {
             continue;
         }
 
-        const size_t count = bytesRead / sizeof(int32_t);
+        const size_t words = bytesRead / sizeof(int32_t);
+        const size_t pairCount = words / 2;
+        if (pairCount == 0) continue;
+
         double sumSq = 0.0;
         const bool recNow = recording_ && !stopRequested_;
         captureActive_ = recNow;
 
         if (recNow && activeCodec_ == proto::AUDIO_CODEC_RAW_PCM_16) {
             int16_t outSamples[256];
-            for (size_t i = 0; i < count; ++i) {
-                const int16_t s16 = processSample(rawBuf[i]);
+            for (size_t i = 0; i < pairCount; ++i) {
+                const int32_t w0 = rawBuf[i * 2];
+                const int32_t w1 = rawBuf[i * 2 + 1];
+                const int32_t rawWord = (w0 != 0) ? w0 : w1;
+                const int16_t s16 = processSample(rawWord);
                 outSamples[i] = s16;
                 const double norm = static_cast<double>(s16) / 32768.0;
                 sumSq += norm * norm;
             }
-            const size_t bytes = count * sizeof(int16_t);
+            const size_t bytes = pairCount * sizeof(int16_t);
             if (ringWrite(reinterpret_cast<const uint8_t*>(outSamples), bytes) == 0) {
                 droppedChunks_ = droppedChunks_ + 1;
             }
             adpcmPos = 0;
         } else if (recNow) {
-            for (size_t i = 0; i < count; ++i) {
-                const int16_t s16 = processSample(rawBuf[i]);
+            for (size_t i = 0; i < pairCount; ++i) {
+                const int32_t w0 = rawBuf[i * 2];
+                const int32_t w1 = rawBuf[i * 2 + 1];
+                const int32_t rawWord = (w0 != 0) ? w0 : w1;
+                const int16_t s16 = processSample(rawWord);
                 const double norm = static_cast<double>(s16) / 32768.0;
                 sumSq += norm * norm;
 
@@ -510,8 +518,11 @@ void AudioStreamer::captureTaskLoop() {
             }
         } else {
             // Keep DC-blocker warm and live VU meter active while idle
-            for (size_t i = 0; i < count; ++i) {
-                const int16_t s16 = processSample(rawBuf[i]);
+            for (size_t i = 0; i < pairCount; ++i) {
+                const int32_t w0 = rawBuf[i * 2];
+                const int32_t w1 = rawBuf[i * 2 + 1];
+                const int32_t rawWord = (w0 != 0) ? w0 : w1;
+                const int16_t s16 = processSample(rawWord);
                 const double norm = static_cast<double>(s16) / 32768.0;
                 sumSq += norm * norm;
             }
@@ -519,6 +530,6 @@ void AudioStreamer::captureTaskLoop() {
             captureActive_ = false;
         }
 
-        currentRms_ = static_cast<float>(sqrt(sumSq / static_cast<double>(count))) * 1000.0f;
+        currentRms_ = static_cast<float>(sqrt(sumSq / static_cast<double>(pairCount))) * 1000.0f;
     }
 }

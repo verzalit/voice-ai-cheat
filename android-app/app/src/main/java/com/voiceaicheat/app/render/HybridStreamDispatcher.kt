@@ -47,7 +47,7 @@ class HybridStreamDispatcher(
             inLatexEnv = false
         }
         pendingTableRowX?.let { rx ->
-            onText(stripMarkdownAndDollars(rx) + "\n")
+            emitPlainText(stripMarkdownAndDollars(rx) + "\n")
             pendingTableRowX = null
         }
     }
@@ -82,9 +82,9 @@ class HybridStreamDispatcher(
             }
         }
 
-        // Check if we have enough bytes (~14-24) up to a word/punctuation boundary
+        // Check if we have enough bytes (~32-48) up to a word/punctuation boundary
         val byteLen = cur.toByteArray(Charsets.UTF_8).size
-        if (byteLen < 14) return
+        if (byteLen < 32) return
 
         // Find last safe word boundary (space or punctuation followed by space)
         val cutIdx = findWordBoundary(cur)
@@ -104,7 +104,7 @@ class HybridStreamDispatcher(
         lineStreamedAny = true
 
         if (pieceClean.isNotEmpty()) {
-            onText(pieceClean.replace("$$", "").replace("$", ""))
+            emitPlainText(pieceClean.replace("$$", "").replace("$", ""))
         }
     }
 
@@ -134,7 +134,7 @@ class HybridStreamDispatcher(
         // Already streamed part of this line optimistically — flush tail cleanly!
         if (wasStreamed && !wasSpecial) {
             val tail = stripMarkdownAndDollars(rawLine)
-            onText(if (tail.isNotEmpty()) "$tail\n" else "\n")
+            emitPlainText(if (tail.isNotEmpty()) "$tail\n" else "\n")
             return
         }
 
@@ -150,7 +150,7 @@ class HybridStreamDispatcher(
                     return
                 }
             }
-            onText(stripMarkdownAndDollars(rx) + "\n")
+            emitPlainText(stripMarkdownAndDollars(rx) + "\n")
         }
         if (isTableRow(trimmed, "x")) {
             pendingTableRowX = trimmed
@@ -182,18 +182,24 @@ class HybridStreamDispatcher(
         val cleanLine = stripMarkdown(trimmed)
         when (val classified = classifyLine(cleanLine)) {
             is LineAction.RenderMath -> {
-                if (wasStreamed) onText("\n")
+                if (wasStreamed) emitPlainText("\n")
                 emitFormulaBlock(classified.expression)
             }
-            is LineAction.PlainText -> onText(classified.cleanText + "\n")
+            is LineAction.PlainText -> emitPlainText(classified.cleanText + "\n")
         }
+    }
+
+    private fun emitPlainText(text: String) {
+        onText(normalizeOledText(text))
     }
 
     private fun emitFormulaBlock(latex: String) {
         val clean = stripMarkdown(latex).replace("$$", "").replace("$", "").trim()
-        val bmp = MathCanvasRenderer.renderFormula(clean)
-        val enc = BitmapXbmRleEncoder.encodeBitmap(bmp)
-        onBitmap(bmp, enc, clean)
+        val blocks = MathCanvasRenderer.renderFormulaBlocks(clean)
+        for (bmp in blocks) {
+            val enc = BitmapXbmRleEncoder.encodeBitmap(bmp)
+            onBitmap(bmp, enc, clean)
+        }
     }
 
     sealed class LineAction {
@@ -207,11 +213,30 @@ class HybridStreamDispatcher(
         private val LEADING_HASH_RE = Regex("""^#{1,6}\s+""")
         private val LEADING_STAR_BULLET_RE = Regex("""^\*\s+""")
 
+        private val UNSUPPORTED_OLED_SYMBOLS = setOf(
+            '≠', '≤', '≥', '∈', '∉', '≈', '≡', '∪', '∩', '⊂', '∅',
+            '→', '←', '↔', '⇒', '⇐', '⇔', '∠', '△', '⊥', '∥', '∫', '∑', '∏', '∞', '√'
+        )
+        private val ANY_BACKSLASH_CMD_RE = Regex("""\\[a-zA-Z]+""")
+
+        /**
+         * Normalizes typographic characters missing from u8g2_font_6x12_t_cyrillic
+         * so nothing renders as blank boxes on the SSD1306 OLED.
+         */
+        fun normalizeOledText(raw: String): String {
+            return raw
+                .replace('—', '-')
+                .replace('–', '-')
+                .replace('«', '"')
+                .replace('»', '"')
+                .replace('•', '-')
+        }
+
         fun hasSpecialTrigger(text: String): Boolean {
             // Strip Markdown "__" so bold/underline markers never falsely trigger subscript buffering
             val clean = text.replace("__", "")
             for (ch in clean) {
-                if (ch == '$' || ch == '\\' || ch == '^' || ch == '_' || ch == '|' || ch == '√') {
+                if (ch == '$' || ch == '\\' || ch == '^' || ch == '_' || ch == '|' || ch in UNSUPPORTED_OLED_SYMBOLS) {
                     return true
                 }
             }
@@ -258,10 +283,8 @@ class HybridStreamDispatcher(
         }
 
         fun looksLike2dFormula(line: String): Boolean {
-            if (line.contains("\\frac") || line.contains("\\sqrt") || line.contains('√') ||
-                line.contains("\\int") || line.contains("\\sum") || line.contains("\\prod") ||
-                line.contains("\\begin{")
-            ) return true
+            if (line.contains('\\') || ANY_BACKSLASH_CMD_RE.containsMatchIn(line)) return true
+            if (line.any { it in UNSUPPORTED_OLED_SYMBOLS }) return true
             if (line.startsWith("$$") && line.endsWith("$$")) return true
             if (line.contains("^{") || line.contains("_{")) return true
             if (Regex("""[a-zA-Zа-яА-Я0-9)][_^][a-zA-Z0-9{(]""").containsMatchIn(line)) return true

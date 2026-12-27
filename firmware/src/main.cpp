@@ -9,8 +9,9 @@
 #include "ui_oled.h"
 
 namespace {
-constexpr uint32_t OLED_REFRESH_MS    = 50;
-constexpr uint32_t OLED_MIN_FRAME_MS  = 40;
+constexpr uint32_t OLED_REFRESH_MS     = 50;
+constexpr uint32_t OLED_REC_REFRESH_MS = 200; // Reduce I2C 400kHz noise into INMP441 during recording
+constexpr uint32_t OLED_MIN_FRAME_MS   = 40;
 constexpr uint32_t TELEMETRY_MS       = 1000;
 constexpr uint32_t SERIAL_MS          = 1500;
 constexpr uint32_t WAITING_TIMEOUT_MS = 30000; // 30s safety timeout from LAST WAITING transition
@@ -122,7 +123,7 @@ void refreshContextLabel() {
 }
 
 void sendConfigState() {
-    uint8_t payload[11];
+    uint8_t payload[12];
     const size_t len = proto::encodeConfigState(deviceCfg, payload);
     transport.sendFrame(proto::PacketType::CONFIG_STATE, payload, static_cast<uint16_t>(len));
 }
@@ -284,6 +285,7 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
                     oled.setContrast(deviceCfg.oledContrast);
                     audio.setMicSensitivity(static_cast<proto::MicSensitivity>(deviceCfg.micSensitivity));
                     audio.setAudioCodec(deviceCfg.audioCodec);
+                    audio.setAudioTxMode(deviceCfg.audioTxMode);
                     oledDirty = true;
                     sendConfigState();
                 }
@@ -623,12 +625,13 @@ void setup() {
     const bool i2cOk = oled.begin(deviceCfg.oledContrast);
     audio.setMicSensitivity(static_cast<proto::MicSensitivity>(deviceCfg.micSensitivity));
     audio.setAudioCodec(deviceCfg.audioCodec);
+    audio.setAudioTxMode(deviceCfg.audioTxMode);
     const bool i2sOk = audio.begin();
 
     transport.onFrameReceived(handleIncomingFrame);
     const bool bleOk = transport.begin();
 
-    Serial.println("=== Voice AI Cheat: Stage 2.2.3 Firmware ===");
+    Serial.println("=== Voice AI Cheat: Stage 2.2.5 Firmware ===");
     Serial.printf("I2C:%s I2S:%s BLE:%s FEED:%s(%s) PSRAM_FREE:%luKB\n",
                   i2cOk ? "OK" : "ER",
                   i2sOk ? "OK" : "ER",
@@ -656,8 +659,11 @@ void loop() {
     }
     prevSubscribed = subNow;
 
-    // Safety timeout on WAITING so screen never spins forever
-    if (screenMode == UiScreenMode::WAITING && (now - waitingStartMs >= WAITING_TIMEOUT_MS)) {
+    // Safety timeout on WAITING — ALWAYS re-read fresh millis() to prevent uint32_t underflow!
+    const uint32_t waitCheckMs = millis();
+    if (screenMode == UiScreenMode::WAITING &&
+        waitCheckMs >= waitingStartMs &&
+        (waitCheckMs - waitingStartMs >= WAITING_TIMEOUT_MS)) {
         Serial.println("[UI] WAITING timeout (30s) -> isolated status notice");
         previewAccepted = false;
         feed.setStreaming(false);
@@ -694,10 +700,15 @@ void loop() {
         oledDirty = true;
     }
 
-    // OLED refresh (live redraw on dirty chunks throttled to >= 40ms to avoid I2C stall)
-    const uint32_t sinceLastOled = now - lastOledMs;
-    if ((oledDirty && sinceLastOled >= OLED_MIN_FRAME_MS) || (sinceLastOled >= OLED_REFRESH_MS)) {
-        lastOledMs = now;
+    // OLED refresh (200ms during RECORDING to suppress I2C noise; >=40ms live streaming otherwise)
+    const uint32_t oledNow = millis();
+    const uint32_t sinceLastOled = (oledNow >= lastOledMs) ? (oledNow - lastOledMs) : 0;
+    const uint32_t targetRefreshMs = (screenMode == UiScreenMode::RECORDING) ? OLED_REC_REFRESH_MS : OLED_REFRESH_MS;
+    const bool allowDirtyNow = (screenMode == UiScreenMode::RECORDING)
+        ? (sinceLastOled >= OLED_REC_REFRESH_MS)
+        : (oledDirty && sinceLastOled >= OLED_MIN_FRAME_MS);
+    if (allowDirtyNow || (sinceLastOled >= targetRefreshMs)) {
+        lastOledMs = oledNow;
         oledDirty = false;
 
         uint8_t mCount = 0;
@@ -716,7 +727,10 @@ void loop() {
         snap.voiceSubprompt = voiceSubpromptPending;
         snap.contextLabel = contextLabel;
         snap.waitingLabel = waitingLabel;
-        snap.waitingElapsedMs = (screenMode == UiScreenMode::WAITING) ? (now - waitingStartMs) : 0;
+        const uint32_t elNow = millis();
+        snap.waitingElapsedMs = (screenMode == UiScreenMode::WAITING && elNow >= waitingStartMs)
+            ? (elNow - waitingStartMs)
+            : 0;
         snap.previewText = previewBuf;
         snap.previewCountdownSec = previewCountdown;
         snap.recording = audio.isRecording();

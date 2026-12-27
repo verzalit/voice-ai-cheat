@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Unified binary protocol v0.5 (shared/protocol.md)
+// Unified binary protocol v0.6 (shared/protocol.md)
 // Frame layout (Little-Endian):
 //   [MAGIC: 2B = 0xAA 0x55][TYPE: 1B][SEQ: 2B LE][LEN: 2B LE][PAYLOAD: LEN B][CRC16-CCITT: 2B LE]
 
@@ -76,6 +76,9 @@ enum class MicSensitivity : uint8_t {
     NORMAL  = 1, // Higher noise floor (~220) for normal speech
 };
 
+constexpr uint8_t AUDIO_TX_AFTER_STOP  = 0; // Default: RF-silent capture into PSRAM, upload after stop
+constexpr uint8_t AUDIO_TX_LIVE_STREAM = 1; // Optional: stream during recording
+
 struct DeviceConfig {
     uint8_t recordMode = static_cast<uint8_t>(RecordMode::TOGGLE);
     uint16_t pressDebounceMs = 25;
@@ -85,6 +88,7 @@ struct DeviceConfig {
     uint8_t queryMode = static_cast<uint8_t>(QueryMode::TURBO);
     uint8_t micSensitivity = static_cast<uint8_t>(MicSensitivity::WHISPER);
     uint8_t audioCodec = AUDIO_CODEC_RAW_PCM_16; // Default: lossless 16-bit PCM
+    uint8_t audioTxMode = AUDIO_TX_AFTER_STOP;   // Default: RF-silent AFTER_STOP
 };
 
 struct ParsedFrame {
@@ -130,7 +134,7 @@ size_t encodeAudioStart(uint32_t sampleRate, uint8_t codec, uint16_t blockSample
                         uint32_t sessionId, uint8_t out[11]);
 size_t encodeAudioStop(uint32_t totalChunks, uint32_t totalBytes, uint32_t durationMs,
                        uint32_t droppedChunks, bool cancelled, uint32_t sessionId, uint8_t out[21]);
-size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[11]);
+size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[12]);
 bool decodeConfigSet(const uint8_t* payload, size_t len, DeviceConfig& outCfg);
 size_t encodeContextSelect(uint16_t subjectId, uint16_t subpromptId, uint8_t out[4]);
 size_t encodeSubpromptVoiceStart(uint16_t subjectId, uint8_t out[2]);

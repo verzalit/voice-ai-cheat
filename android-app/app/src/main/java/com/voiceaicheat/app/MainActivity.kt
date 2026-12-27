@@ -178,13 +178,14 @@ class MainActivity : ComponentActivity() {
                                 awaitingConfirm = awaitingConfirm,
                                 feedItems = feedItems,
                                 onConfirmPendingQuery = {
-                                    val wav = pendingPreviewWav
                                     val txt = pendingPreviewText
+                                    pendingPreviewSessionId = 0L
                                     pendingPreviewWav = null
                                     pendingPreviewText = null
                                     awaitingConfirm = false
                                     if (!txt.isNullOrBlank()) {
-                                        runStreamQuery(questionText = txt, wavBytes = wav)
+                                        // Send verified text only (same behavior as ESP32 OK button)
+                                        runStreamQuery(questionText = txt, wavBytes = null)
                                     }
                                 },
                                 onRequestPermissions = { requestRequiredPermissions() },
@@ -232,13 +233,29 @@ class MainActivity : ComponentActivity() {
                                 onSaveSettings = { updated ->
                                     appSettings = updated
                                     settingsStore.save(updated)
-                                    queryStatus = "Настройки сохранены"
+                                    // Auto-sync shared config fields to ESP32 whenever connected
+                                    val svc = bleServiceState.value
+                                    val st = svc?.uiState?.value
+                                    if (svc != null && st?.connectionState == com.voiceaicheat.app.ble.BleConnectionState.READY) {
+                                        svc.sendConfigSet(
+                                            st.config.copy(
+                                                queryMode = updated.queryMode,
+                                                micSensitivity = updated.micSensitivity,
+                                                audioCodec = updated.audioCodec,
+                                                audioTxMode = updated.audioTxMode
+                                            )
+                                        )
+                                        queryStatus = "Настройки сохранены и отправлены на плату"
+                                    } else {
+                                        queryStatus = "Настройки сохранены"
+                                    }
                                 },
                                 onApplyBoardConfig = { cfg ->
                                     appSettings = appSettings.copy(
                                         queryMode = cfg.queryMode,
                                         micSensitivity = cfg.micSensitivity,
-                                        audioCodec = cfg.audioCodec
+                                        audioCodec = cfg.audioCodec,
+                                        audioTxMode = cfg.audioTxMode
                                     )
                                     settingsStore.save(appSettings)
                                     bleServiceState.value?.sendConfigSet(cfg)
@@ -277,12 +294,14 @@ class MainActivity : ComponentActivity() {
                 val cfg = ev.config
                 if (appSettings.queryMode != cfg.queryMode ||
                     appSettings.micSensitivity != cfg.micSensitivity ||
-                    appSettings.audioCodec != cfg.audioCodec
+                    appSettings.audioCodec != cfg.audioCodec ||
+                    appSettings.audioTxMode != cfg.audioTxMode
                 ) {
                     appSettings = appSettings.copy(
                         queryMode = cfg.queryMode,
                         micSensitivity = cfg.micSensitivity,
-                        audioCodec = cfg.audioCodec
+                        audioCodec = cfg.audioCodec,
+                        audioTxMode = cfg.audioTxMode
                     )
                     settingsStore.save(appSettings)
                 }

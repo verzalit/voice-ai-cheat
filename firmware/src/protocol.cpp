@@ -61,7 +61,7 @@ size_t encodeAudioStop(uint32_t totalChunks, uint32_t totalBytes, uint32_t durat
     return 21;
 }
 
-size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[11]) {
+size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[12]) {
     out[0] = cfg.recordMode;
     writeU16LE(&out[1], cfg.pressDebounceMs);
     writeU16LE(&out[3], cfg.releaseDebounceMs);
@@ -70,7 +70,8 @@ size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[11]) {
     out[8] = cfg.queryMode;
     out[9] = cfg.micSensitivity;
     out[10] = cfg.audioCodec;
-    return 11;
+    out[11] = cfg.audioTxMode;
+    return 12;
 }
 
 bool decodeConfigSet(const uint8_t* payload, size_t len, DeviceConfig& outCfg) {
@@ -95,6 +96,11 @@ bool decodeConfigSet(const uint8_t* payload, size_t len, DeviceConfig& outCfg) {
         outCfg.audioCodec = (payload[10] == AUDIO_CODEC_IMA_ADPCM)
             ? AUDIO_CODEC_IMA_ADPCM
             : AUDIO_CODEC_RAW_PCM_16;
+    }
+    if (len >= 12) {
+        outCfg.audioTxMode = (payload[11] == AUDIO_TX_LIVE_STREAM)
+            ? AUDIO_TX_LIVE_STREAM
+            : AUDIO_TX_AFTER_STOP;
     }
     return true;
 }

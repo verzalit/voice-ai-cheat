@@ -81,7 +81,7 @@ bool BleTransport::begin() {
 
     NimBLEDevice::init(ble_cfg::DEVICE_NAME);
     NimBLEDevice::setMTU(ble_cfg::TARGET_MTU);
-    NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+    NimBLEDevice::setPower(ESP_PWR_LVL_P6); // Reduced from P9 to avoid 3V3 dip & TX mbuf saturation
 
     server_ = NimBLEDevice::createServer();
     gServerCb = new ServerCallbacks(this);

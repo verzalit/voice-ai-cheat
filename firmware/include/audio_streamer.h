@@ -35,6 +35,13 @@ public:
     }
     uint8_t getAudioCodec() const { return configuredCodec_; }
 
+    void setAudioTxMode(uint8_t mode) {
+        configuredTxMode_ = (mode == proto::AUDIO_TX_LIVE_STREAM)
+            ? proto::AUDIO_TX_LIVE_STREAM
+            : proto::AUDIO_TX_AFTER_STOP;
+    }
+    uint8_t getAudioTxMode() const { return configuredTxMode_; }
+
     // Live telemetry
     bool isI2sOk() const { return i2sOk_; }
     bool isUsingPsram() const { return usingPsram_; }
@@ -49,6 +56,7 @@ public:
 private:
     static constexpr size_t kPsramRingBytes   = 512U * 1024U; // 16.38s @ 16kHz 16-bit mono
     static constexpr size_t kFallbackSramBytes = 16U * 1024U; // Fallback if PSRAM missing
+    static constexpr uint32_t kMinTxIntervalMs = 10;          // 1 frame / >=10ms (no TX mbuf overflow)
     static constexpr float kDcBlockR          = 0.969f;       // ~80 Hz high-pass at 16 kHz
     static constexpr float kRawToPcmDiv       = 32.0f;        // Exact s24 >> 5 == rawWord >> 13 (2x louder than V1)
     static constexpr float kLimiterKnee       = 28000.0f;     // 100% linear inside [-28000, +28000]
@@ -88,10 +96,13 @@ private:
     volatile bool flushing_ = false;
     uint32_t flushStartMs_ = 0;
     uint32_t lastTxFailMs_ = 0;
+    uint32_t lastTxOkMs_ = 0;
 
     uint32_t sessionId_ = 0;
     volatile uint8_t configuredCodec_ = proto::AUDIO_CODEC_RAW_PCM_16;
     uint8_t activeCodec_ = proto::AUDIO_CODEC_RAW_PCM_16;
+    volatile uint8_t configuredTxMode_ = proto::AUDIO_TX_AFTER_STOP;
+    uint8_t activeTxMode_ = proto::AUDIO_TX_AFTER_STOP;
 
     void* rxChan_ = nullptr; // i2s_chan_handle_t
     TaskHandle_t captureTask_ = nullptr;

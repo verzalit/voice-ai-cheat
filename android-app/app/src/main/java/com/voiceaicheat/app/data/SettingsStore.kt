@@ -18,6 +18,7 @@ data class AppSettings(
     val queryMode: Int = ProtocolCodec.QUERY_MODE_TURBO,
     val micSensitivity: Int = ProtocolCodec.MIC_SENS_WHISPER,
     val audioCodec: Int = ProtocolCodec.AUDIO_CODEC_RAW_PCM_16,
+    val audioTxMode: Int = ProtocolCodec.AUDIO_TX_AFTER_STOP,
     val activeSubjectId: Int = 1,
     val activeSubpromptId: Int = ProtocolCodec.ID_NONE
 )
@@ -60,6 +61,7 @@ class SettingsStore(context: Context) {
             queryMode = prefs.getInt(KEY_QUERY_MODE, ProtocolCodec.QUERY_MODE_TURBO),
             micSensitivity = prefs.getInt(KEY_MIC_SENS, ProtocolCodec.MIC_SENS_WHISPER),
             audioCodec = prefs.getInt(KEY_AUDIO_CODEC, ProtocolCodec.AUDIO_CODEC_RAW_PCM_16),
+            audioTxMode = prefs.getInt(KEY_AUDIO_TX_MODE, ProtocolCodec.AUDIO_TX_AFTER_STOP),
             activeSubjectId = prefs.getInt(KEY_ACTIVE_SUBJECT, 1),
             activeSubpromptId = prefs.getInt(KEY_ACTIVE_SUBPROMPT, ProtocolCodec.ID_NONE)
         )
@@ -78,6 +80,7 @@ class SettingsStore(context: Context) {
             .putInt(KEY_QUERY_MODE, settings.queryMode)
             .putInt(KEY_MIC_SENS, settings.micSensitivity)
             .putInt(KEY_AUDIO_CODEC, settings.audioCodec)
+            .putInt(KEY_AUDIO_TX_MODE, settings.audioTxMode)
             .putInt(KEY_ACTIVE_SUBJECT, settings.activeSubjectId)
             .putInt(KEY_ACTIVE_SUBPROMPT, settings.activeSubpromptId)
             .apply()
@@ -95,6 +98,7 @@ class SettingsStore(context: Context) {
         private const val KEY_QUERY_MODE = "query_mode"
         private const val KEY_MIC_SENS = "mic_sensitivity"
         private const val KEY_AUDIO_CODEC = "audio_codec"
+        private const val KEY_AUDIO_TX_MODE = "audio_tx_mode"
         private const val KEY_ACTIVE_SUBJECT = "active_subject_id"
         private const val KEY_ACTIVE_SUBPROMPT = "active_subprompt_id"
 

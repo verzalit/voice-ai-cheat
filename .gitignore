@@ -33,3 +33,7 @@ Thumbs.db
 *.swp
 *.swo
 *~
+
+# Temporary reports & dumps
+last_changes.txt
+*_dump.txt

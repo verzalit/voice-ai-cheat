@@ -45,7 +45,7 @@ private:
         uint8_t payload[proto::MAX_PAYLOAD_SIZE];
     };
 
-    static constexpr uint8_t kRxQueueDepth = 8;
+    static constexpr uint8_t kRxQueueDepth = 64; // ~96 KB in PSRAM prevents drops during OLED I2C redraw
 
     NimBLEServer* server_ = nullptr;
     NimBLECharacteristic* txChar_ = nullptr;

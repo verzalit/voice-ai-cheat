@@ -34,8 +34,18 @@ object MathCanvasRenderer {
         "\\leftrightarrow" to "↔", "\\Rightarrow" to "⇒", "\\Leftarrow" to "⇐",
         "\\Leftrightarrow" to "⇔", "\\angle" to "∠", "\\triangle" to "△",
         "\\perp" to "⊥", "\\parallel" to "∥", "\\int" to "∫", "\\sum" to "∑",
-        "\\prod" to "∏", "\\degree" to "°", "\\circ" to "°", "\\left" to "", "\\right" to ""
+        "\\prod" to "∏", "\\degree" to "°", "\\circ" to "°", "\\left" to "", "\\right" to "",
+        // Fractions & standard math functions (Stage 2.2.5)
+        "\\dfrac" to "\\frac", "\\tfrac" to "\\frac",
+        "\\log" to "log", "\\ln" to "ln", "\\lg" to "lg",
+        "\\sin" to "sin", "\\cos" to "cos", "\\tan" to "tan", "\\tg" to "tg",
+        "\\cot" to "cot", "\\ctg" to "ctg",
+        "\\arcsin" to "arcsin", "\\arccos" to "arccos", "\\arctan" to "arctan",
+        "\\lim" to "lim", "\\max" to "max", "\\min" to "min",
+        "\\exp" to "exp", "\\mod" to "mod"
     )
+
+    private val LATEX_CMD_RE = Regex("""\\[a-zA-Z]+""")
 
     private val VECTOR_SYMBOLS = setOf(
         '∈', '∉', '∪', '∩', '⊂', '∅', '→', '←', '↔', '⇒', '⇔',
@@ -121,11 +131,79 @@ object MathCanvasRenderer {
         }
         s = sb.toString()
 
-        // Replace named Greek & operator commands (longest first)
-        for ((k, v) in GREEK_AND_OPS.entries.sortedByDescending { it.key.length }) {
-            s = s.replace(k, v)
+        // Replace ONLY whole LaTeX commands (never corrupt prefixes like \in in \infty or \tan in \tanh)
+        s = LATEX_CMD_RE.replace(s) { m ->
+            GREEK_AND_OPS[m.value] ?: m.value
         }
         return s.trim()
+    }
+
+    /**
+     * Splits a preprocessed LaTeX expression at top-level (brace depth == 0)
+     * break characters ('=', '+', '-', ',', ';', ' ') so long formulas wrap cleanly
+     * and never clip off the right edge of the 128px OLED.
+     */
+    fun wrapFormulaLines(
+        rawLatex: String,
+        maxWidthPx: Int = 122,
+        approxCharWidthPx: Float = 5.6f
+    ): List<String> {
+        val processed = preprocessLatex(rawLatex)
+        if (processed.contains("\\begin{")) return listOf(processed)
+        val estWidth = estimateLatexVisualWidth(processed, approxCharWidthPx)
+        if (estWidth <= maxWidthPx) return listOf(processed)
+
+        // Tokenize at top-level break points outside {...}
+        val tokens = ArrayList<String>()
+        val cur = StringBuilder()
+        var depth = 0
+        var i = 0
+        while (i < processed.length) {
+            val c = processed[i]
+            if (c == '{') depth++
+            else if (c == '}' && depth > 0) depth--
+            cur.append(c)
+            if (depth == 0 && (c == '=' || c == '+' || c == '-' || c == ',' || c == ';' || c == ' ')) {
+                // Keep operator together with preceding space if followed by space
+                tokens.add(cur.toString())
+                cur.clear()
+            }
+            i++
+        }
+        if (cur.isNotEmpty()) tokens.add(cur.toString())
+        if (tokens.size <= 1) return listOf(processed)
+
+        val lines = ArrayList<String>()
+        val line = StringBuilder()
+        for (tok in tokens) {
+            val candidate = line.toString() + tok
+            if (line.isNotEmpty() && estimateLatexVisualWidth(candidate.trim(), approxCharWidthPx) > maxWidthPx) {
+                val flushed = line.toString().trim()
+                if (flushed.isNotEmpty()) lines.add(flushed)
+                line.clear()
+                line.append(tok.trimStart())
+            } else {
+                line.append(tok)
+            }
+        }
+        val tail = line.toString().trim()
+        if (tail.isNotEmpty()) lines.add(tail)
+        return lines.ifEmpty { listOf(processed) }
+    }
+
+    private fun estimateLatexVisualWidth(expr: String, charW: Float): Float {
+        var visible = 0f
+        var i = 0
+        while (i < expr.length) {
+            when {
+                expr.startsWith("\\frac", i) -> i += 5
+                expr.startsWith("\\sqrt", i) -> { visible += 1.2f; i += 5 }
+                expr[i] == '{' || expr[i] == '}' -> i++
+                expr[i] == '_' || expr[i] == '^' -> i++
+                else -> { visible += 1f; i++ }
+            }
+        }
+        return visible * charW
     }
 
     // 2D AST nodes
@@ -527,33 +605,83 @@ object MathCanvasRenderer {
     }
 
     /**
-     * Render LaTeX formula into a crisp ARGB_8888 Bitmap (width <= 124, height <= 62).
-     * Automatically scales font from 11px -> 9px to avoid overflowing 124px.
+     * Render LaTeX formula into 1 or more crisp ARGB_8888 Bitmaps (each width <= 124, height <= 62).
+     * Automatically scales 11 -> 10 -> 9 px, and wraps long formulas at top-level operators
+     * (=, +, -, ,, ;, space) so the right side is NEVER clipped!
      */
-    fun renderFormula(rawLatex: String, maxWidth: Int = 124, maxHeight: Int = 62): Bitmap {
+    fun renderFormulaBlocks(rawLatex: String, maxWidth: Int = 124, maxHeight: Int = 62): List<Bitmap> {
         val processed = preprocessLatex(rawLatex)
-        val node = LatexParser(processed).parseAll()
         val basePaint = Paint().apply {
             color = Color.WHITE
             typeface = RenderFonts.dejavu
-            isAntiAlias = true // Smooth DejaVuSans -> crisp 1-bit threshold in BitmapXbmRleEncoder
+            isAntiAlias = true
             isFilterBitmap = false
             strokeWidth = 1f
         }
 
-        var chosen = node.layout(basePaint, 11f)
+        // First try single-line layout at 11 -> 10 -> 9 px
+        val singleNode = LatexParser(processed).parseAll()
+        var chosenSingle: LayoutBox? = null
+        var chosenSize = 9f
         for (sz in listOf(11f, 10f, 9f)) {
-            val box = node.layout(basePaint, sz)
-            chosen = box
-            if (box.width <= maxWidth - 2 && box.height <= maxHeight - 2) break
+            val box = singleNode.layout(basePaint, sz)
+            if (box.width <= maxWidth - 2 && box.height <= maxHeight - 2) {
+                chosenSingle = box
+                chosenSize = sz
+                break
+            }
+        }
+        if (chosenSingle != null) {
+            return listOf(drawBoxToCroppedBitmap(chosenSingle, basePaint, maxWidth, maxHeight))
         }
 
-        val w = (chosen.width + 4).coerceIn(1, maxWidth)
-        val h = (chosen.height + 4).coerceIn(1, maxHeight)
+        // Too wide for 122px even at 9px -> wrap into multiple visual rows!
+        val wrappedLines = wrapFormulaLines(rawLatex, maxWidthPx = maxWidth - 2, approxCharWidthPx = 5.2f)
+        val rowBoxes = wrappedLines.map { LatexParser(it).parseAll().layout(basePaint, chosenSize) }
+        val rowGap = 2
+        val blocks = ArrayList<Bitmap>()
+        var idx = 0
+        while (idx < rowBoxes.size) {
+            val page = ArrayList<LayoutBox>()
+            var pageH = 0
+            var pageW = 0
+            while (idx < rowBoxes.size) {
+                val b = rowBoxes[idx]
+                val addH = if (page.isEmpty()) b.height else (rowGap + b.height)
+                if (page.isNotEmpty() && pageH + addH > maxHeight - 4) break
+                page.add(b)
+                pageH += addH
+                pageW = max(pageW, b.width)
+                idx++
+            }
+            val w = (pageW + 4).coerceIn(1, maxWidth)
+            val h = (pageH + 4).coerceIn(1, maxHeight)
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            canvas.drawColor(Color.BLACK)
+            var cy = 2
+            for (b in page) {
+                b.draw(canvas, 2, cy, basePaint)
+                cy += b.height + rowGap
+            }
+            blocks.add(BitmapXbmRleEncoder.cropBlackMargins(bmp, luminanceThreshold = 108, pad = 1))
+        }
+        return blocks.ifEmpty {
+            listOf(drawBoxToCroppedBitmap(singleNode.layout(basePaint, 9f), basePaint, maxWidth, maxHeight))
+        }
+    }
+
+    private fun drawBoxToCroppedBitmap(box: LayoutBox, paint: Paint, maxWidth: Int, maxHeight: Int): Bitmap {
+        val w = (box.width + 4).coerceIn(1, maxWidth)
+        val h = (box.height + 4).coerceIn(1, maxHeight)
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         canvas.drawColor(Color.BLACK)
-        chosen.draw(canvas, 2, 2, basePaint)
+        box.draw(canvas, 2, 2, paint)
         return BitmapXbmRleEncoder.cropBlackMargins(bmp, luminanceThreshold = 108, pad = 1)
+    }
+
+    fun renderFormula(rawLatex: String, maxWidth: Int = 124, maxHeight: Int = 62): Bitmap {
+        return renderFormulaBlocks(rawLatex, maxWidth, maxHeight).first()
     }
 }

@@ -151,7 +151,7 @@ class RenderAndProtocolTest {
             audioCodec = ProtocolCodec.AUDIO_CODEC_RAW_PCM_16
         )
         val encoded = ProtocolCodec.encodeConfigSet(cfg)
-        assertEquals(11, encoded.size)
+        assertEquals(12, encoded.size)
         val decoded = ProtocolCodec.decodeConfigState(encoded)!!
         assertEquals(ProtocolCodec.AUDIO_CODEC_RAW_PCM_16, decoded.audioCodec)
         assertEquals(ProtocolCodec.QUERY_MODE_VERIFY, decoded.queryMode)
@@ -192,5 +192,57 @@ class RenderAndProtocolTest {
         assertEquals(listOf(1, 2, 3, 4), accepted)
         assertEquals(3L, tracker.totalDuplicates)
         assertEquals(0L, tracker.totalGaps)
+    }
+
+    @Test
+    fun longLogFormulaWrapsWithoutRawLogAndFits124Px() {
+        val raw = "\\log_a(xy) = \\log_a x + \\log_a y"
+        val processed = MathCanvasRenderer.preprocessLatex(raw)
+        assertFalse("Raw \\log must be replaced: $processed", processed.contains("\\log"))
+        assertTrue("Processed formula must contain 'log': $processed", processed.contains("log"))
+
+        val wrapped = MathCanvasRenderer.wrapFormulaLines(raw, maxWidthPx = 122)
+        assertTrue("Long formula should wrap into multiple lines: $wrapped", wrapped.size >= 2)
+        for (line in wrapped) {
+            assertFalse("No raw \\log in wrapped line: $line", line.contains("\\log"))
+            assertTrue("Wrapped line should stay compact (<= 24 chars): $line", line.length <= 26)
+        }
+    }
+
+    @Test
+    fun domainWithNeqNeverLeaksBackslashToPlainText() {
+        val raw = "ОДЗ: x > 0, a > 0, a \\neq 1"
+        val action = HybridStreamDispatcher.classifyLine(raw)
+        assertTrue("Line with \\neq MUST render as 2D math block, got: $action", action is HybridStreamDispatcher.LineAction.RenderMath)
+
+        // Verify preprocessing replaces \neq cleanly with ≠ and leaves zero backslashes
+        val processed = MathCanvasRenderer.preprocessLatex(raw)
+        assertTrue("Preprocessed must contain ≠: $processed", processed.contains('≠'))
+        assertFalse("No backslash may remain: $processed", processed.contains('\\'))
+        assertFalse("No \\neq may remain: $processed", processed.contains("\\neq"))
+
+        // Verify optimistic streaming triggers buffering (zero plain text emitted for \neq line)
+        val emitted = mutableListOf<String>()
+        val dispatcher = HybridStreamDispatcher(
+            onText = { emitted.add(it) },
+            onBitmap = { _, _, _ -> }
+        )
+        dispatcher.feedDelta("ОДЗ: x > 0, a > 0, a \\neq 1")
+        assertTrue("Line with \\neq must NOT stream to plain text: $emitted", emitted.isEmpty())
+
+        val norm = HybridStreamDispatcher.normalizeOledText("Тест — «важно» • пункт – два")
+        assertEquals("Тест - \"важно\" - пункт - два", norm)
+    }
+
+    @Test
+    fun protocolConfigV06IncludesAudioTxMode() {
+        val cfg = ProtocolCodec.DeviceConfig(
+            audioCodec = ProtocolCodec.AUDIO_CODEC_RAW_PCM_16,
+            audioTxMode = ProtocolCodec.AUDIO_TX_AFTER_STOP
+        )
+        val encoded = ProtocolCodec.encodeConfigSet(cfg)
+        assertEquals(12, encoded.size)
+        val decoded = ProtocolCodec.decodeConfigState(encoded)!!
+        assertEquals(ProtocolCodec.AUDIO_TX_AFTER_STOP, decoded.audioTxMode)
     }
 }

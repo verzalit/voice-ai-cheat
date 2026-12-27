@@ -54,6 +54,9 @@ object ProtocolCodec {
     const val AUDIO_CODEC_RAW_PCM_16: Int = 0
     const val AUDIO_CODEC_IMA_ADPCM: Int = 1
 
+    const val AUDIO_TX_AFTER_STOP: Int = 0
+    const val AUDIO_TX_LIVE_STREAM: Int = 1
+
     data class Frame(val type: Byte, val seq: Int, val payload: ByteArray)
 
     data class AudioStartPayload(
@@ -80,7 +83,8 @@ object ProtocolCodec {
         val oledContrast: Int = 180,
         val queryMode: Int = QUERY_MODE_TURBO,
         val micSensitivity: Int = MIC_SENS_WHISPER,
-        val audioCodec: Int = AUDIO_CODEC_RAW_PCM_16
+        val audioCodec: Int = AUDIO_CODEC_RAW_PCM_16,
+        val audioTxMode: Int = AUDIO_TX_AFTER_STOP
     )
 
     data class ContextSelectPayload(val subjectId: Int, val subpromptId: Int)
@@ -124,7 +128,7 @@ object ProtocolCodec {
     }
 
     fun encodeConfigSet(cfg: DeviceConfig): ByteArray {
-        val buf = ByteBuffer.allocate(11).order(ByteOrder.LITTLE_ENDIAN)
+        val buf = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
         buf.put(cfg.recordMode.toByte())
         buf.putShort(cfg.pressDebounceMs.toShort())
         buf.putShort(cfg.releaseDebounceMs.toShort())
@@ -133,6 +137,7 @@ object ProtocolCodec {
         buf.put(cfg.queryMode.toByte())
         buf.put(cfg.micSensitivity.toByte())
         buf.put(cfg.audioCodec.toByte())
+        buf.put(cfg.audioTxMode.toByte())
         return buf.array()
     }
 
@@ -279,7 +284,8 @@ object ProtocolCodec {
         val queryMode = if (payload.size >= 9) (buf.get().toInt() and 0xFF) else QUERY_MODE_TURBO
         val micSens = if (payload.size >= 10) (buf.get().toInt() and 0xFF) else MIC_SENS_WHISPER
         val audioCodec = if (payload.size >= 11) (buf.get().toInt() and 0xFF) else AUDIO_CODEC_RAW_PCM_16
-        return DeviceConfig(mode, press, release, longMs, contrast, queryMode, micSens, audioCodec)
+        val audioTxMode = if (payload.size >= 12) (buf.get().toInt() and 0xFF) else AUDIO_TX_AFTER_STOP
+        return DeviceConfig(mode, press, release, longMs, contrast, queryMode, micSens, audioCodec, audioTxMode)
     }
 
     fun decodeContextSelect(payload: ByteArray): ContextSelectPayload? {

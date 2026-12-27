@@ -437,7 +437,13 @@ class BleForegroundService : Service() {
     }
 
     fun sendStreamTextChunk(answerId: Long, text: String) {
-        val bytes = text.toByteArray(Charsets.UTF_8)
+        val safeText = text
+            .replace('—', '-')
+            .replace('–', '-')
+            .replace('«', '"')
+            .replace('»', '"')
+            .replace('•', '-')
+        val bytes = safeText.toByteArray(Charsets.UTF_8)
         val maxData = ProtocolCodec.MAX_PAYLOAD_SIZE - 4
         var offset = 0
         while (offset < bytes.size) {
@@ -447,10 +453,11 @@ class BleForegroundService : Service() {
                 end--
             }
             val slice = bytes.copyOfRange(offset, end)
+            // Reliable WRITE_TYPE_DEFAULT (with ACK) so zero text chunks are ever lost!
             enqueueFrame(
                 ProtocolCodec.TYPE_STREAM_TEXT_CHUNK,
                 ProtocolCodec.encodeStreamTextChunk(answerId, slice),
-                preferNoResponse = true
+                preferNoResponse = false
             )
             offset = end
         }
@@ -464,7 +471,8 @@ class BleForegroundService : Service() {
         rleBytes: ByteArray
     ) {
         val payload = ProtocolCodec.encodeStreamBitmapRle(answerId, blockIdx, width, height, rleBytes)
-        enqueueFrame(ProtocolCodec.TYPE_STREAM_BITMAP_RLE, payload, preferNoResponse = true)
+        // Reliable WRITE_TYPE_DEFAULT (with ACK) so zero bitmap blocks are ever lost!
+        enqueueFrame(ProtocolCodec.TYPE_STREAM_BITMAP_RLE, payload, preferNoResponse = false)
     }
 
     fun sendStreamEnd(answerId: Long, ok: Boolean) {

@@ -62,6 +62,7 @@ fun SettingsScreen(
     var recordMode by remember { mutableIntStateOf(bleState.config.recordMode) }
     var micSensitivity by remember { mutableIntStateOf(settings.micSensitivity) }
     var audioCodec by remember { mutableIntStateOf(settings.audioCodec) }
+    var audioTxMode by remember { mutableIntStateOf(settings.audioTxMode) }
     var releaseDebounce by remember { mutableFloatStateOf(bleState.config.releaseDebounceMs.toFloat().coerceIn(40f, 200f)) }
     var contrast by remember { mutableFloatStateOf(bleState.config.oledContrast.toFloat().coerceIn(10f, 255f)) }
 
@@ -70,6 +71,7 @@ fun SettingsScreen(
             recordMode = bleState.config.recordMode
             micSensitivity = bleState.config.micSensitivity
             audioCodec = bleState.config.audioCodec
+            audioTxMode = bleState.config.audioTxMode
             releaseDebounce = bleState.config.releaseDebounceMs.toFloat().coerceIn(40f, 200f)
             contrast = bleState.config.oledContrast.toFloat().coerceIn(10f, 255f)
             queryMode = bleState.config.queryMode
@@ -219,7 +221,8 @@ fun SettingsScreen(
                             thinkingLevel = thinkingLevel,
                             queryMode = queryMode,
                             micSensitivity = micSensitivity,
-                            audioCodec = audioCodec
+                            audioCodec = audioCodec,
+                            audioTxMode = audioTxMode
                         )
                     )
                 }
@@ -265,7 +268,8 @@ fun SettingsScreen(
                                 thinkingLevel = thinkingLevel,
                                 queryMode = queryMode,
                                 micSensitivity = micSensitivity,
-                                audioCodec = audioCodec
+                                audioCodec = audioCodec,
+                                audioTxMode = audioTxMode
                             )
                         )
                     }
@@ -332,6 +336,25 @@ fun SettingsScreen(
                 )
             }
             Spacer(Modifier.height(10.dp))
+            Text("Передача аудио", color = GlassColors.TextSecondary, fontSize = 12.sp)
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GlassChip(
+                    label = "После записи",
+                    selected = audioTxMode == ProtocolCodec.AUDIO_TX_AFTER_STOP,
+                    accent = GlassColors.Emerald,
+                    onClick = { audioTxMode = ProtocolCodec.AUDIO_TX_AFTER_STOP },
+                    modifier = Modifier.weight(1f)
+                )
+                GlassChip(
+                    label = "Живой стрим",
+                    selected = audioTxMode == ProtocolCodec.AUDIO_TX_LIVE_STREAM,
+                    accent = GlassColors.Emerald,
+                    onClick = { audioTxMode = ProtocolCodec.AUDIO_TX_LIVE_STREAM },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(Modifier.height(10.dp))
             Text("releaseDebounceMs: ${releaseDebounce.roundToInt()} мс", color = GlassColors.TextSecondary, fontSize = 12.sp)
             Slider(
                 value = releaseDebounce,
@@ -359,7 +382,8 @@ fun SettingsScreen(
                         oledContrast = contrast.roundToInt(),
                         queryMode = queryMode,
                         micSensitivity = micSensitivity,
-                        audioCodec = audioCodec
+                        audioCodec = audioCodec,
+                        audioTxMode = audioTxMode
                     )
                     onApplyBoardConfig(cfg)
                 }

@@ -242,7 +242,8 @@ class MainActivity : ComponentActivity() {
                                                 queryMode = updated.queryMode,
                                                 micSensitivity = updated.micSensitivity,
                                                 audioCodec = updated.audioCodec,
-                                                audioTxMode = updated.audioTxMode
+                                                audioTxMode = updated.audioTxMode,
+                                                scrollLines = updated.scrollLines
                                             )
                                         )
                                         queryStatus = "Настройки сохранены и отправлены на плату"
@@ -255,7 +256,8 @@ class MainActivity : ComponentActivity() {
                                         queryMode = cfg.queryMode,
                                         micSensitivity = cfg.micSensitivity,
                                         audioCodec = cfg.audioCodec,
-                                        audioTxMode = cfg.audioTxMode
+                                        audioTxMode = cfg.audioTxMode,
+                                        scrollLines = cfg.scrollLines
                                     )
                                     settingsStore.save(appSettings)
                                     bleServiceState.value?.sendConfigSet(cfg)
@@ -295,13 +297,15 @@ class MainActivity : ComponentActivity() {
                 if (appSettings.queryMode != cfg.queryMode ||
                     appSettings.micSensitivity != cfg.micSensitivity ||
                     appSettings.audioCodec != cfg.audioCodec ||
-                    appSettings.audioTxMode != cfg.audioTxMode
+                    appSettings.audioTxMode != cfg.audioTxMode ||
+                    appSettings.scrollLines != cfg.scrollLines
                 ) {
                     appSettings = appSettings.copy(
                         queryMode = cfg.queryMode,
                         micSensitivity = cfg.micSensitivity,
                         audioCodec = cfg.audioCodec,
-                        audioTxMode = cfg.audioTxMode
+                        audioTxMode = cfg.audioTxMode,
+                        scrollLines = cfg.scrollLines
                     )
                     settingsStore.save(appSettings)
                 }

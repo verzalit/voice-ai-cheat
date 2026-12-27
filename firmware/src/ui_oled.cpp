@@ -126,51 +126,25 @@ void UiOled::renderIdle(const UiSnapshot& snap) {
 }
 
 void UiOled::renderRecording(const UiSnapshot& snap) {
-    // Thin context bar at top
+    // 100% STATIC screen drawn ONCE on entering RECORDING (zero I2C traffic during capture!)
     u8g2.setFont(u8g2_font_5x8_t_cyrillic);
     if (snap.voiceSubprompt) {
-        u8g2.drawUTF8(2, 8, "+ ПОДПРОМПТ ГОЛОСОМ");
+        u8g2.drawUTF8(2, 10, "+ ПОДПРОМПТ ГОЛОСОМ");
     } else if (snap.contextLabel != nullptr && snap.contextLabel[0] != '\0') {
-        u8g2.drawUTF8(2, 8, snap.contextLabel);
+        u8g2.drawUTF8(2, 10, snap.contextLabel);
     } else {
-        u8g2.drawUTF8(2, 8, "ЗАПИСЬ ВОПРОСА");
+        u8g2.drawUTF8(2, 10, "ГОЛОСОВОЙ ЗАПРОС");
     }
+    u8g2.drawHLine(0, 14, 128);
 
-    // Big timer
-    const uint32_t tenths = snap.recDurationMs / 100;
-    char timerStr[20];
-    snprintf(timerStr, sizeof(timerStr), "REC %02lu.%lus",
-             static_cast<unsigned long>(tenths / 10),
-             static_cast<unsigned long>(tenths % 10));
-    u8g2.setFont(u8g2_font_9x18B_tr);
-    const int tw = u8g2.getStrWidth(timerStr);
-    u8g2.drawStr((128 - tw) / 2, 27, timerStr);
+    u8g2.setFont(u8g2_font_6x13B_t_cyrillic);
+    const char* title = "ЗАПИСЬ...";
+    const int tw = u8g2.getUTF8Width(title);
+    u8g2.drawUTF8((128 - tw) / 2, 36, title);
 
-    // Full-width VU level bar
-    const int bx = 2, by = 33, bw = 124, bh = 11;
-    u8g2.drawFrame(bx, by, bw, bh);
-    const int fill = static_cast<int>(constrain(snap.micRms * 0.45f, 0.0f, static_cast<float>(bw - 2)));
-    if (fill > 0) {
-        u8g2.drawBox(bx + 1, by + 1, fill, bh - 2);
-    }
-
-    u8g2.setFont(u8g2_font_6x12_t_cyrillic);
-    char infoStr[32];
-    if (snap.droppedChunks > 0) {
-        snprintf(infoStr, sizeof(infoStr), "CHK:%lu DRP:%lu",
-                 static_cast<unsigned long>(snap.chunksSent),
-                 static_cast<unsigned long>(snap.droppedChunks));
-    } else {
-        snprintf(infoStr, sizeof(infoStr), "CHUNKS: %lu",
-                 static_cast<unsigned long>(snap.chunksSent));
-    }
-    u8g2.drawUTF8(2, 54, infoStr);
-
+    u8g2.drawHLine(0, 49, 128);
     u8g2.setFont(u8g2_font_5x8_t_cyrillic);
-    const char* hint = (snap.recordMode == proto::RecordMode::HOLD)
-        ? "REL:STOP   DN:CANCEL"
-        : "OK:STOP    DN:CANCEL";
-    u8g2.drawUTF8(2, 63, hint);
+    u8g2.drawUTF8(2, 60, "REL/OK:Стоп  DN:Отм");
 }
 
 void UiOled::renderWaiting(const UiSnapshot& snap) {

@@ -63,6 +63,7 @@ fun SettingsScreen(
     var micSensitivity by remember { mutableIntStateOf(settings.micSensitivity) }
     var audioCodec by remember { mutableIntStateOf(settings.audioCodec) }
     var audioTxMode by remember { mutableIntStateOf(settings.audioTxMode) }
+    var scrollLines by remember { mutableFloatStateOf(settings.scrollLines.toFloat().coerceIn(1f, 6f)) }
     var releaseDebounce by remember { mutableFloatStateOf(bleState.config.releaseDebounceMs.toFloat().coerceIn(40f, 200f)) }
     var contrast by remember { mutableFloatStateOf(bleState.config.oledContrast.toFloat().coerceIn(10f, 255f)) }
 
@@ -72,6 +73,7 @@ fun SettingsScreen(
             micSensitivity = bleState.config.micSensitivity
             audioCodec = bleState.config.audioCodec
             audioTxMode = bleState.config.audioTxMode
+            scrollLines = bleState.config.scrollLines.toFloat().coerceIn(1f, 6f)
             releaseDebounce = bleState.config.releaseDebounceMs.toFloat().coerceIn(40f, 200f)
             contrast = bleState.config.oledContrast.toFloat().coerceIn(10f, 255f)
             queryMode = bleState.config.queryMode
@@ -222,7 +224,8 @@ fun SettingsScreen(
                             queryMode = queryMode,
                             micSensitivity = micSensitivity,
                             audioCodec = audioCodec,
-                            audioTxMode = audioTxMode
+                            audioTxMode = audioTxMode,
+                            scrollLines = scrollLines.roundToInt().coerceIn(1, 6)
                         )
                     )
                 }
@@ -269,7 +272,8 @@ fun SettingsScreen(
                                 queryMode = queryMode,
                                 micSensitivity = micSensitivity,
                                 audioCodec = audioCodec,
-                                audioTxMode = audioTxMode
+                                audioTxMode = audioTxMode,
+                                scrollLines = scrollLines.roundToInt().coerceIn(1, 6)
                             )
                         )
                     }
@@ -369,6 +373,16 @@ fun SettingsScreen(
                 valueRange = 10f..255f,
                 colors = SliderDefaults.colors(thumbColor = GlassColors.Violet, activeTrackColor = GlassColors.Violet)
             )
+            val scrollVal = scrollLines.roundToInt().coerceIn(1, 6)
+            val scrollLabel = if (scrollVal >= 6) "Страница" else "$scrollVal стр."
+            Text("Прокрутка за клик: $scrollLabel", color = GlassColors.TextSecondary, fontSize = 12.sp)
+            Slider(
+                value = scrollLines,
+                onValueChange = { scrollLines = it },
+                valueRange = 1f..6f,
+                steps = 4,
+                colors = SliderDefaults.colors(thumbColor = GlassColors.Emerald, activeTrackColor = GlassColors.Emerald)
+            )
             Spacer(Modifier.height(6.dp))
             GlassOutlineButton(
                 text = "Применить к плате",
@@ -383,7 +397,8 @@ fun SettingsScreen(
                         queryMode = queryMode,
                         micSensitivity = micSensitivity,
                         audioCodec = audioCodec,
-                        audioTxMode = audioTxMode
+                        audioTxMode = audioTxMode,
+                        scrollLines = scrollLines.roundToInt().coerceIn(1, 6)
                     )
                     onApplyBoardConfig(cfg)
                 }

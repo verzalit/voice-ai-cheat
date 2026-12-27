@@ -32,9 +32,20 @@ object MathCanvasRenderer {
         "\\cap" to "∩", "\\subset" to "⊂", "\\emptyset" to "∅", "\\varnothing" to "∅",
         "\\to" to "→", "\\rightarrow" to "→", "\\leftarrow" to "←",
         "\\leftrightarrow" to "↔", "\\Rightarrow" to "⇒", "\\Leftarrow" to "⇐",
-        "\\Leftrightarrow" to "⇔", "\\angle" to "∠", "\\triangle" to "△",
+        "\\Leftrightarrow" to "⇔", "\\iff" to "⇔", "\\implies" to "⇒",
+        "\\Longrightarrow" to "⇒", "\\Longleftrightarrow" to "⇔",
+        "\\longrightarrow" to "→", "\\longleftarrow" to "←",
+        "\\rightleftharpoons" to "↔", "\\uparrow" to "↑", "\\downarrow" to "↓",
+        "\\forall" to "∀", "\\exists" to "∃", "\\nabla" to "∇", "\\partial" to "∂",
+        "\\ast" to "*", "\\sim" to "~", "\\propto" to "~", "\\mid" to "|",
+        "\\colon" to ":", "\\dots" to "...", "\\ldots" to "...", "\\cdots" to "...",
+        "\\prime" to "'",
+        "\\angle" to "∠", "\\triangle" to "△",
         "\\perp" to "⊥", "\\parallel" to "∥", "\\int" to "∫", "\\sum" to "∑",
-        "\\prod" to "∏", "\\degree" to "°", "\\circ" to "°", "\\left" to "", "\\right" to "",
+        "\\prod" to "∏", "\\degree" to "°", "\\circ" to "°",
+        "\\left" to "", "\\right" to "", "\\displaystyle" to "", "\\textstyle" to "",
+        "\\scriptstyle" to "", "\\limits" to "", "\\nolimits" to "",
+        "\\big" to "", "\\Big" to "", "\\bigg" to "",
         // Fractions & standard math functions (Stage 2.2.5)
         "\\dfrac" to "\\frac", "\\tfrac" to "\\frac",
         "\\log" to "log", "\\ln" to "ln", "\\lg" to "lg",
@@ -46,6 +57,11 @@ object MathCanvasRenderer {
     )
 
     private val LATEX_CMD_RE = Regex("""\\[a-zA-Z]+""")
+    private val PRESERVED_CMDS = setOf("\\frac", "\\sqrt", "\\begin", "\\end")
+    private val TEXT_WRAP_CMDS = listOf(
+        "\\text{", "\\mathrm{", "\\textbf{", "\\textit{",
+        "\\textrm{", "\\mathbf{", "\\mathcal{", "\\operatorname{"
+    )
 
     private val VECTOR_SYMBOLS = setOf(
         '∈', '∉', '∪', '∩', '⊂', '∅', '→', '←', '↔', '⇒', '⇔',
@@ -73,8 +89,17 @@ object MathCanvasRenderer {
             .replace("\\,", " ")
             .replace("\\;", " ")
             .replace("\\quad", "  ")
-            .replace("\\text{", "{")
-            .replace("\\mathrm{", "{")
+            .replace("\\not=", "≠")
+            .replace("\\not\\in", "∉")
+            .replace("\\mathbb{R}", "R")
+            .replace("\\mathbb{Z}", "Z")
+            .replace("\\mathbb{N}", "N")
+            .replace("\\mathbb{Q}", "Q")
+            .replace("\\mathbb{C}", "C")
+
+        for (wrap in TEXT_WRAP_CMDS) {
+            s = s.replace(wrap, "{")
+        }
 
         // Convert unicode superscripts/subscripts to ^{...} / _{...}
         val sb = StringBuilder()
@@ -133,7 +158,13 @@ object MathCanvasRenderer {
 
         // Replace ONLY whole LaTeX commands (never corrupt prefixes like \in in \infty or \tan in \tanh)
         s = LATEX_CMD_RE.replace(s) { m ->
-            GREEK_AND_OPS[m.value] ?: m.value
+            val cmd = m.value
+            when {
+                cmd in PRESERVED_CMDS -> cmd
+                GREEK_AND_OPS.containsKey(cmd) -> GREEK_AND_OPS[cmd]!!
+                // Final safety net: strip leading '\' from unknown command so raw \iff/\implies never leaks
+                else -> cmd.substring(1)
+            }
         }
         return s.trim()
     }
@@ -146,12 +177,15 @@ object MathCanvasRenderer {
     fun wrapFormulaLines(
         rawLatex: String,
         maxWidthPx: Int = 122,
-        approxCharWidthPx: Float = 5.6f
+        approxCharWidthPx: Float = 5.6f,
+        measureWidth: ((String) -> Float)? = null
     ): List<String> {
         val processed = preprocessLatex(rawLatex)
         if (processed.contains("\\begin{")) return listOf(processed)
-        val estWidth = estimateLatexVisualWidth(processed, approxCharWidthPx)
-        if (estWidth <= maxWidthPx) return listOf(processed)
+        fun widthOf(expr: String): Float =
+            measureWidth?.invoke(expr) ?: estimateLatexVisualWidth(expr, approxCharWidthPx)
+
+        if (widthOf(processed) <= maxWidthPx) return listOf(processed)
 
         // Tokenize at top-level break points outside {...}
         val tokens = ArrayList<String>()
@@ -164,7 +198,6 @@ object MathCanvasRenderer {
             else if (c == '}' && depth > 0) depth--
             cur.append(c)
             if (depth == 0 && (c == '=' || c == '+' || c == '-' || c == ',' || c == ';' || c == ' ')) {
-                // Keep operator together with preceding space if followed by space
                 tokens.add(cur.toString())
                 cur.clear()
             }
@@ -177,7 +210,7 @@ object MathCanvasRenderer {
         val line = StringBuilder()
         for (tok in tokens) {
             val candidate = line.toString() + tok
-            if (line.isNotEmpty() && estimateLatexVisualWidth(candidate.trim(), approxCharWidthPx) > maxWidthPx) {
+            if (line.isNotEmpty() && widthOf(candidate.trim()) > maxWidthPx) {
                 val flushed = line.toString().trim()
                 if (flushed.isNotEmpty()) lines.add(flushed)
                 line.clear()
@@ -273,7 +306,7 @@ object MathCanvasRenderer {
 
     private class FracNode(val num: Node, val den: Node) : Node() {
         override fun layout(paint: Paint, fontSize: Float): LayoutBox {
-            val subSize = (fontSize * 0.85f).coerceAtLeast(7f)
+            val subSize = (fontSize * 0.88f).coerceAtLeast(10f)
             val nb = num.layout(paint, subSize)
             val db = den.layout(paint, subSize)
             val w = max(nb.width, db.width) + 4
@@ -317,12 +350,12 @@ object MathCanvasRenderer {
     private class ScriptNode(val base: Node, val sup: Node?, val sub: Node?) : Node() {
         override fun layout(paint: Paint, fontSize: Float): LayoutBox {
             val bb = base.layout(paint, fontSize)
-            val scSize = (fontSize * 0.7f).coerceAtLeast(7f)
+            val scSize = (fontSize * 0.78f).coerceAtLeast(9f)
             val supB = sup?.layout(paint, scSize)
             val subB = sub?.layout(paint, scSize)
             val extraW = max(supB?.width ?: 0, subB?.width ?: 0)
-            val supRise = supB?.let { max(0, it.height - 4) } ?: 0
-            val subDrop = subB?.let { max(0, it.height - 4) } ?: 0
+            val supRise = supB?.let { max(0, it.height - 6) } ?: 0
+            val subDrop = subB?.let { max(0, it.height - 6) } ?: 0
             val h = supRise + bb.height + subDrop
             val baseLine = supRise + bb.baseline
             return LayoutBox(bb.width + extraW, h, baseLine) { canvas, ox, oy, p ->
@@ -507,6 +540,10 @@ object MathCanvasRenderer {
         textSize = sizePx
         typeface = RenderFonts.dejavu
         isAntiAlias = true
+        hinting = Paint.HINTING_ON
+        isSubpixelText = false
+        isLinearText = false
+        isFakeBoldText = false
         isFilterBitmap = false
     }
 
@@ -615,15 +652,19 @@ object MathCanvasRenderer {
             color = Color.WHITE
             typeface = RenderFonts.dejavu
             isAntiAlias = true
+            hinting = Paint.HINTING_ON
+            isSubpixelText = false
+            isLinearText = false
+            isFakeBoldText = false
             isFilterBitmap = false
             strokeWidth = 1f
         }
 
-        // First try single-line layout at 11 -> 10 -> 9 px
+        // V1-sharp size ladder: 12 -> 11 -> 10 px (never shrink to unreadable 9 px if wrapping works!)
         val singleNode = LatexParser(processed).parseAll()
         var chosenSingle: LayoutBox? = null
-        var chosenSize = 9f
-        for (sz in listOf(11f, 10f, 9f)) {
+        var chosenSize = 10f
+        for (sz in listOf(12f, 11f, 10f)) {
             val box = singleNode.layout(basePaint, sz)
             if (box.width <= maxWidth - 2 && box.height <= maxHeight - 2) {
                 chosenSingle = box
@@ -635,8 +676,12 @@ object MathCanvasRenderer {
             return listOf(drawBoxToCroppedBitmap(chosenSingle, basePaint, maxWidth, maxHeight))
         }
 
-        // Too wide for 122px even at 9px -> wrap into multiple visual rows!
-        val wrappedLines = wrapFormulaLines(rawLatex, maxWidthPx = maxWidth - 2, approxCharWidthPx = 5.2f)
+        // Too wide for 122px even at 10px -> wrap using REAL Paint/AST width!
+        val wrappedLines = wrapFormulaLines(
+            rawLatex = rawLatex,
+            maxWidthPx = maxWidth - 2,
+            measureWidth = { expr -> LatexParser(expr).parseAll().layout(basePaint, chosenSize).width.toFloat() }
+        )
         val rowBoxes = wrappedLines.map { LatexParser(it).parseAll().layout(basePaint, chosenSize) }
         val rowGap = 2
         val blocks = ArrayList<Bitmap>()
@@ -664,10 +709,10 @@ object MathCanvasRenderer {
                 b.draw(canvas, 2, cy, basePaint)
                 cy += b.height + rowGap
             }
-            blocks.add(BitmapXbmRleEncoder.cropBlackMargins(bmp, luminanceThreshold = 108, pad = 1))
+            blocks.add(BitmapXbmRleEncoder.cropBlackMargins(bmp, luminanceThreshold = 152, pad = 1))
         }
         return blocks.ifEmpty {
-            listOf(drawBoxToCroppedBitmap(singleNode.layout(basePaint, 9f), basePaint, maxWidth, maxHeight))
+            listOf(drawBoxToCroppedBitmap(singleNode.layout(basePaint, 10f), basePaint, maxWidth, maxHeight))
         }
     }
 
@@ -678,7 +723,7 @@ object MathCanvasRenderer {
         val canvas = Canvas(bmp)
         canvas.drawColor(Color.BLACK)
         box.draw(canvas, 2, 2, paint)
-        return BitmapXbmRleEncoder.cropBlackMargins(bmp, luminanceThreshold = 108, pad = 1)
+        return BitmapXbmRleEncoder.cropBlackMargins(bmp, luminanceThreshold = 152, pad = 1)
     }
 
     fun renderFormula(rawLatex: String, maxWidth: Int = 124, maxHeight: Int = 62): Bitmap {

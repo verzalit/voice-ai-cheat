@@ -19,6 +19,7 @@ data class AppSettings(
     val micSensitivity: Int = ProtocolCodec.MIC_SENS_WHISPER,
     val audioCodec: Int = ProtocolCodec.AUDIO_CODEC_RAW_PCM_16,
     val audioTxMode: Int = ProtocolCodec.AUDIO_TX_AFTER_STOP,
+    val scrollLines: Int = 2,
     val activeSubjectId: Int = 1,
     val activeSubpromptId: Int = ProtocolCodec.ID_NONE
 )
@@ -62,6 +63,7 @@ class SettingsStore(context: Context) {
             micSensitivity = prefs.getInt(KEY_MIC_SENS, ProtocolCodec.MIC_SENS_WHISPER),
             audioCodec = prefs.getInt(KEY_AUDIO_CODEC, ProtocolCodec.AUDIO_CODEC_RAW_PCM_16),
             audioTxMode = prefs.getInt(KEY_AUDIO_TX_MODE, ProtocolCodec.AUDIO_TX_AFTER_STOP),
+            scrollLines = prefs.getInt(KEY_SCROLL_LINES, 2).coerceIn(1, 6),
             activeSubjectId = prefs.getInt(KEY_ACTIVE_SUBJECT, 1),
             activeSubpromptId = prefs.getInt(KEY_ACTIVE_SUBPROMPT, ProtocolCodec.ID_NONE)
         )
@@ -81,6 +83,7 @@ class SettingsStore(context: Context) {
             .putInt(KEY_MIC_SENS, settings.micSensitivity)
             .putInt(KEY_AUDIO_CODEC, settings.audioCodec)
             .putInt(KEY_AUDIO_TX_MODE, settings.audioTxMode)
+            .putInt(KEY_SCROLL_LINES, settings.scrollLines.coerceIn(1, 6))
             .putInt(KEY_ACTIVE_SUBJECT, settings.activeSubjectId)
             .putInt(KEY_ACTIVE_SUBPROMPT, settings.activeSubpromptId)
             .apply()
@@ -99,6 +102,7 @@ class SettingsStore(context: Context) {
         private const val KEY_MIC_SENS = "mic_sensitivity"
         private const val KEY_AUDIO_CODEC = "audio_codec"
         private const val KEY_AUDIO_TX_MODE = "audio_tx_mode"
+        private const val KEY_SCROLL_LINES = "scroll_lines"
         private const val KEY_ACTIVE_SUBJECT = "active_subject_id"
         private const val KEY_ACTIVE_SUBPROMPT = "active_subprompt_id"
 
@@ -112,7 +116,8 @@ class SettingsStore(context: Context) {
                 "1. НИКОГДА не возмущайся, не пиши «Упс», «Уточните вопрос», «Такого термина не существует» и не проси переспросить! Всегда молча угадывай наиболее вероятный смысл в контексте активного предмета и сразу давай полезный ответ по делу.\n" +
                 "2. Если в вопросе только название темы (например «тригонометрия»), сразу выдай 4–6 ключевых формул или фактов по этой теме.\n" +
                 "3. Отвечай максимально кратко, без воды и вступлений. НИКАКОГО Markdown (никаких **, __, #, * для списков).\n" +
-                "4. В точных науках пиши шаги формулами LaTeX (\\frac, \\sqrt, ^{}, _{}, \\begin{cases}), а для графиков сначала таблицу 5 точек (x: ... | ... / y: ... | ...), затем с новой строки PLOT: выражение @ xmin, xmax."
+                "4. В точных науках пиши шаги формулами LaTeX (\\frac, \\sqrt, ^{}, _{}, \\begin{cases}), а для графиков сначала таблицу 5 точек (x: ... | ... / y: ... | ...), затем с новой строки PLOT: выражение @ xmin, xmax.\n" +
+                "5. Пиши каждую формулу с новой отдельной строки (не смешивай длинное словесное объяснение и формулу в одной строке)."
 
         val MODEL_PRESETS = listOf(
             "gemini-4-hydrogen",

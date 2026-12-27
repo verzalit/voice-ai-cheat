@@ -75,6 +75,7 @@ private:
     void ringReset();
 
     size_t encodeAdpcmBlock(const int16_t* pcm, size_t count, uint8_t* outBuf);
+    void sendAudioStartFrame();
     void drainRing(bool flushTail);
     void finalizeStop(bool cancelled);
 
@@ -94,6 +95,8 @@ private:
     volatile bool stopRequested_ = false;
     volatile bool cancelRequested_ = false;
     volatile bool flushing_ = false;
+    volatile uint8_t discardReads_ = 0; // Discard first 4 DMA reads on startRecording (V1 clean start)
+    bool startFrameSent_ = false;
     uint32_t flushStartMs_ = 0;
     uint32_t lastTxFailMs_ = 0;
     uint32_t lastTxOkMs_ = 0;

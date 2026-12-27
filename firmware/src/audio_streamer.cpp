@@ -1,5 +1,6 @@
 #include "audio_streamer.h"
 #include "pins.h"
+#include <driver/gpio.h>
 #include <driver/i2s_std.h>
 #include <math.h>
 #include <string.h>
@@ -93,10 +94,10 @@ bool AudioStreamer::initI2s() {
         return false;
     }
 
-    // Proven V1 STEREO Philips config — read non-zero left channel from each stereo pair
+    // Clean MONO left-slot Philips config — never reads floating Hi-Z right slot!
     i2s_std_config_t std_cfg = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(proto::AUDIO_SAMPLE_RATE),
-        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
         .gpio_cfg = {
             .mclk = I2S_GPIO_UNUSED,
             .bclk = static_cast<gpio_num_t>(I2S_SCK),
@@ -110,11 +111,13 @@ bool AudioStreamer::initI2s() {
             },
         },
     };
-    std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_BOTH;
+    std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
 
     if (i2s_channel_init_std_mode(chan, &std_cfg) != ESP_OK) {
         return false;
     }
+    // Pull SD down internally so inactive slot doesn't pick up RF/I2C noise
+    gpio_set_pull_mode(static_cast<gpio_num_t>(I2S_SD), GPIO_PULLDOWN_ONLY);
     if (i2s_channel_enable(chan) != ESP_OK) {
         return false;
     }
@@ -222,6 +225,28 @@ void AudioStreamer::ringAdvanceTail(size_t len) {
     __atomic_store_n(&ringTail_, tail, __ATOMIC_RELEASE);
 }
 
+void AudioStreamer::sendAudioStartFrame() {
+    if (startFrameSent_) return;
+    const uint16_t blockSamples = (activeCodec_ == proto::AUDIO_CODEC_IMA_ADPCM)
+        ? proto::AUDIO_BLOCK_SAMPLES
+        : proto::AUDIO_PCM_BLOCK_SAMPLES;
+    uint8_t startPayload[11];
+    const size_t len = proto::encodeAudioStart(
+        proto::AUDIO_SAMPLE_RATE,
+        activeCodec_,
+        blockSamples,
+        sessionId_,
+        startPayload
+    );
+    if (transport_.sendFrame(proto::PacketType::AUDIO_START, startPayload, static_cast<uint16_t>(len))) {
+        startFrameSent_ = true;
+        Serial.printf("[AUDIO] TX AUDIO_START sid=%lu codec=%u block=%u\n",
+                      static_cast<unsigned long>(sessionId_),
+                      static_cast<unsigned>(activeCodec_),
+                      static_cast<unsigned>(blockSamples));
+    }
+}
+
 bool AudioStreamer::startRecording() {
     if (!i2sOk_ || recording_) return false;
 
@@ -243,30 +268,24 @@ bool AudioStreamer::startRecording() {
     lastDurationMs_ = 0;
     lastTxFailMs_ = 0;
     lastTxOkMs_ = 0;
+    discardReads_ = 4; // Discard first 4 DMA reads (startup transient, like V1)
+    startFrameSent_ = false;
     recStartMs_ = millis();
     stopRequested_ = false;
     cancelRequested_ = false;
     flushing_ = false;
     recording_ = true;
 
-    const uint16_t blockSamples = (activeCodec_ == proto::AUDIO_CODEC_IMA_ADPCM)
-        ? proto::AUDIO_BLOCK_SAMPLES
-        : proto::AUDIO_PCM_BLOCK_SAMPLES;
+    // In AFTER_STOP mode (default): keep BLE 100% silent during recording!
+    // AUDIO_START will be sent right when upload begins in poll().
+    if (activeTxMode_ == proto::AUDIO_TX_LIVE_STREAM) {
+        sendAudioStartFrame();
+    }
 
-    uint8_t startPayload[11];
-    const size_t len = proto::encodeAudioStart(
-        proto::AUDIO_SAMPLE_RATE,
-        activeCodec_,
-        blockSamples,
-        sessionId_,
-        startPayload
-    );
-    transport_.sendFrame(proto::PacketType::AUDIO_START, startPayload, static_cast<uint16_t>(len));
-
-    Serial.printf("[AUDIO] REC START sid=%lu codec=%u block=%u\n",
+    Serial.printf("[AUDIO] REC START sid=%lu codec=%u txMode=%u (mono+pulldown)\n",
                   static_cast<unsigned long>(sessionId_),
                   static_cast<unsigned>(activeCodec_),
-                  static_cast<unsigned>(blockSamples));
+                  static_cast<unsigned>(activeTxMode_));
     return true;
 }
 
@@ -421,19 +440,32 @@ void AudioStreamer::poll() {
         lastDurationMs_ = millis() - recStartMs_;
 
         if (cancelled) {
-            finalizeStop(true);
+            if (startFrameSent_) {
+                finalizeStop(true);
+            } else {
+                flushing_ = false;
+                ringReset();
+                Serial.printf("[AUDIO] REC CANCELLED locally sid=%lu (BLE stayed silent)\n",
+                              static_cast<unsigned long>(sessionId_));
+            }
             return;
         }
 
         flushing_ = true;
         flushStartMs_ = millis();
+        // Deferred AUDIO_START for AFTER_STOP mode: sent only AFTER mic capture ends!
+        sendAudioStartFrame();
         Serial.printf("[AUDIO] Flushing PSRAM ring (%luB queued)...\n",
                       static_cast<unsigned long>(ringAvailable()));
     }
 
     // AFTER_STOP (default): keep BLE completely silent while recording for zero RF noise in mic!
     if (flushing_ || (recording_ && activeTxMode_ == proto::AUDIO_TX_LIVE_STREAM)) {
-        drainRing(flushing_);
+        if (!startFrameSent_) {
+            sendAudioStartFrame();
+        } else {
+            drainRing(flushing_);
+        }
     }
 
     if (flushing_) {
@@ -451,7 +483,7 @@ void AudioStreamer::captureTaskEntry(void* arg) {
 }
 
 void AudioStreamer::captureTaskLoop() {
-    static int32_t rawBuf[512]; // 256 stereo pairs (32-bit L/R)
+    static int32_t rawBuf[512]; // MONO 32-bit left-slot samples
     static int16_t pcmBlock[proto::AUDIO_BLOCK_SAMPLES];
     static uint8_t adpcmBuf[proto::AUDIO_CHUNK_PAYLOAD_SIZE];
     size_t adpcmPos = 0;
@@ -474,36 +506,35 @@ void AudioStreamer::captureTaskLoop() {
             continue;
         }
 
-        const size_t words = bytesRead / sizeof(int32_t);
-        const size_t pairCount = words / 2;
-        if (pairCount == 0) continue;
+        // Discard initial DMA transient reads on recording start (like V1)
+        if (discardReads_ > 0) {
+            discardReads_ = discardReads_ - 1;
+            continue;
+        }
+
+        const size_t count = bytesRead / sizeof(int32_t);
+        if (count == 0) continue;
 
         double sumSq = 0.0;
         const bool recNow = recording_ && !stopRequested_;
         captureActive_ = recNow;
 
         if (recNow && activeCodec_ == proto::AUDIO_CODEC_RAW_PCM_16) {
-            int16_t outSamples[256];
-            for (size_t i = 0; i < pairCount; ++i) {
-                const int32_t w0 = rawBuf[i * 2];
-                const int32_t w1 = rawBuf[i * 2 + 1];
-                const int32_t rawWord = (w0 != 0) ? w0 : w1;
-                const int16_t s16 = processSample(rawWord);
+            static int16_t outSamples[512];
+            for (size_t i = 0; i < count; ++i) {
+                const int16_t s16 = processSample(rawBuf[i]);
                 outSamples[i] = s16;
                 const double norm = static_cast<double>(s16) / 32768.0;
                 sumSq += norm * norm;
             }
-            const size_t bytes = pairCount * sizeof(int16_t);
+            const size_t bytes = count * sizeof(int16_t);
             if (ringWrite(reinterpret_cast<const uint8_t*>(outSamples), bytes) == 0) {
                 droppedChunks_ = droppedChunks_ + 1;
             }
             adpcmPos = 0;
         } else if (recNow) {
-            for (size_t i = 0; i < pairCount; ++i) {
-                const int32_t w0 = rawBuf[i * 2];
-                const int32_t w1 = rawBuf[i * 2 + 1];
-                const int32_t rawWord = (w0 != 0) ? w0 : w1;
-                const int16_t s16 = processSample(rawWord);
+            for (size_t i = 0; i < count; ++i) {
+                const int16_t s16 = processSample(rawBuf[i]);
                 const double norm = static_cast<double>(s16) / 32768.0;
                 sumSq += norm * norm;
 
@@ -518,11 +549,8 @@ void AudioStreamer::captureTaskLoop() {
             }
         } else {
             // Keep DC-blocker warm and live VU meter active while idle
-            for (size_t i = 0; i < pairCount; ++i) {
-                const int32_t w0 = rawBuf[i * 2];
-                const int32_t w1 = rawBuf[i * 2 + 1];
-                const int32_t rawWord = (w0 != 0) ? w0 : w1;
-                const int16_t s16 = processSample(rawWord);
+            for (size_t i = 0; i < count; ++i) {
+                const int16_t s16 = processSample(rawBuf[i]);
                 const double norm = static_cast<double>(s16) / 32768.0;
                 sumSq += norm * norm;
             }
@@ -530,6 +558,6 @@ void AudioStreamer::captureTaskLoop() {
             captureActive_ = false;
         }
 
-        currentRms_ = static_cast<float>(sqrt(sumSq / static_cast<double>(pairCount))) * 1000.0f;
+        currentRms_ = static_cast<float>(sqrt(sumSq / static_cast<double>(count))) * 1000.0f;
     }
 }

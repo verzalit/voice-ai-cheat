@@ -151,7 +151,7 @@ class RenderAndProtocolTest {
             audioCodec = ProtocolCodec.AUDIO_CODEC_RAW_PCM_16
         )
         val encoded = ProtocolCodec.encodeConfigSet(cfg)
-        assertEquals(12, encoded.size)
+        assertEquals(13, encoded.size)
         val decoded = ProtocolCodec.decodeConfigState(encoded)!!
         assertEquals(ProtocolCodec.AUDIO_CODEC_RAW_PCM_16, decoded.audioCodec)
         assertEquals(ProtocolCodec.QUERY_MODE_VERIFY, decoded.queryMode)
@@ -235,14 +235,34 @@ class RenderAndProtocolTest {
     }
 
     @Test
-    fun protocolConfigV06IncludesAudioTxMode() {
+    fun protocolConfigV07IncludesAudioTxModeAndScrollLines() {
         val cfg = ProtocolCodec.DeviceConfig(
             audioCodec = ProtocolCodec.AUDIO_CODEC_RAW_PCM_16,
-            audioTxMode = ProtocolCodec.AUDIO_TX_AFTER_STOP
+            audioTxMode = ProtocolCodec.AUDIO_TX_AFTER_STOP,
+            scrollLines = 4
         )
         val encoded = ProtocolCodec.encodeConfigSet(cfg)
-        assertEquals(12, encoded.size)
+        assertEquals(13, encoded.size)
         val decoded = ProtocolCodec.decodeConfigState(encoded)!!
         assertEquals(ProtocolCodec.AUDIO_TX_AFTER_STOP, decoded.audioTxMode)
+        assertEquals(4, decoded.scrollLines)
+    }
+
+    @Test
+    fun preprocessLatexReplacesIffImpliesAndStripsUnknownBackslashes() {
+        val out = MathCanvasRenderer.preprocessLatex("x^2 = 1 \\iff x = \\pm 1 \\implies |x| = 1 \\unknowncmd")
+        assertTrue("Expected ⇔: $out", out.contains('⇔'))
+        assertTrue("Expected ⇒: $out", out.contains('⇒'))
+        assertTrue("Expected ±: $out", out.contains('±'))
+        assertFalse("Zero backslashes allowed: $out", out.contains('\\'))
+    }
+
+    @Test
+    fun whisperHallucinationFilterCatchesSilenceGarbage() {
+        assertTrue(GroqWhisperClient.isWhisperHallucination("Субтитры создавал DimaTorzok"))
+        assertTrue(GroqWhisperClient.isWhisperHallucination("Продолжение следует..."))
+        assertTrue(GroqWhisperClient.isWhisperHallucination("Спасибо за просмотр"))
+        assertTrue(GroqWhisperClient.isWhisperHallucination("..."))
+        assertFalse(GroqWhisperClient.isWhisperHallucination("Штурм Зимнего дворца"))
     }
 }

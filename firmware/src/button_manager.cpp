@@ -12,6 +12,7 @@ constexpr const char* kKeyQueryMode = "query_mode";
 constexpr const char* kKeyMicSens   = "mic_sens";
 constexpr const char* kKeyCodec     = "audio_codec";
 constexpr const char* kKeyTxMode    = "audio_tx_mode";
+constexpr const char* kKeyScrollLn  = "scroll_ln";
 
 uint16_t clampU16(uint16_t val, uint16_t lo, uint16_t hi) {
     if (val < lo) return lo;
@@ -80,6 +81,7 @@ proto::DeviceConfig ButtonManager::loadDeviceConfig() {
         cfg.micSensitivity = prefs.getUChar(kKeyMicSens, cfg.micSensitivity);
         cfg.audioCodec = prefs.getUChar(kKeyCodec, cfg.audioCodec);
         cfg.audioTxMode = prefs.getUChar(kKeyTxMode, cfg.audioTxMode);
+        cfg.scrollLines = prefs.getUChar(kKeyScrollLn, cfg.scrollLines);
         prefs.end();
     }
     cfg.recordMode = (cfg.recordMode == static_cast<uint8_t>(proto::RecordMode::HOLD))
@@ -100,6 +102,8 @@ proto::DeviceConfig ButtonManager::loadDeviceConfig() {
     cfg.audioTxMode = (cfg.audioTxMode == proto::AUDIO_TX_LIVE_STREAM)
         ? proto::AUDIO_TX_LIVE_STREAM
         : proto::AUDIO_TX_AFTER_STOP;
+    if (cfg.scrollLines < 1) cfg.scrollLines = 1;
+    if (cfg.scrollLines > 6) cfg.scrollLines = 6;
     applyDeviceConfig(cfg);
     return cfg;
 }
@@ -138,6 +142,9 @@ bool ButtonManager::saveDeviceConfig(const proto::DeviceConfig& cfg) {
         ? proto::AUDIO_TX_LIVE_STREAM
         : proto::AUDIO_TX_AFTER_STOP;
     prefs.putUChar(kKeyTxMode, clean.audioTxMode);
+    if (clean.scrollLines < 1) clean.scrollLines = 1;
+    if (clean.scrollLines > 6) clean.scrollLines = 6;
+    prefs.putUChar(kKeyScrollLn, clean.scrollLines);
     prefs.end();
 
     applyDeviceConfig(clean);

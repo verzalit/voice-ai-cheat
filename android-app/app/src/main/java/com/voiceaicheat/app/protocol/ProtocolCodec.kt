@@ -84,7 +84,8 @@ object ProtocolCodec {
         val queryMode: Int = QUERY_MODE_TURBO,
         val micSensitivity: Int = MIC_SENS_WHISPER,
         val audioCodec: Int = AUDIO_CODEC_RAW_PCM_16,
-        val audioTxMode: Int = AUDIO_TX_AFTER_STOP
+        val audioTxMode: Int = AUDIO_TX_AFTER_STOP,
+        val scrollLines: Int = 2 // 1..5 lines, 6 = Page (55 px)
     )
 
     data class ContextSelectPayload(val subjectId: Int, val subpromptId: Int)
@@ -128,7 +129,7 @@ object ProtocolCodec {
     }
 
     fun encodeConfigSet(cfg: DeviceConfig): ByteArray {
-        val buf = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+        val buf = ByteBuffer.allocate(13).order(ByteOrder.LITTLE_ENDIAN)
         buf.put(cfg.recordMode.toByte())
         buf.putShort(cfg.pressDebounceMs.toShort())
         buf.putShort(cfg.releaseDebounceMs.toShort())
@@ -138,6 +139,7 @@ object ProtocolCodec {
         buf.put(cfg.micSensitivity.toByte())
         buf.put(cfg.audioCodec.toByte())
         buf.put(cfg.audioTxMode.toByte())
+        buf.put(cfg.scrollLines.coerceIn(1, 6).toByte())
         return buf.array()
     }
 
@@ -285,7 +287,8 @@ object ProtocolCodec {
         val micSens = if (payload.size >= 10) (buf.get().toInt() and 0xFF) else MIC_SENS_WHISPER
         val audioCodec = if (payload.size >= 11) (buf.get().toInt() and 0xFF) else AUDIO_CODEC_RAW_PCM_16
         val audioTxMode = if (payload.size >= 12) (buf.get().toInt() and 0xFF) else AUDIO_TX_AFTER_STOP
-        return DeviceConfig(mode, press, release, longMs, contrast, queryMode, micSens, audioCodec, audioTxMode)
+        val scrollLines = if (payload.size >= 13) (buf.get().toInt() and 0xFF).coerceIn(1, 6) else 2
+        return DeviceConfig(mode, press, release, longMs, contrast, queryMode, micSens, audioCodec, audioTxMode, scrollLines)
     }
 
     fun decodeContextSelect(payload: ByteArray): ContextSelectPayload? {

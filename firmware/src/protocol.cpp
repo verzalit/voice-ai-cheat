@@ -61,7 +61,7 @@ size_t encodeAudioStop(uint32_t totalChunks, uint32_t totalBytes, uint32_t durat
     return 21;
 }
 
-size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[12]) {
+size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[13]) {
     out[0] = cfg.recordMode;
     writeU16LE(&out[1], cfg.pressDebounceMs);
     writeU16LE(&out[3], cfg.releaseDebounceMs);
@@ -71,7 +71,8 @@ size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[12]) {
     out[9] = cfg.micSensitivity;
     out[10] = cfg.audioCodec;
     out[11] = cfg.audioTxMode;
-    return 12;
+    out[12] = cfg.scrollLines;
+    return 13;
 }
 
 bool decodeConfigSet(const uint8_t* payload, size_t len, DeviceConfig& outCfg) {
@@ -101,6 +102,12 @@ bool decodeConfigSet(const uint8_t* payload, size_t len, DeviceConfig& outCfg) {
         outCfg.audioTxMode = (payload[11] == AUDIO_TX_LIVE_STREAM)
             ? AUDIO_TX_LIVE_STREAM
             : AUDIO_TX_AFTER_STOP;
+    }
+    if (len >= 13) {
+        uint8_t sl = payload[12];
+        if (sl < 1) sl = 1;
+        if (sl > 6) sl = 6;
+        outCfg.scrollLines = sl;
     }
     return true;
 }

@@ -10,7 +10,6 @@
 
 namespace {
 constexpr uint32_t OLED_REFRESH_MS     = 50;
-constexpr uint32_t OLED_REC_REFRESH_MS = 200; // Reduce I2C 400kHz noise into INMP441 during recording
 constexpr uint32_t OLED_MIN_FRAME_MS   = 40;
 constexpr uint32_t TELEMETRY_MS       = 1000;
 constexpr uint32_t SERIAL_MS          = 1500;
@@ -63,6 +62,7 @@ const char* menuPtrs[MAX_SUBJECTS + 1];
 
 bool prevSubscribed = false;
 bool oledDirty = true;
+bool recScreenDrawn = false; // 100% static OLED during RECORDING (0 I2C noise)
 uint32_t lastOledMs = 0;
 uint32_t lastTelemetryMs = 0;
 uint32_t lastSerialMs = 0;
@@ -84,6 +84,12 @@ void setScreenMode(UiScreenMode next) {
     if (screenMode != next) {
         Serial.printf("[UI] %s -> %s\n", uiModeName(screenMode), uiModeName(next));
         screenMode = next;
+        if (next == UiScreenMode::RECORDING) {
+            recScreenDrawn = false;
+            oledDirty = true;
+        } else {
+            recScreenDrawn = false;
+        }
     }
 }
 
@@ -123,7 +129,7 @@ void refreshContextLabel() {
 }
 
 void sendConfigState() {
-    uint8_t payload[12];
+    uint8_t payload[13];
     const size_t len = proto::encodeConfigState(deviceCfg, payload);
     transport.sendFrame(proto::PacketType::CONFIG_STATE, payload, static_cast<uint16_t>(len));
 }
@@ -588,14 +594,17 @@ void handleButtonEvents() {
             continue;
         }
 
-        // Smooth pixel scrolling on FEED (16px step per click)
+        // Dynamic pixel scrolling on FEED based on deviceCfg.scrollLines (1..5 lines, 6 = Page 55px)
         if (screenMode == UiScreenMode::FEED) {
+            const int stepPx = (deviceCfg.scrollLines >= 6)
+                ? 55
+                : (static_cast<int>(deviceCfg.scrollLines) * static_cast<int>(FeedViewer::LINE_HEIGHT));
             if (ev.button == ButtonId::UP && ev.type == ButtonEventType::SHORT_CLICK) {
-                feed.scrollPixels(-16);
+                feed.scrollPixels(-stepPx);
                 continue;
             }
             if (ev.button == ButtonId::DOWN && ev.type == ButtonEventType::SHORT_CLICK) {
-                feed.scrollPixels(16);
+                feed.scrollPixels(stepPx);
                 continue;
             }
         }
@@ -631,7 +640,7 @@ void setup() {
     transport.onFrameReceived(handleIncomingFrame);
     const bool bleOk = transport.begin();
 
-    Serial.println("=== Voice AI Cheat: Stage 2.2.5 Firmware ===");
+    Serial.println("=== Voice AI Cheat: Stage 2.2.6 Firmware ===");
     Serial.printf("I2C:%s I2S:%s BLE:%s FEED:%s(%s) PSRAM_FREE:%luKB\n",
                   i2cOk ? "OK" : "ER",
                   i2sOk ? "OK" : "ER",
@@ -689,8 +698,9 @@ void loop() {
         }
     }
 
-    // Telemetry
-    if (subNow && (now - lastTelemetryMs >= TELEMETRY_MS)) {
+    // Telemetry (skip during RF-silent AFTER_STOP recording!)
+    const bool suppressBleDuringRec = audio.isRecording() && (deviceCfg.audioTxMode == proto::AUDIO_TX_AFTER_STOP);
+    if (subNow && !suppressBleDuringRec && (now - lastTelemetryMs >= TELEMETRY_MS)) {
         lastTelemetryMs = now;
         sendTelemetry();
     }
@@ -700,16 +710,21 @@ void loop() {
         oledDirty = true;
     }
 
-    // OLED refresh (200ms during RECORDING to suppress I2C noise; >=40ms live streaming otherwise)
+    // OLED refresh: 100% STATIC screen during RECORDING (ZERO I2C transactions during voice capture!)
     const uint32_t oledNow = millis();
     const uint32_t sinceLastOled = (oledNow >= lastOledMs) ? (oledNow - lastOledMs) : 0;
-    const uint32_t targetRefreshMs = (screenMode == UiScreenMode::RECORDING) ? OLED_REC_REFRESH_MS : OLED_REFRESH_MS;
-    const bool allowDirtyNow = (screenMode == UiScreenMode::RECORDING)
-        ? (sinceLastOled >= OLED_REC_REFRESH_MS)
-        : (oledDirty && sinceLastOled >= OLED_MIN_FRAME_MS);
-    if (allowDirtyNow || (sinceLastOled >= targetRefreshMs)) {
+    const bool skipStaticRecording = (screenMode == UiScreenMode::RECORDING && recScreenDrawn);
+    const bool shouldRender = !skipStaticRecording && (
+        (screenMode == UiScreenMode::RECORDING && !recScreenDrawn) ||
+        (oledDirty && sinceLastOled >= OLED_MIN_FRAME_MS) ||
+        (sinceLastOled >= OLED_REFRESH_MS)
+    );
+    if (shouldRender) {
         lastOledMs = oledNow;
         oledDirty = false;
+        if (screenMode == UiScreenMode::RECORDING) {
+            recScreenDrawn = true;
+        }
 
         uint8_t mCount = 0;
         if (screenMode == UiScreenMode::MENU) {

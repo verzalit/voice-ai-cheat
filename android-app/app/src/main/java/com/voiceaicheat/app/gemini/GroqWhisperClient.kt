@@ -53,7 +53,7 @@ class GroqWhisperClient {
             .addFormDataPart("model", model.trim().ifEmpty { MODEL_TURBO })
             .addFormDataPart("language", "ru")
             .addFormDataPart("temperature", "0")
-            .addFormDataPart("response_format", "json")
+            .addFormDataPart("response_format", "verbose_json")
 
         val cleanPrompt = promptGlossary?.trim()?.take(200).orEmpty()
         if (cleanPrompt.isNotEmpty()) {
@@ -78,7 +78,11 @@ class GroqWhisperClient {
                     }
                     return@withContext Result.failure(IOException(msg))
                 }
-                val text = JSONObject(rawBody).optString("text", "").trim()
+                val json = JSONObject(rawBody)
+                val text = json.optString("text", "").trim()
+                if (isSilentOrHallucinatedVerbose(json, text)) {
+                    return@withContext Result.success("CMD:SILENCE")
+                }
                 Result.success(text)
             }
         } catch (e: SocketTimeoutException) {
@@ -94,6 +98,55 @@ class GroqWhisperClient {
         const val ENDPOINT = "https://api.groq.com/openai/v1/audio/transcriptions"
         const val MODEL_TURBO = "whisper-large-v3-turbo"
         const val MODEL_V3 = "whisper-large-v3"
+
+        private val HALLUCINATION_SUBSTRINGS = listOf(
+            "субтитр",
+            "dimatorzok",
+            "диматорзок",
+            "продолжение следует",
+            "спасибо за просмотр",
+            "подписывайтесь",
+            "amara.org",
+            "редактор",
+            "корректор",
+            "переводчик",
+            "синецкая",
+            "егорова",
+            "субтиры",
+            "звуки музыки",
+            "аплодисменты"
+        )
+
+        /**
+         * Detects classic Russian Whisper silence hallucinations and punctuation-only output.
+         */
+        fun isWhisperHallucination(text: String): Boolean {
+            val trimmed = text.trim()
+            if (trimmed.isEmpty()) return true
+            // Punctuation/symbols only (no Cyrillic/Latin letters or digits)
+            if (trimmed.none { it.isLetterOrDigit() }) return true
+            val low = trimmed.lowercase()
+            return HALLUCINATION_SUBSTRINGS.any { low.contains(it) }
+        }
+
+        private fun isSilentOrHallucinatedVerbose(json: JSONObject, text: String): Boolean {
+            if (isWhisperHallucination(text)) return true
+            val segments = json.optJSONArray("segments")
+            if (segments != null && segments.length() > 0) {
+                var noSpeechSum = 0.0
+                var maxCompRatio = 0.0
+                for (i in 0 until segments.length()) {
+                    val seg = segments.optJSONObject(i) ?: continue
+                    noSpeechSum += seg.optDouble("no_speech_prob", 0.0)
+                    val cr = seg.optDouble("compression_ratio", 0.0)
+                    if (cr > maxCompRatio) maxCompRatio = cr
+                }
+                val avgNoSpeech = noSpeechSum / segments.length().toDouble()
+                if (avgNoSpeech > 0.78) return true
+                if (maxCompRatio > 2.4 && text.length < 80) return true
+            }
+            return false
+        }
 
         fun buildPrompt(glossary: String?, subjectName: String?, subpromptName: String?): String {
             val base = glossary?.trim().orEmpty()

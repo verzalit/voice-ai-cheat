@@ -27,6 +27,10 @@ object PlotAndTableRenderer {
         color = Color.WHITE
         typeface = RenderFonts.dejavu
         isAntiAlias = true
+        hinting = Paint.HINTING_ON
+        isSubpixelText = false
+        isLinearText = false
+        isFakeBoldText = false
         textSize = sizePx
         style = Paint.Style.FILL
     }

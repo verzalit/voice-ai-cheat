@@ -444,7 +444,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         activeQueryJob?.cancel()
-        queryStatus = "Groq Whisper Turbo..."
+        queryStatus = if (appSettings.sttEngine == SettingsStore.STT_ENGINE_GROQ_V3) "Groq Whisper v3..." else "Groq Whisper Turbo..."
         activeQueryJob = lifecycleScope.launch {
             val sttRes = transcribeWithSelectedEngine(wavBytes) { st -> runOnUiThread { queryStatus = st } }
             if (sessionId != activeRecordingSessionId) return@launch
@@ -559,6 +559,7 @@ class MainActivity : ComponentActivity() {
                 primaryModel = appSettings.primaryModel,
                 fallbackModel = appSettings.fallbackModel,
                 thinkingLevel = appSettings.thinkingLevel,
+                masterSystemPrompt = appSettings.masterSystemPrompt,
                 subjectName = ctx.subjectName,
                 subjectPrompt = ctx.subjectPrompt,
                 subpromptInstruction = ctx.subpromptInstruction,

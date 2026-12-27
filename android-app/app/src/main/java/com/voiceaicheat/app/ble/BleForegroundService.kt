@@ -123,7 +123,11 @@ class BleForegroundService : Service() {
     private val parser = ProtocolCodec.FrameParser()
     private val seqTracker = ProtocolCodec.SeqTracker()
 
-    private data class QueuedTxChunk(val bytes: ByteArray, val onSent: (() -> Unit)? = null)
+    private data class QueuedTxChunk(
+        val bytes: ByteArray,
+        val writeNoResponse: Boolean = false,
+        val onSent: (() -> Unit)? = null
+    )
 
     private val txQueue = ArrayDeque<QueuedTxChunk>()
     private var txInFlight = false
@@ -194,8 +198,15 @@ class BleForegroundService : Service() {
         }
     }
 
+    private var lastCccdGatt: BluetoothGatt? = null
+
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            if (gatt !== this@BleForegroundService.gatt) {
+                Log.w(DIAG_TAG, "Ignored stale onConnectionStateChange from old GATT")
+                try { gatt.close() } catch (_: Exception) {}
+                return
+            }
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                 mainHandler.post {
                     _uiState.update {
@@ -223,6 +234,7 @@ class BleForegroundService : Service() {
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            if (gatt !== this@BleForegroundService.gatt) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 negotiatedMtu = mtu
                 mainHandler.post { _uiState.update { it.copy(mtu = mtu) } }
@@ -231,7 +243,11 @@ class BleForegroundService : Service() {
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            if (status != BluetoothGatt.GATT_SUCCESS) return
+            if (gatt !== this@BleForegroundService.gatt || status != BluetoothGatt.GATT_SUCCESS) return
+            if (lastCccdGatt === gatt) {
+                Log.d(DIAG_TAG, "Skipping duplicate CCCD subscribe on same GATT")
+                return
+            }
             val service = gatt.getService(BleConstants.SERVICE_UUID)
             val txChar = service?.getCharacteristic(BleConstants.TX_CHAR_UUID)
             rxChar = service?.getCharacteristic(BleConstants.RX_CHAR_UUID)
@@ -240,6 +256,7 @@ class BleForegroundService : Service() {
                 return
             }
 
+            lastCccdGatt = gatt
             gatt.setCharacteristicNotification(txChar, true)
             val cccd = txChar.getDescriptor(BleConstants.CCCD_UUID)
             if (cccd != null) {
@@ -261,6 +278,7 @@ class BleForegroundService : Service() {
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            if (gatt !== this@BleForegroundService.gatt) return
             if (descriptor.uuid == BleConstants.CCCD_UUID && status == BluetoothGatt.GATT_SUCCESS) {
                 mainHandler.post {
                     _uiState.update {
@@ -272,7 +290,7 @@ class BleForegroundService : Service() {
                     }
                     updateNotification("Подключено (MTU $negotiatedMtu)")
                     mainHandler.removeCallbacks(rssiPollRunnable)
-        mainHandler.removeCallbacks(txWatchdogRunnable)
+                    mainHandler.removeCallbacks(txWatchdogRunnable)
                     mainHandler.postDelayed(rssiPollRunnable, 1000)
                 }
                 sendConfigGet()
@@ -281,12 +299,14 @@ class BleForegroundService : Service() {
         }
 
         override fun onPhyUpdate(gatt: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) {
+            if (gatt !== this@BleForegroundService.gatt) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 mainHandler.post { _uiState.update { it.copy(txPhy = txPhy, rxPhy = rxPhy) } }
             }
         }
 
         override fun onReadRemoteRssi(gatt: BluetoothGatt, rssi: Int, status: Int) {
+            if (gatt !== this@BleForegroundService.gatt) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 mainHandler.post { _uiState.update { it.copy(rssiDbm = rssi) } }
             }
@@ -297,12 +317,14 @@ class BleForegroundService : Service() {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
+            if (gatt !== this@BleForegroundService.gatt) return
             if (characteristic.uuid == BleConstants.TX_CHAR_UUID) handleIncomingBytes(value)
         }
 
         @Deprecated("Deprecated on API 33+")
         @Suppress("DEPRECATION")
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+            if (gatt !== this@BleForegroundService.gatt) return
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
                 characteristic.uuid == BleConstants.TX_CHAR_UUID
             ) {
@@ -311,6 +333,7 @@ class BleForegroundService : Service() {
         }
 
         override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            if (gatt !== this@BleForegroundService.gatt) return
             mainHandler.removeCallbacks(txWatchdogRunnable)
             Log.d(DIAG_TAG, "onCharacteristicWrite status=$status")
             val cb: (() -> Unit)?
@@ -424,7 +447,11 @@ class BleForegroundService : Service() {
                 end--
             }
             val slice = bytes.copyOfRange(offset, end)
-            enqueueFrame(ProtocolCodec.TYPE_STREAM_TEXT_CHUNK, ProtocolCodec.encodeStreamTextChunk(answerId, slice))
+            enqueueFrame(
+                ProtocolCodec.TYPE_STREAM_TEXT_CHUNK,
+                ProtocolCodec.encodeStreamTextChunk(answerId, slice),
+                preferNoResponse = true
+            )
             offset = end
         }
     }
@@ -437,7 +464,7 @@ class BleForegroundService : Service() {
         rleBytes: ByteArray
     ) {
         val payload = ProtocolCodec.encodeStreamBitmapRle(answerId, blockIdx, width, height, rleBytes)
-        enqueueFrame(ProtocolCodec.TYPE_STREAM_BITMAP_RLE, payload)
+        enqueueFrame(ProtocolCodec.TYPE_STREAM_BITMAP_RLE, payload, preferNoResponse = true)
     }
 
     fun sendStreamEnd(answerId: Long, ok: Boolean) {
@@ -479,6 +506,10 @@ class BleForegroundService : Service() {
     }
 
     private fun connectDevice(device: BluetoothDevice, initialRssi: Int) {
+        // Guarantee no lingering previous BluetoothGatt stays subscribed (prevents double notifications / dupes!)
+        if (gatt != null) {
+            disconnectInternal()
+        }
         _uiState.update {
             it.copy(
                 connectionState = BleConnectionState.CONNECTING,
@@ -493,8 +524,8 @@ class BleForegroundService : Service() {
     private fun disconnectInternal() {
         val active = gatt
         cleanupGatt()
-        active?.disconnect()
-        active?.close()
+        try { active?.disconnect() } catch (_: Exception) {}
+        try { active?.close() } catch (_: Exception) {}
     }
 
     private fun cleanupGatt() {
@@ -502,6 +533,7 @@ class BleForegroundService : Service() {
         mainHandler.removeCallbacks(txWatchdogRunnable)
         val old = gatt
         gatt = null
+        lastCccdGatt = null
         rxChar = null
         negotiatedMtu = 23
         synchronized(txQueue) {
@@ -516,7 +548,12 @@ class BleForegroundService : Service() {
         try { old?.close() } catch (_: Exception) {}
     }
 
-    private fun enqueueFrame(type: Byte, payload: ByteArray, onSent: (() -> Unit)? = null) {
+    private fun enqueueFrame(
+        type: Byte,
+        payload: ByteArray,
+        onSent: (() -> Unit)? = null,
+        preferNoResponse: Boolean = false
+    ) {
         if (gatt == null || rxChar == null) {
             Log.w(DIAG_TAG, "TX skip TYPE=0x%02X len=${payload.size} (not connected)".format(type.toInt() and 0xFF))
             return
@@ -533,7 +570,13 @@ class BleForegroundService : Service() {
             while (offset < frame.size) {
                 val end = (offset + maxChunk).coerceAtMost(frame.size)
                 val isLast = (end >= frame.size)
-                txQueue.addLast(QueuedTxChunk(frame.copyOfRange(offset, end), if (isLast) onSent else null))
+                txQueue.addLast(
+                    QueuedTxChunk(
+                        bytes = frame.copyOfRange(offset, end),
+                        writeNoResponse = preferNoResponse && onSent == null,
+                        onSent = if (isLast) onSent else null
+                    )
+                )
                 offset = end
                 count++
             }
@@ -556,17 +599,23 @@ class BleForegroundService : Service() {
             remaining = txQueue.size
         }
         val chunk = item.bytes
+        val canNoResp = (targetChar.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+        val writeType = if (item.writeNoResponse && canNoResp) {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        }
         mainHandler.removeCallbacks(txWatchdogRunnable)
         mainHandler.postDelayed(txWatchdogRunnable, TX_WATCHDOG_MS)
 
         val statusCode: Int
         val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            statusCode = activeGatt.writeCharacteristic(targetChar, chunk, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+            statusCode = activeGatt.writeCharacteristic(targetChar, chunk, writeType)
             statusCode == BluetoothGatt.GATT_SUCCESS
         } else {
             @Suppress("DEPRECATION")
             targetChar.value = chunk
-            targetChar.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            targetChar.writeType = writeType
             @Suppress("DEPRECATION")
             val ok = activeGatt.writeCharacteristic(targetChar)
             statusCode = if (ok) BluetoothGatt.GATT_SUCCESS else -1
@@ -591,7 +640,10 @@ class BleForegroundService : Service() {
             parser.feedBytes(data) { frame ->
                 val res = seqTracker.check(frame.seq)
                 when {
-                    res.isDuplicate -> Log.w(TAG, "SEQ DUP: expected=${res.expected} got=${res.received}")
+                    res.isDuplicate -> {
+                        Log.w(TAG, "SEQ DUP DROPPED: expected=${res.expected} got=${res.received}")
+                        return@feedBytes // STRICTLY drop duplicate frame so it NEVER enters PCM or handlers!
+                    }
                     res.isOutOfOrder -> Log.w(TAG, "SEQ OOO/RESET: expected=${res.expected} got=${res.received}")
                     res.gapDelta > 0L -> Log.w(TAG, "SEQ GAP: expected=${res.expected} got=${res.received} delta=${res.gapDelta}")
                 }

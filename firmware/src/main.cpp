@@ -10,9 +10,10 @@
 
 namespace {
 constexpr uint32_t OLED_REFRESH_MS    = 50;
+constexpr uint32_t OLED_MIN_FRAME_MS  = 40;
 constexpr uint32_t TELEMETRY_MS       = 1000;
 constexpr uint32_t SERIAL_MS          = 1500;
-constexpr uint32_t WAITING_TIMEOUT_MS = 30000; // 30s safety timeout against silent drop
+constexpr uint32_t WAITING_TIMEOUT_MS = 30000; // 30s safety timeout from LAST WAITING transition
 constexpr size_t MAX_SUBJECTS      = 12;
 constexpr size_t MAX_SUBPROMPTS    = 12;
 constexpr size_t MAX_NAME_LEN      = 24;
@@ -352,10 +353,12 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
             if (frame.len >= 4 && frame.payload) {
                 const uint32_t ansId = proto::readU32LE(frame.payload);
                 previewAccepted = true;
+                // ALWAYS unconditionally wipe previous answer/timeout/error notice and reset scroll
                 feed.clear(ansId);
+                feed.scrollToTop();
                 feed.setStreaming(true);
-                Serial.printf("[FEED] START id=%lu\n", static_cast<unsigned long>(ansId));
-                // Keep WAITING visible until the very first text/bitmap chunk arrives
+                Serial.printf("[FEED] START id=%lu (hard clear)\n", static_cast<unsigned long>(ansId));
+                // Reset waitingStartMs freshly on every STREAM_START
                 enterWaiting("Думаю");
             }
             break;
@@ -364,6 +367,7 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
             if (frame.len > 4 && frame.payload) {
                 const uint32_t ansId = proto::readU32LE(frame.payload);
                 feed.appendText(ansId, reinterpret_cast<const char*>(&frame.payload[4]), frame.len - 4);
+                waitingStartMs = millis(); // Keep alive while chunks flow
                 setScreenMode(UiScreenMode::FEED);
                 oled.setPowerSave(false);
                 oledDirty = true;
@@ -379,6 +383,7 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
                 const uint16_t rleLen = proto::readU16LE(&frame.payload[8]);
                 if (10U + rleLen <= frame.len) {
                     if (feed.appendBitmapRle(ansId, blockIdx, w, h, &frame.payload[10], rleLen)) {
+                        waitingStartMs = millis();
                         setScreenMode(UiScreenMode::FEED);
                         oled.setPowerSave(false);
                         oledDirty = true;
@@ -653,9 +658,11 @@ void loop() {
 
     // Safety timeout on WAITING so screen never spins forever
     if (screenMode == UiScreenMode::WAITING && (now - waitingStartMs >= WAITING_TIMEOUT_MS)) {
-        Serial.println("[UI] WAITING timeout (30s) -> showing timeout notice");
+        Serial.println("[UI] WAITING timeout (30s) -> isolated status notice");
         previewAccepted = false;
         feed.setStreaming(false);
+        feed.clear(0);
+        feed.scrollToTop();
         feed.setPlainText("Таймаут ответа");
         setScreenMode(UiScreenMode::FEED);
         oledDirty = true;
@@ -687,8 +694,9 @@ void loop() {
         oledDirty = true;
     }
 
-    // OLED refresh
-    if (oledDirty || (now - lastOledMs >= OLED_REFRESH_MS)) {
+    // OLED refresh (live redraw on dirty chunks throttled to >= 40ms to avoid I2C stall)
+    const uint32_t sinceLastOled = now - lastOledMs;
+    if ((oledDirty && sinceLastOled >= OLED_MIN_FRAME_MS) || (sinceLastOled >= OLED_REFRESH_MS)) {
         lastOledMs = now;
         oledDirty = false;
 

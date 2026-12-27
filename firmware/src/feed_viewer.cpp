@@ -82,8 +82,9 @@ void FeedViewer::appendText(uint32_t answerId, const char* utf8, size_t len) {
                       static_cast<unsigned long>(answerId_));
         return;
     }
+    // Never glue a real answer (answerId != 0) onto a local status notice (answerId_ == 0)!
     if (answerId != 0 && answerId_ == 0) {
-        answerId_ = answerId;
+        clear(answerId);
     } else if (answerId > answerId_) {
         clear(answerId);
     }
@@ -145,7 +146,12 @@ bool FeedViewer::appendBitmapRle(uint32_t answerId, uint16_t blockIdx, uint8_t w
     if (entryCount_ >= MAX_ENTRIES) return false;
 
     if (answerId != 0 && answerId_ != 0 && answerId < answerId_) return false;
-    if (answerId > answerId_) clear(answerId);
+    // Never glue a bitmap from a real answer onto a local status notice (answerId_ == 0)
+    if (answerId != 0 && answerId_ == 0) {
+        clear(answerId);
+    } else if (answerId > answerId_) {
+        clear(answerId);
+    }
 
     const size_t rowBytes = (static_cast<size_t>(width) + 7) / 8;
     const size_t expectedBytes = rowBytes * static_cast<size_t>(height);

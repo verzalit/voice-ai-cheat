@@ -1,6 +1,7 @@
 package com.voiceaicheat.app.gemini
 
 import android.util.Base64
+import com.voiceaicheat.app.data.SettingsStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
@@ -53,20 +54,12 @@ class GeminiStreamingClient {
         .connectionPool(ConnectionPool(2, 20, TimeUnit.SECONDS))
         .build()
 
-    private val baseSystemRule =
-        "Ты компактная шпаргалка на OLED-экране 128x64. Отвечай на русском языке максимально кратко, точно и по делу, без воды и вступлений. " +
-            "НЕ используй Markdown-разметку: никаких **, __, #, * для выделения или списков. Используй обычный текст, дефис '-' или нумерацию '1.'. " +
-            "Не используй Markdown-таблицы и не оборачивай обычные числа в знаки $. " +
-            "Для формул в точных науках используй LaTeX отдельной строкой (\\frac, \\sqrt, ^{}, _{}, \\begin{cases}...\\end{cases}, \\begin{bmatrix}...\\end{bmatrix}). " +
-            "Перед любым графиком ВСЕГДА сначала выводи компактную таблицу из 5 целых точек двумя строками: 'x: -2 | -1 | 0 | 1 | 2' и 'y: 4 | 1 | 0 | 1 | 4'. " +
-            "Сам график функции выводи отдельной строкой: 'PLOT: выражение @ xmin, xmax' (до 2 функций через ';'). " +
-            "Если в аудио только тишина, фоновое шипение, клики или неразборчивый шум без осмысленной речи — верни СТРОГО: CMD:SILENCE"
-
     suspend fun streamAnswer(
         apiKey: String,
         primaryModel: String,
         fallbackModel: String,
         thinkingLevel: String,
+        masterSystemPrompt: String?,
         subjectName: String?,
         subjectPrompt: String?,
         subpromptInstruction: String?,
@@ -87,6 +80,7 @@ class GeminiStreamingClient {
             apiKey = apiKey,
             model = firstModel,
             thinkingLevel = thinkingLevel,
+            masterSystemPrompt = masterSystemPrompt,
             subjectName = subjectName,
             subjectPrompt = subjectPrompt,
             subpromptInstruction = subpromptInstruction,
@@ -118,6 +112,7 @@ class GeminiStreamingClient {
             apiKey = apiKey,
             model = backupModel,
             thinkingLevel = thinkingLevel,
+            masterSystemPrompt = masterSystemPrompt,
             subjectName = subjectName,
             subjectPrompt = subjectPrompt,
             subpromptInstruction = subpromptInstruction,
@@ -134,6 +129,7 @@ class GeminiStreamingClient {
         apiKey: String,
         model: String,
         thinkingLevel: String,
+        masterSystemPrompt: String?,
         subjectName: String?,
         subjectPrompt: String?,
         subpromptInstruction: String?,
@@ -144,10 +140,15 @@ class GeminiStreamingClient {
         onTtft: (Long) -> Unit,
         onChunk: (String) -> Unit
     ): Result<StreamResult> {
-        val systemBuilder = StringBuilder(baseSystemRule)
+        val masterRule = masterSystemPrompt?.trim()?.takeIf { it.isNotEmpty() }
+            ?: SettingsStore.DEFAULT_MASTER_SYSTEM_PROMPT
+        val systemBuilder = StringBuilder(masterRule)
         if (!subjectName.isNullOrBlank()) systemBuilder.append("\nПредмет: ").append(subjectName)
         if (!subjectPrompt.isNullOrBlank()) systemBuilder.append("\n").append(subjectPrompt)
         if (!subpromptInstruction.isNullOrBlank()) systemBuilder.append("\nИнструкция: ").append(subpromptInstruction)
+        if (wavBytes != null && wavBytes.isNotEmpty()) {
+            systemBuilder.append("\nЕсли в аудио только тишина, шипение, клики или шум без речи — верни СТРОГО: CMD:SILENCE")
+        }
 
         val parts = JSONArray()
         if (wavBytes != null && wavBytes.isNotEmpty()) {
@@ -238,7 +239,7 @@ class GeminiStreamingClient {
                     }
 
                     val bytes = raw.toByteArray(Charsets.UTF_8)
-                    if (!force && bytes.size < 20) return
+                    if (!force && bytes.size < 10) return
 
                     val cut = if (!force && raw.length > 10) {
                         maxOf(raw.lastIndexOf(' '), raw.lastIndexOf('\n'))

@@ -159,4 +159,38 @@ class RenderAndProtocolTest {
         val prompt = GroqWhisperClient.buildPrompt("A".repeat(250), "Математика", "Графики")
         assertTrue(prompt.length <= 200)
     }
+
+    @Test
+    fun optimisticStreamingEmitsWordsBeforeNewline() {
+        val emitted = mutableListOf<String>()
+        val dispatcher = HybridStreamDispatcher(
+            onText = { emitted.add(it) },
+            onBitmap = { _, _, _ -> }
+        )
+        // Feed plain Russian prose WITHOUT a trailing '\n'
+        dispatcher.feedDelta("Кора мозга отвечает за ")
+        dispatcher.feedDelta("высшие функции человека")
+        assertTrue("Expected words streamed BEFORE newline, got: $emitted", emitted.isNotEmpty())
+        val streamedBeforeNewline = emitted.joinToString("")
+        assertTrue(streamedBeforeNewline.contains("Кора мозга"))
+        dispatcher.finish()
+        val full = emitted.joinToString("")
+        assertTrue(full.contains("высшие функции человека"))
+    }
+
+    @Test
+    fun duplicateSeqFramesAreFilteredOutFromAudioStream() {
+        val tracker = ProtocolCodec.SeqTracker()
+        val accepted = mutableListOf<Int>()
+        val incomingSeqs = listOf(1, 2, 2, 3, 3, 3, 4)
+        for (seq in incomingSeqs) {
+            val res = tracker.check(seq)
+            if (!res.isDuplicate) {
+                accepted.add(seq)
+            }
+        }
+        assertEquals(listOf(1, 2, 3, 4), accepted)
+        assertEquals(3L, tracker.totalDuplicates)
+        assertEquals(0L, tracker.totalGaps)
+    }
 }

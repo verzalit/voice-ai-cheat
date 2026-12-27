@@ -3,16 +3,21 @@ package com.voiceaicheat.app.render
 import android.graphics.Bitmap
 
 /**
- * Splits a live Gemini SSE stream into:
- * - Clean plain text chunks (ZERO raw '$' or LaTeX commands ever leak into STREAM_TEXT_CHUNK!)
- * - Crisp 2D DejaVuSans 1-bit XBM blocks (formulas, inline $...$ expressions with _/^/\\frac/\\sqrt,
- *   cases/bmatrix systems, open coordinate tables, clean plots).
+ * Optimistic real-time hybrid stream splitter:
+ * - Plain text lines WITHOUT formula/table/plot triggers stream WORD-BY-WORD immediately
+ *   (~14-24 byte chunks at space/punctuation boundaries) without waiting for '\n'!
+ * - Lines containing '$', '\', '^', '_', '|', '√' or starting with 'PLOT:' / 'x:' / 'y:'
+ *   switch to buffered mode until newline/end-of-env, render as crisp 1-bit DejaVuSans XBM,
+ *   and emit STREAM_BITMAP_RLE.
+ * - Zero raw Markdown ('**', '__', leading '# ', '* ') or '$' ever leaks into STREAM_TEXT_CHUNK.
  */
 class HybridStreamDispatcher(
     private val onText: (String) -> Unit,
     private val onBitmap: (bitmap: Bitmap, encoded: BitmapXbmRleEncoder.EncodedXbm, label: String) -> Unit
 ) {
     private val lineBuf = StringBuilder()
+    private var lineStreamedAny = false
+    private var lineBufferingSpecial = false
     private var inLatexEnv = false
     private val envBuf = StringBuilder()
     private var pendingTableRowX: String? = null
@@ -22,9 +27,10 @@ class HybridStreamDispatcher(
             if (ch == '\n') {
                 val line = lineBuf.toString()
                 lineBuf.clear()
-                processLine(line)
+                finishCurrentLine(line)
             } else if (ch != '\r') {
                 lineBuf.append(ch)
+                maybeFlushOptimisticWord()
             }
         }
     }
@@ -33,7 +39,7 @@ class HybridStreamDispatcher(
         if (lineBuf.isNotEmpty()) {
             val rest = lineBuf.toString()
             lineBuf.clear()
-            processLine(rest)
+            finishCurrentLine(rest)
         }
         if (inLatexEnv && envBuf.isNotEmpty()) {
             emitFormulaBlock(envBuf.toString())
@@ -46,14 +52,75 @@ class HybridStreamDispatcher(
         }
     }
 
-    private fun processLine(rawLine: String) {
+    private fun maybeFlushOptimisticWord() {
+        if (inLatexEnv || lineBufferingSpecial || pendingTableRowX != null) return
+
+        val cur = lineBuf.toString()
+        if (cur.isEmpty()) return
+
+        // Hold trailing single '*' or '_' in case the next char completes '**' or '__'
+        if (cur.endsWith('*') || (cur.endsWith('_') && !cur.endsWith("__"))) return
+
+        // If any formula/table/plot trigger appears, switch this line into buffered mode
+        if (hasSpecialTrigger(cur)) {
+            lineBufferingSpecial = true
+            return
+        }
+
+        // Wait until leading Markdown prefix ("### ", "* ", "**") or directive prefix ("PLOT:", "x:", "y:") is unambiguous
+        val trimmedStart = cur.trimStart()
+        if (!lineStreamedAny) {
+            if (trimmedStart.isEmpty()) return
+            val first = trimmedStart[0]
+            if (first == '#' && !trimmedStart.contains(' ')) return
+            if (first == '*' && trimmedStart.length < 2) return
+            if (trimmedStart.equals("x", ignoreCase = true) ||
+                trimmedStart.equals("y", ignoreCase = true) ||
+                "PLOT:".startsWith(trimmedStart.uppercase())
+            ) {
+                return
+            }
+        }
+
+        // Check if we have enough bytes (~14-24) up to a word/punctuation boundary
+        val byteLen = cur.toByteArray(Charsets.UTF_8).size
+        if (byteLen < 14) return
+
+        // Find last safe word boundary (space or punctuation followed by space)
+        val cutIdx = findWordBoundary(cur)
+        if (cutIdx <= 0) return
+
+        val pieceRaw = cur.substring(0, cutIdx)
+        val remaining = cur.substring(cutIdx)
+        // Strip Markdown cleanly on the first chunk of a line (leading '#', '* ' -> '- ') and inline '**'/'__'
+        val pieceClean = if (!lineStreamedAny) {
+            stripMarkdownInlinePreserveTrailingSpace(pieceRaw, stripLeading = true)
+        } else {
+            stripMarkdownInlinePreserveTrailingSpace(pieceRaw, stripLeading = false)
+        }
+
+        lineBuf.clear()
+        lineBuf.append(remaining)
+        lineStreamedAny = true
+
+        if (pieceClean.isNotEmpty()) {
+            onText(pieceClean.replace("$$", "").replace("$", ""))
+        }
+    }
+
+    private fun finishCurrentLine(rawLine: String) {
+        val wasStreamed = lineStreamedAny
+        val wasSpecial = lineBufferingSpecial
+        lineStreamedAny = false
+        lineBufferingSpecial = false
+
         val trimmed = rawLine.trim()
         if (trimmed.isEmpty()) {
             if (inLatexEnv) envBuf.append('\n') else onText("\n")
             return
         }
 
-        // Accumulate multi-line \begin{cases}...\end{cases} or \begin{bmatrix}...\end{bmatrix}
+        // Multi-line LaTeX environment accumulation
         if (inLatexEnv) {
             envBuf.append('\n').append(trimmed)
             if (trimmed.contains("\\end{cases}") || trimmed.contains("\\end{bmatrix}")) {
@@ -61,6 +128,13 @@ class HybridStreamDispatcher(
                 envBuf.clear()
                 inLatexEnv = false
             }
+            return
+        }
+
+        // Already streamed part of this line optimistically — flush tail cleanly!
+        if (wasStreamed && !wasSpecial) {
+            val tail = stripMarkdownAndDollars(rawLine)
+            onText(if (tail.isNotEmpty()) "$tail\n" else "\n")
             return
         }
 
@@ -105,16 +179,17 @@ class HybridStreamDispatcher(
             return
         }
 
-        // Any line with real LaTeX / subscript / superscript / inline math formula -> render 1-bit block
         val cleanLine = stripMarkdown(trimmed)
         when (val classified = classifyLine(cleanLine)) {
-            is LineAction.RenderMath -> emitFormulaBlock(classified.expression)
+            is LineAction.RenderMath -> {
+                if (wasStreamed) onText("\n")
+                emitFormulaBlock(classified.expression)
+            }
             is LineAction.PlainText -> onText(classified.cleanText + "\n")
         }
     }
 
     private fun emitFormulaBlock(latex: String) {
-        // Strip Markdown markers and inline '$' delimiters while preserving LaTeX commands
         val clean = stripMarkdown(latex).replace("$$", "").replace("$", "").trim()
         val bmp = MathCanvasRenderer.renderFormula(clean)
         val enc = BitmapXbmRleEncoder.encodeBitmap(bmp)
@@ -132,10 +207,41 @@ class HybridStreamDispatcher(
         private val LEADING_HASH_RE = Regex("""^#{1,6}\s+""")
         private val LEADING_STAR_BULLET_RE = Regex("""^\*\s+""")
 
-        /**
-         * Strips Markdown formatting ("**", "__", leading "# ", "* " -> "- ") cleanly.
-         * Applied before sending ANY text chunk to OLED or rendering ANY formula block.
-         */
+        fun hasSpecialTrigger(text: String): Boolean {
+            // Strip Markdown "__" so bold/underline markers never falsely trigger subscript buffering
+            val clean = text.replace("__", "")
+            for (ch in clean) {
+                if (ch == '$' || ch == '\\' || ch == '^' || ch == '_' || ch == '|' || ch == '√') {
+                    return true
+                }
+            }
+            val t = clean.trimStart()
+            return t.startsWith("PLOT:", ignoreCase = true) ||
+                t.startsWith("x:", ignoreCase = true) ||
+                t.startsWith("y:", ignoreCase = true)
+        }
+
+        private fun findWordBoundary(s: String): Int {
+            for (i in s.lastIndex downTo 1) {
+                val c = s[i]
+                if (c == ' ') return i + 1
+                if ((c == ',' || c == '.' || c == ';' || c == ':' || c == '!' || c == '?') && i < s.lastIndex) {
+                    return i + 1
+                }
+            }
+            return -1
+        }
+
+        private fun stripMarkdownInlinePreserveTrailingSpace(raw: String, stripLeading: Boolean): String {
+            var s = raw.replace("**", "").replace("__", "")
+            if (stripLeading) {
+                val leadTrim = s.trimStart()
+                s = LEADING_HASH_RE.replace(leadTrim, "")
+                s = LEADING_STAR_BULLET_RE.replace(s, "- ")
+            }
+            return s
+        }
+
         fun stripMarkdown(raw: String): String {
             var s = raw.replace("**", "").replace("__", "")
             s = LEADING_HASH_RE.replace(s, "")
@@ -152,7 +258,7 @@ class HybridStreamDispatcher(
         }
 
         fun looksLike2dFormula(line: String): Boolean {
-            if (line.contains("\\frac") || line.contains("\\sqrt") ||
+            if (line.contains("\\frac") || line.contains("\\sqrt") || line.contains('√') ||
                 line.contains("\\int") || line.contains("\\sum") || line.contains("\\prod") ||
                 line.contains("\\begin{")
             ) return true
@@ -162,28 +268,21 @@ class HybridStreamDispatcher(
             return false
         }
 
-        /**
-         * Strips trivial "$1$" / "$x$" wrappers cleanly to plain text.
-         * Never leaves any raw '$' or LaTeX command inside PlainText output!
-         */
         fun classifyLine(rawLine: String): LineAction {
             val trimmed = stripMarkdown(rawLine)
             if (looksLike2dFormula(trimmed)) {
                 return LineAction.RenderMath(trimmed)
             }
 
-            // Check every inline $...$ span
             val matches = INLINE_MATH_RE.findAll(trimmed).toList()
             if (matches.isNotEmpty()) {
                 val hasComplexMath = matches.any { HAS_MATH_SYNTAX_RE.containsMatchIn(it.groupValues[1]) }
                 if (hasComplexMath) {
                     return LineAction.RenderMath(trimmed)
                 }
-                // Simple "$1$", "$x$", "$2 + 2 = 4$" -> cleanly strip '$'
                 return LineAction.PlainText(stripSimpleDollars(trimmed))
             }
 
-            // Safety net: strip any stray '$' or Markdown leak
             return LineAction.PlainText(stripSimpleDollars(trimmed))
         }
 

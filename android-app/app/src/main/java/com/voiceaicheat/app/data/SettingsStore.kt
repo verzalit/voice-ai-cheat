@@ -9,7 +9,8 @@ import com.voiceaicheat.app.protocol.ProtocolCodec
 data class AppSettings(
     val apiKey: String = "",
     val groqApiKey: String = "",
-    val sttEngine: String = SettingsStore.STT_ENGINE_GROQ_TURBO,
+    val sttEngine: String = SettingsStore.STT_ENGINE_GROQ_V3,
+    val masterSystemPrompt: String = SettingsStore.DEFAULT_MASTER_SYSTEM_PROMPT,
     val primaryModel: String = "gemini-4-hydrogen",
     val fallbackModel: String = "gemini-3.5-flash-lite",
     val sttModel: String = "gemini-3.5-flash-lite",
@@ -49,7 +50,9 @@ class SettingsStore(context: Context) {
         return AppSettings(
             apiKey = prefs.getString(KEY_API_KEY, "") ?: "",
             groqApiKey = prefs.getString(KEY_GROQ_API_KEY, "") ?: "",
-            sttEngine = prefs.getString(KEY_STT_ENGINE, STT_ENGINE_GROQ_TURBO) ?: STT_ENGINE_GROQ_TURBO,
+            sttEngine = prefs.getString(KEY_STT_ENGINE, STT_ENGINE_GROQ_V3) ?: STT_ENGINE_GROQ_V3,
+            masterSystemPrompt = prefs.getString(KEY_MASTER_PROMPT, DEFAULT_MASTER_SYSTEM_PROMPT)
+                ?.takeIf { it.isNotBlank() } ?: DEFAULT_MASTER_SYSTEM_PROMPT,
             primaryModel = prefs.getString(KEY_PRIMARY_MODEL, "gemini-4-hydrogen") ?: "gemini-4-hydrogen",
             fallbackModel = prefs.getString(KEY_FALLBACK_MODEL, "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite",
             sttModel = prefs.getString(KEY_STT_MODEL, "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite",
@@ -67,6 +70,7 @@ class SettingsStore(context: Context) {
             .putString(KEY_API_KEY, settings.apiKey.trim())
             .putString(KEY_GROQ_API_KEY, settings.groqApiKey.trim())
             .putString(KEY_STT_ENGINE, settings.sttEngine)
+            .putString(KEY_MASTER_PROMPT, settings.masterSystemPrompt.trim().ifEmpty { DEFAULT_MASTER_SYSTEM_PROMPT })
             .putString(KEY_PRIMARY_MODEL, settings.primaryModel.trim().ifEmpty { "gemini-4-hydrogen" })
             .putString(KEY_FALLBACK_MODEL, settings.fallbackModel.trim().ifEmpty { "gemini-3.5-flash-lite" })
             .putString(KEY_STT_MODEL, settings.sttModel.trim().ifEmpty { "gemini-3.5-flash-lite" })
@@ -83,6 +87,7 @@ class SettingsStore(context: Context) {
         private const val KEY_API_KEY = "gemini_api_key"
         private const val KEY_GROQ_API_KEY = "groq_api_key"
         private const val KEY_STT_ENGINE = "stt_engine"
+        private const val KEY_MASTER_PROMPT = "master_system_prompt"
         private const val KEY_PRIMARY_MODEL = "primary_model"
         private const val KEY_FALLBACK_MODEL = "fallback_model"
         private const val KEY_STT_MODEL = "stt_model"
@@ -96,6 +101,14 @@ class SettingsStore(context: Context) {
         const val STT_ENGINE_GROQ_TURBO = "groq_turbo"
         const val STT_ENGINE_GROQ_V3 = "groq_v3"
         const val STT_ENGINE_GEMINI = "gemini"
+
+        const val DEFAULT_MASTER_SYSTEM_PROMPT =
+            "Ты компактный академический помощник для мини-экрана (уровень 10-11 класса и вуза). Вопрос получен через распознавание тихого русского шёпота и часто содержит сильные фонетические искажения, опечатки и сбитые слова (например: «тора мозга»/«карапуста» -> «кора мозга», «трепи плюс три» -> «три плюс три», «3 км» в математике -> «тригонометрия»).\n" +
+                "ГЛАВНЫЕ ПРАВИЛА:\n" +
+                "1. НИКОГДА не возмущайся, не пиши «Упс», «Уточните вопрос», «Такого термина не существует» и не проси переспросить! Всегда молча угадывай наиболее вероятный смысл в контексте активного предмета и сразу давай полезный ответ по делу.\n" +
+                "2. Если в вопросе только название темы (например «тригонометрия»), сразу выдай 4–6 ключевых формул или фактов по этой теме.\n" +
+                "3. Отвечай максимально кратко, без воды и вступлений. НИКАКОГО Markdown (никаких **, __, #, * для списков).\n" +
+                "4. В точных науках пиши шаги формулами LaTeX (\\frac, \\sqrt, ^{}, _{}, \\begin{cases}), а для графиков сначала таблицу 5 точек (x: ... | ... / y: ... | ...), затем с новой строки PLOT: выражение @ xmin, xmax."
 
         val MODEL_PRESETS = listOf(
             "gemini-4-hydrogen",

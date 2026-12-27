@@ -294,10 +294,11 @@ bool BleTransport::sendFrame(proto::PacketType type, const uint8_t* payload, uin
         }
     }
 
-    // Commit SEQ strictly when the frame was delivered to the BLE stack
-    if (ok) {
+    // Commit SEQ whenever ANY byte was sent to BLE stack so a partial retry never duplicates seq
+    if (ok || offset > 0) {
         txSeq_ = static_cast<uint16_t>(seq + 1);
-    } else {
+    }
+    if (!ok) {
         Serial.printf("[BLE] TX FAIL type=0x%02X seq=%u offset=%u/%u\n",
                       static_cast<unsigned>(type),
                       static_cast<unsigned>(seq),

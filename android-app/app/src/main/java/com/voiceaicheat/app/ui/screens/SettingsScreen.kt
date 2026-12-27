@@ -51,6 +51,7 @@ fun SettingsScreen(
     var apiKey by remember { mutableStateOf(settings.apiKey) }
     var groqApiKey by remember { mutableStateOf(settings.groqApiKey) }
     var sttEngine by remember { mutableStateOf(settings.sttEngine) }
+    var masterSystemPrompt by remember { mutableStateOf(settings.masterSystemPrompt) }
     var showKey by remember { mutableStateOf(false) }
     var primaryModel by remember { mutableStateOf(settings.primaryModel) }
     var fallbackModel by remember { mutableStateOf(settings.fallbackModel) }
@@ -124,8 +125,8 @@ fun SettingsScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 listOf(
-                    SettingsStore.STT_ENGINE_GROQ_TURBO to "Groq Turbo",
                     SettingsStore.STT_ENGINE_GROQ_V3 to "Groq v3",
+                    SettingsStore.STT_ENGINE_GROQ_TURBO to "Groq Turbo",
                     SettingsStore.STT_ENGINE_GEMINI to "Gemini"
                 ).forEach { (id, label) ->
                     GlassChip(
@@ -211,6 +212,7 @@ fun SettingsScreen(
                             apiKey = apiKey,
                             groqApiKey = groqApiKey,
                             sttEngine = sttEngine,
+                            masterSystemPrompt = masterSystemPrompt,
                             primaryModel = primaryModel,
                             fallbackModel = fallbackModel,
                             sttModel = sttModel,
@@ -222,6 +224,53 @@ fun SettingsScreen(
                     )
                 }
             )
+        }
+
+        // 2) Master System Prompt
+        GlassCard(accentGlow = GlassColors.Emerald) {
+            Text("Главный системный промпт", color = GlassColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            Spacer(Modifier.height(6.dp))
+            OutlinedTextField(
+                value = masterSystemPrompt,
+                onValueChange = { masterSystemPrompt = it },
+                label = { Text("Master System Prompt") },
+                minLines = 5,
+                maxLines = 10,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GlassOutlineButton(
+                    text = "Сбросить по умолчанию",
+                    accent = GlassColors.Coral,
+                    height = 36.dp,
+                    modifier = Modifier.weight(1f),
+                    onClick = { masterSystemPrompt = SettingsStore.DEFAULT_MASTER_SYSTEM_PROMPT }
+                )
+                GlassOutlineButton(
+                    text = "Сохранить",
+                    accent = GlassColors.Emerald,
+                    height = 36.dp,
+                    modifier = Modifier.weight(0.7f),
+                    onClick = {
+                        onSaveSettings(
+                            settings.copy(
+                                apiKey = apiKey,
+                                groqApiKey = groqApiKey,
+                                sttEngine = sttEngine,
+                                masterSystemPrompt = masterSystemPrompt,
+                                primaryModel = primaryModel,
+                                fallbackModel = fallbackModel,
+                                sttModel = sttModel,
+                                thinkingLevel = thinkingLevel,
+                                queryMode = queryMode,
+                                micSensitivity = micSensitivity,
+                                audioCodec = audioCodec
+                            )
+                        )
+                    }
+                )
+            }
         }
 
         // 2) Hardware board settings

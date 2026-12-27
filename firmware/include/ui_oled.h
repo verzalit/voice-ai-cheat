@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "protocol.h"
 #include "feed_viewer.h"
+#include "oled_keyboard.h"
 
 enum class UiScreenMode : uint8_t {
     IDLE = 0,
@@ -14,6 +15,7 @@ enum class UiScreenMode : uint8_t {
     FEED,
     MENU,
     BOSS_BLANK,
+    KEYBOARD,
 };
 
 struct UiSnapshot {
@@ -77,7 +79,7 @@ public:
     void setPowerSave(bool off);
     bool isI2cOk() const { return i2cOk_; }
 
-    void render(const UiSnapshot& snap, FeedViewer& feed);
+    void render(const UiSnapshot& snap, FeedViewer& feed, const OledKeyboard& keyboard);
 
 private:
     void renderIdle(const UiSnapshot& snap);

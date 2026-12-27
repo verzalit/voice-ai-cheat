@@ -1,4 +1,4 @@
-# Voice AI Cheat — Binary Protocol Specification (v0.10)
+# Voice AI Cheat — Binary Protocol Specification (v0.11)
 
 Единый транспортно-независимый бинарный протокол поверх абстракции `ITransport` (**BLE 5.0 GATT** / будущий **Wi-Fi TCP/WebSocket**).
 
@@ -46,9 +46,9 @@
 | `0x14` | `CONTEXT_SELECT` | ESP32 ↔ Phone | Смена активного `subject_id` / `subprompt_id` |
 | `0x15` | `SUBPROMPT_VOICE_START` | ESP32 → Phone | Следующая запись создаёт новый подпромпт в активном предмете |
 | `0x16` | `TIME_SYNC` | Phone → ESP32 | Синхронизация времени (6 Б: `utc_sec: u32 LE`, `tz_offset_min: i16 LE`) |
-| `0x17` | `UI_LAYOUT_SET` | Phone → ESP32 | Записать конфиг OLED-интерфейса `UiLayoutConfig` v2 в NVS (20 Б, совместимо с v1 16 Б) |
+| `0x17` | `UI_LAYOUT_SET` | Phone → ESP32 | Записать конфиг OLED-интерфейса `UiLayoutConfig` v3 в NVS (21 Б, совместимо с v1 16 Б / v2 20 Б) |
 | `0x18` | `UI_LAYOUT_GET` | Phone → ESP32 | Запросить текущий `UiLayoutConfig` (0 Б) |
-| `0x19` | `UI_LAYOUT_STATE` | ESP32 → Phone | Текущий `UiLayoutConfig` v2 (20 Б) |
+| `0x19` | `UI_LAYOUT_STATE` | ESP32 → Phone | Текущий `UiLayoutConfig` v3 (21 Б) |
 | `0x20` | `DISPLAY_TEXT` | Phone → ESP32 | Прямой вывод UTF-8 текста на OLED |
 | `0x21` | `PROMPT_PREVIEW` | Phone → ESP32 | Распознанный вопрос для «Проверки» (`auto_send_sec` + UTF-8) |
 | `0x22` | `PROMPT_CONFIRM` | ESP32 → Phone | `1=CONFIRM`, `0=CANCEL` |
@@ -56,6 +56,7 @@
 | `0x24` | `STREAM_TEXT_CHUNK` | Phone → ESP32 | Чанк текста (`answer_id: u32` + UTF-8 с `**жирным**`) |
 | `0x25` | `STREAM_BITMAP_RLE` | Phone → ESP32 | 1-bit XBM изображение (формула/таблица/график) в PackBits RLE |
 | `0x26` | `STREAM_END` | Phone → ESP32 | Завершение ответа (5 Б + опционально UTF-8 `title` до 32 Б) |
+| `0x27` | `TEXT_QUERY_SEND` | ESP32 → Phone | Текстовый вопрос с OLED-клавиатуры (`flags`, `chat_id`, UTF-8 до 256 Б) |
 | `0x30` | `TELEMETRY` | ESP32 → Phone | Телеметрия (13 Б: `uptime_s`, `psram_free_kb`, `rssi_dbm`, `state`, `bat_mv`, `bat_pct`) |
 | `0x40` | `HISTORY_INDEX_SYNC` | Phone → ESP32 | Индекс чатов с телефона (`count: u8` + до 40 записей) |
 | `0x41` | `HISTORY_LOAD_REQ` | ESP32 → Phone | Запрос загрузки чата с телефона (4 Б: `chat_id: u32 LE`) |
@@ -63,47 +64,57 @@
 | `0x43` | `CACHE_LIMIT_SET` | Phone → ESP32 | Лимит кэша чатов в LittleFS (2 Б: `limit_kb: u16 LE`, `64..2048`, default `512`) |
 | `0x44` | `NOTE_UPSERT` | Phone → ESP32 | Запись/обновление оффлайн-заметки (чанками в `/notes/<noteId>.txt`) |
 | `0x45` | `NOTE_DELETE` | Phone → ESP32 | Удаление оффлайн-заметки (2 Б: `note_id: u16 LE`) |
+| `0x46` | `KEYBOARD_CONFIG_SET` | Phone → ESP32 | Сохранить раскладки и параметры автоповтора OLED-клавиатуры в `/kb_cfg.bin` |
+| `0x47` | `KEYBOARD_CONFIG_GET` | Phone → ESP32 | Запросить текущий `KeyboardConfig` (0 Б) |
+| `0x48` | `KEYBOARD_CONFIG_STATE` | ESP32 → Phone | Текущий `KeyboardConfig` (до 1450 Б) |
 
 ---
 
-## 4. Изменения и новые пакеты v0.10
+## 4. Изменения и новые пакеты v0.11
 
-### `0x01 AUDIO_START` (16 байт, совместимо с 7/11 Б)
-- `[0..3]` `sample_rate: u32 LE` (default `16000`)
-- `[4]` `codec: u8` (`0=RAW_PCM_16`, `1=IMA_ADPCM`)
-- `[5..6]` `block_samples: u16 LE`
-- `[7..10]` `session_id: u32 LE`
-- `[11]` `flags: u8` (`bit0=1` — продолжение диалога)
-- `[12..15]` `chat_id: u32 LE` (`0` = новый чат)
+### `0x27 TEXT_QUERY_SEND` (ESP32 → Phone)
+- `[0]` `flags: u8` (`bit0 = 1` — продолжение диалога, `bit1 = 1` — отредактированный `PROMPT_PREVIEW`)
+- `[1..4]` `chat_id: u32 LE` (`0` = новый чат)
+- `[5..]` UTF-8 текст вопроса (до `256` байт).
 
-### `0x23 STREAM_START` (8 байт, совместимо с 4 Б)
-- `[0..3]` `answer_id: u32 LE`
-- `[4..7]` `chat_id: u32 LE` (опционально; `0` при 4 Б пакете v0.9)
+### `0x46 KEYBOARD_CONFIG_SET` / `0x47 KEYBOARD_CONFIG_GET` / `0x48 KEYBOARD_CONFIG_STATE`
+Бинарный формат `KeyboardConfig` (также хранится в `/kb_cfg.bin` в LittleFS, всегда `<= 1450` байт):
+- `[0]` `version: u8` (`1`)
+- `[1..2]` `repeat_ms: u16 LE` (интервал автопрокрутки при удержании `UP`/`DOWN`, `60..400`, default `130`)
+- `[3..4]` `hold_delay_ms: u16 LE` (пауза до начала автопрокрутки, `180..600`, default `320`)
+- `[5]` `math_subj_count: u8` (`0..12`), далее `math_subj_count` × `u16 LE` (`subject_id` предметов с автооткрытием математической раскладки)
+- `[next]` `text_key_count: u8` (`1..64`), далее для каждой клавиши: `len: u8` (`1..8`) + `utf8[len]`
+- `[next]` `math_key_count: u8` (`1..64`), далее для каждой клавиши: `len: u8` (`1..8`) + `utf8[len]`
 
-### `0x26 STREAM_END` (5 байт + опционально UTF-8 `title` до 32 Б)
-- `[0..3]` `answer_id: u32 LE`
-- `[4]` `status: u8` (`0=OK`, `1=ERROR`)
-- `[5..]` опциональный UTF-8 заголовок чата (до 32 Б), сохраняется в LittleFS вместе со снимком ответа при `status == 0`.
+Специальные однобайтовые служебные токены:
+- `0x20` (`" "`) — Пробел (на OLED рисуется `SPC`)
+- `0x08` (`"\b"`) — Backspace (удалить последний UTF-8 символ; на OLED рисуется `<-`)
+- `0x0F` — Переключить раскладку (на OLED рисуется `123` в текстовой и `АБВ` в математической)
+- `0x1B` — Отмена / выход без отправки (на OLED рисуется `ESC`)
 
-### `0x17 UI_LAYOUT_SET` / `0x19 UI_LAYOUT_STATE` — `UiLayoutConfig` v2 (20 байт, совместимо с v1 16 Б)
+### `0x17 UI_LAYOUT_SET` / `0x19 UI_LAYOUT_STATE` — `UiLayoutConfig` v3 (21 байт, совместимо с v1 16 Б / v2 20 Б)
 | Байты | Поле | Описание |
 | :--- | :--- | :--- |
-| `[0]` | `version` | Версия структуры (`2`) |
+| `[0]` | `version` | Версия структуры (`3`) |
 | `[1]` | `idleClockStyle` | `0=HIDDEN`, `1=LARGE_CENTER` (default), `2=COMPACT_TOP` |
 | `[2]` | `signalStyle` | `0=HIDDEN`, `1=ICON_BARS` (default), `2=ICON_PLUS_DBM` |
 | `[3]` | `batteryStyle` | `0=HIDDEN`, `1=ICON_ONLY` (default), `2=ICON_PLUS_PCT`, `3=ICON_PLUS_VOLTS` |
 | `[4]` | `showContextOnIdle` | `0=OFF`, `1=ON` (default) |
 | `[5]` | `waitingMiniClock` | `0=OFF`, `1=ON` (default) |
 | `[6]` | `bossMode` | `0=BLACK_SCREEN` (default), `1=CLOCK_DISGUISE` |
-| `[7..8]` | `menuVisibleMask` | `u16 LE`, биты `0..8` пунктов меню (default `0x01FF`; `0` санитизируется в `0x01FF`) |
-| `[9..17]` | `menuOrder[9]` | Перестановка ID `0..8` (default `{0,1,2,3,4,5,6,7,8}`) |
-| `[18]` | `flags` | `bit0`: мелкая подсказка внизу IDLE при пустом подпромпте (default `0`) |
-| `[19]` | `reserved` | `0` |
+| `[7..8]` | `menuVisibleMask` | `u16 LE`, биты `0..9` пунктов меню (default `0x03FF`; `0` санитизируется в `0x03FF`) |
+| `[9..18]` | `menuOrder[10]` | Перестановка ID `0..9` (default `{0,1,9,2,3,4,5,6,7,8}`) |
+| `[19]` | `flags` | `bit0`: мелкая подсказка внизу IDLE при пустом подпромпте (default `0`) |
+| `[20]` | `reserved` | `0` |
 
-**ID пунктов корневого меню (v2):**
-`0` = Предмет, `1` = Подпромпт, `2` = История, `3` = Закрепить, `4` = Заметки, `5` = +Подпр. голосом, `6` = Режим, `7` = Яркость, `8` = Статус.
+**ID пунктов корневого меню (v3):**
+`0` = Предмет, `1` = Подпромпт, `2` = История, `3` = Закрепить, `4` = Заметки, `5` = +Подпр. голосом, `6` = Режим, `7` = Яркость, `8` = Статус, `9` = Клавиатура.
 
-При приёме старого 16-байтного `UiLayoutConfig` v1 старые ID `{0,1,2,3,4,5}` автоматически отображаются в `{0,1,5,6,7,8}`, а новые пункты `{2,3,4}` включаются по умолчанию.
+При приёме старых пакетов: v1 (16 Б) и v2 (20 Б) автоматически мигрируются к v3 с включённым пунктом `9` (`Клавиатура`).
+
+---
+
+## 5. Пакеты v0.10
 
 ### `0x40 HISTORY_INDEX_SYNC` (Phone → ESP32)
 - `[0]` `count: u8` (`0..40`)

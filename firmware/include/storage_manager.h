@@ -58,9 +58,15 @@ public:
     bool loadNote(uint16_t noteId, char* outBuf, size_t outCap, size_t& outLen) const;
     bool loadNoteToFeed(uint16_t noteId, FeedViewer& feed) const;
 
+    // Keyboard config: /kb_cfg.bin
+    bool saveKeyboardConfig(const uint8_t* data, size_t len);
+    bool loadKeyboardConfig(uint8_t* outBuf, size_t outCap, size_t& outLen) const;
+
 private:
     static constexpr const char* kChatsDir = "/chats";
     static constexpr const char* kNotesDir = "/notes";
+    static constexpr const char* kKbCfgPath = "/kb_cfg.bin";
+    static constexpr const char* kKbCfgTmpPath = "/kb_cfg.tmp";
     static constexpr uint32_t kChatMagic = 0x56434831UL; // "VCH1"
     static constexpr uint16_t kChatVersion = 1;
     static constexpr size_t kChatHeaderBytes = 52;

@@ -150,7 +150,7 @@ bool decodeTimeSync(const uint8_t* payload, size_t len, uint32_t& outUtcSec, int
 }
 
 void sanitizeUiLayout(UiLayoutConfig& cfg) {
-    cfg.version = 2;
+    cfg.version = 3;
     if (cfg.idleClockStyle > 2) cfg.idleClockStyle = 1;
     if (cfg.signalStyle > 2) cfg.signalStyle = 1;
     if (cfg.batteryStyle > 3) cfg.batteryStyle = 1;
@@ -160,7 +160,7 @@ void sanitizeUiLayout(UiLayoutConfig& cfg) {
     cfg.menuVisibleMask &= UI_MENU_DEFAULT_MASK;
     if (cfg.menuVisibleMask == 0) cfg.menuVisibleMask = UI_MENU_DEFAULT_MASK;
 
-    // Ensure menuOrder is a strict permutation of 0..8
+    // Ensure menuOrder is a strict permutation of 0..9
     bool seen[UI_MENU_ITEM_COUNT] = {};
     uint8_t cleanOrder[UI_MENU_ITEM_COUNT] = {};
     uint8_t pos = 0;
@@ -178,7 +178,7 @@ void sanitizeUiLayout(UiLayoutConfig& cfg) {
     cfg.reserved = 0;
 }
 
-size_t encodeUiLayoutState(const UiLayoutConfig& cfg, uint8_t out[20]) {
+size_t encodeUiLayoutState(const UiLayoutConfig& cfg, uint8_t out[21]) {
     UiLayoutConfig clean = cfg;
     sanitizeUiLayout(clean);
     out[0] = clean.version;
@@ -190,9 +190,9 @@ size_t encodeUiLayoutState(const UiLayoutConfig& cfg, uint8_t out[20]) {
     out[6] = clean.bossMode;
     writeU16LE(&out[7], clean.menuVisibleMask);
     memcpy(&out[9], clean.menuOrder, UI_MENU_ITEM_COUNT);
-    out[18] = clean.flags;
-    out[19] = 0;
-    return 20;
+    out[19] = clean.flags;
+    out[20] = 0;
+    return 21;
 }
 
 bool decodeUiLayoutSet(const uint8_t* payload, size_t len, UiLayoutConfig& outCfg) {
@@ -205,21 +205,44 @@ bool decodeUiLayoutSet(const uint8_t* payload, size_t len, UiLayoutConfig& outCf
     outCfg.waitingMiniClock = payload[5];
     outCfg.bossMode = payload[6];
 
-    if (len >= 20) {
+    if (len >= 21) {
         outCfg.menuVisibleMask = readU16LE(&payload[7]);
         memcpy(outCfg.menuOrder, &payload[9], UI_MENU_ITEM_COUNT);
+        outCfg.flags = payload[19];
+        outCfg.reserved = 0;
+    } else if (len >= 20) {
+        // Backward compatibility with v2 20-byte payload: insert item 9 (Keyboard) enabled
+        outCfg.menuVisibleMask = static_cast<uint16_t>((readU16LE(&payload[7]) & 0x01FFU) | (1U << 9));
+        uint8_t pos = 0;
+        bool inserted = false;
+        for (uint8_t i = 0; i < 9 && pos < UI_MENU_ITEM_COUNT; ++i) {
+            const uint8_t id = payload[9 + i];
+            if (id >= 9) continue;
+            outCfg.menuOrder[pos++] = id;
+            if (id == 1 && !inserted && pos < UI_MENU_ITEM_COUNT) {
+                outCfg.menuOrder[pos++] = 9;
+                inserted = true;
+            }
+        }
+        if (!inserted && pos < UI_MENU_ITEM_COUNT) {
+            outCfg.menuOrder[pos++] = 9;
+        }
+        while (pos < UI_MENU_ITEM_COUNT) {
+            outCfg.menuOrder[pos] = pos;
+            pos++;
+        }
         outCfg.flags = payload[18];
         outCfg.reserved = 0;
     } else {
         // Backward compatibility with v1 16-byte payload:
         // v1 IDs {0=Subject, 1=Subprompt, 2=+Voice, 3=Mode, 4=Bright, 5=Status}
-        // -> v2 IDs {0, 1, 5, 6, 7, 8}; new items {2=History, 3=Pin, 4=Notes} enabled by default.
-        static constexpr uint8_t kV1ToV2[6] = {0, 1, 5, 6, 7, 8};
+        // -> v3 IDs {0, 1, 5, 6, 7, 8}; new items {9=Keyboard, 2=History, 3=Pin, 4=Notes} enabled by default.
+        static constexpr uint8_t kV1ToV3[6] = {0, 1, 5, 6, 7, 8};
         const uint8_t oldMask = payload[7] & 0x3F;
-        uint16_t newMask = (1U << 2) | (1U << 3) | (1U << 4);
+        uint16_t newMask = (1U << 2) | (1U << 3) | (1U << 4) | (1U << 9);
         for (uint8_t oldId = 0; oldId < 6; ++oldId) {
             if (oldMask & (1U << oldId)) {
-                newMask |= static_cast<uint16_t>(1U << kV1ToV2[oldId]);
+                newMask |= static_cast<uint16_t>(1U << kV1ToV3[oldId]);
             }
         }
         outCfg.menuVisibleMask = newMask;
@@ -229,9 +252,10 @@ bool decodeUiLayoutSet(const uint8_t* payload, size_t len, UiLayoutConfig& outCf
         for (uint8_t i = 0; i < 6 && pos < UI_MENU_ITEM_COUNT; ++i) {
             const uint8_t oldId = payload[8 + i];
             if (oldId >= 6) continue;
-            const uint8_t v2Id = kV1ToV2[oldId];
-            outCfg.menuOrder[pos++] = v2Id;
-            if (v2Id == 1 && !insertedNew && (pos + 3 <= UI_MENU_ITEM_COUNT)) {
+            const uint8_t v3Id = kV1ToV3[oldId];
+            outCfg.menuOrder[pos++] = v3Id;
+            if (v3Id == 1 && !insertedNew && (pos + 4 <= UI_MENU_ITEM_COUNT)) {
+                outCfg.menuOrder[pos++] = 9;
                 outCfg.menuOrder[pos++] = 2;
                 outCfg.menuOrder[pos++] = 3;
                 outCfg.menuOrder[pos++] = 4;
@@ -239,8 +263,8 @@ bool decodeUiLayoutSet(const uint8_t* payload, size_t len, UiLayoutConfig& outCf
             }
         }
         if (!insertedNew) {
-            const uint8_t extras[3] = {2, 3, 4};
-            for (uint8_t e = 0; e < 3 && pos < UI_MENU_ITEM_COUNT; ++e) {
+            const uint8_t extras[4] = {9, 2, 3, 4};
+            for (uint8_t e = 0; e < 4 && pos < UI_MENU_ITEM_COUNT; ++e) {
                 outCfg.menuOrder[pos++] = extras[e];
             }
         }
@@ -254,6 +278,25 @@ bool decodeUiLayoutSet(const uint8_t* payload, size_t len, UiLayoutConfig& outCf
 
     sanitizeUiLayout(outCfg);
     return true;
+}
+
+size_t encodeTextQuerySend(uint8_t flags, uint32_t chatId, const char* utf8Text, uint8_t* outBuf, size_t outCap) {
+    if (!outBuf || outCap < 5) return 0;
+    outBuf[0] = flags;
+    writeU32LE(&outBuf[1], chatId);
+    size_t textLen = 0;
+    if (utf8Text && utf8Text[0] != '\0') {
+        size_t maxLen = outCap - 5;
+        if (maxLen > TEXT_QUERY_MAX_BYTES) maxLen = TEXT_QUERY_MAX_BYTES;
+        const size_t rawLen = strlen(utf8Text);
+        textLen = (rawLen < maxLen) ? rawLen : maxLen;
+        while (textLen > 0 && textLen < rawLen &&
+               ((static_cast<uint8_t>(utf8Text[textLen]) & 0xC0) == 0x80)) {
+            textLen--;
+        }
+        if (textLen > 0) memcpy(&outBuf[5], utf8Text, textLen);
+    }
+    return 5 + textLen;
 }
 
 size_t encodeHistoryLoadReq(uint32_t chatId, uint8_t out[4]) {

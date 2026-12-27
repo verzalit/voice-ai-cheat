@@ -653,3 +653,42 @@ bool StorageManager::loadNoteToFeed(uint16_t noteId, FeedViewer& feed) const {
     free(buf);
     return ok;
 }
+
+bool StorageManager::saveKeyboardConfig(const uint8_t* data, size_t len) {
+    if (!mounted_ || !data || len == 0 || len > proto::KEYBOARD_CONFIG_MAX_BYTES) return false;
+    File f = LittleFS.open(kKbCfgTmpPath, "w");
+    if (!f) return false;
+    const bool ok = writeFileExact(f, data, len);
+    f.close();
+    if (!ok) {
+        LittleFS.remove(kKbCfgTmpPath);
+        return false;
+    }
+    if (LittleFS.exists(kKbCfgPath)) LittleFS.remove(kKbCfgPath);
+    if (!LittleFS.rename(kKbCfgTmpPath, kKbCfgPath)) {
+        LittleFS.remove(kKbCfgTmpPath);
+        return false;
+    }
+    Serial.printf("[FS] Saved keyboard config (%luB)\n", static_cast<unsigned long>(len));
+    return true;
+}
+
+bool StorageManager::loadKeyboardConfig(uint8_t* outBuf, size_t outCap, size_t& outLen) const {
+    outLen = 0;
+    if (!mounted_ || !outBuf || outCap == 0) return false;
+    if (!LittleFS.exists(kKbCfgPath)) return false;
+    File f = LittleFS.open(kKbCfgPath, "r");
+    if (!f) return false;
+    const size_t fsize = f.size();
+    if (fsize == 0 || fsize > outCap) {
+        f.close();
+        return false;
+    }
+    const bool ok = readFileExact(f, outBuf, fsize);
+    f.close();
+    if (ok) {
+        outLen = fsize;
+        Serial.printf("[FS] Loaded keyboard config (%luB)\n", static_cast<unsigned long>(fsize));
+    }
+    return ok;
+}

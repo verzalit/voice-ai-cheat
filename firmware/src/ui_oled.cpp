@@ -142,7 +142,7 @@ void UiOled::drawStatusBar(const UiSnapshot& snap, bool showCenterClock, bool co
     }
 }
 
-void UiOled::render(const UiSnapshot& snap, FeedViewer& feed) {
+void UiOled::render(const UiSnapshot& snap, FeedViewer& feed, const OledKeyboard& keyboard) {
     if (snap.mode == UiScreenMode::BOSS_BLANK) {
         if (snap.uiLayout.bossMode == 1) {
             u8g2.clearBuffer();
@@ -171,6 +171,9 @@ void UiOled::render(const UiSnapshot& snap, FeedViewer& feed) {
             break;
         case UiScreenMode::MENU:
             renderMenu(snap);
+            break;
+        case UiScreenMode::KEYBOARD:
+            keyboard.render(u8g2);
             break;
         case UiScreenMode::IDLE:
         default:
@@ -301,10 +304,10 @@ void UiOled::renderPreview(const UiSnapshot& snap) {
     u8g2.setFont(u8g2_font_5x8_t_cyrillic);
     if (snap.previewCountdownSec > 0) {
         char foot[48];
-        snprintf(foot, sizeof(foot), "OK:Отпр(%u)  DN:Отм", snap.previewCountdownSec);
+        snprintf(foot, sizeof(foot), "OK(%u) UP:Прв DN:Отм", snap.previewCountdownSec);
         u8g2.drawUTF8(2, 60, foot);
     } else {
-        u8g2.drawUTF8(2, 60, "OK:Отпр   DN:Отм");
+        u8g2.drawUTF8(2, 60, "OK:Отп UP:Прв DN:Отм");
     }
 }
 

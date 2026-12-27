@@ -173,7 +173,12 @@ proto::UiLayoutConfig ButtonManager::loadUiLayout() {
     Preferences prefs;
     if (prefs.begin(kNvsNamespace, true)) {
         const size_t n = prefs.getBytesLength(kKeyUiLayout);
-        if (n == 20) {
+        if (n == 21) {
+            uint8_t raw[21];
+            if (prefs.getBytes(kKeyUiLayout, raw, 21) == 21) {
+                proto::decodeUiLayoutSet(raw, 21, cfg);
+            }
+        } else if (n == 20) {
             uint8_t raw[20];
             if (prefs.getBytes(kKeyUiLayout, raw, 20) == 20) {
                 proto::decodeUiLayoutSet(raw, 20, cfg);
@@ -191,13 +196,13 @@ proto::UiLayoutConfig ButtonManager::loadUiLayout() {
 }
 
 bool ButtonManager::saveUiLayout(const proto::UiLayoutConfig& cfg) {
-    uint8_t raw[20];
+    uint8_t raw[21];
     proto::encodeUiLayoutState(cfg, raw);
     Preferences prefs;
     if (!prefs.begin(kNvsNamespace, false)) {
         return false;
     }
-    const bool ok = (prefs.putBytes(kKeyUiLayout, raw, 20) == 20);
+    const bool ok = (prefs.putBytes(kKeyUiLayout, raw, 21) == 21);
     prefs.end();
     return ok;
 }

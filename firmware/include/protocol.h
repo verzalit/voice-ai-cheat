@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Unified binary protocol v0.10 (shared/protocol.md)
+// Unified binary protocol v0.11 (shared/protocol.md)
 // Frame layout (Little-Endian):
 //   [MAGIC: 2B = 0xAA 0x55][TYPE: 1B][SEQ: 2B LE][LEN: 2B LE][PAYLOAD: LEN B][CRC16-CCITT: 2B LE]
 
@@ -32,9 +32,15 @@ constexpr size_t AUDIO_MAX_CHUNK_BYTES = AUDIO_PCM_CHUNK_BYTES; // 480B >= 244B
 // AUDIO_START flags (v0.10)
 constexpr uint8_t AUDIO_FLAG_CONTINUE_CHAT = 0x01;
 
-// UiLayoutConfig v2 menu items (0..8)
-constexpr uint8_t UI_MENU_ITEM_COUNT = 9;
-constexpr uint16_t UI_MENU_DEFAULT_MASK = 0x01FF;
+// TEXT_QUERY_SEND flags (v0.11)
+constexpr uint8_t TEXT_QUERY_FLAG_CONTINUE_CHAT = 0x01;
+constexpr uint8_t TEXT_QUERY_FLAG_FROM_PREVIEW  = 0x02;
+constexpr size_t TEXT_QUERY_MAX_BYTES = 256;
+constexpr size_t KEYBOARD_CONFIG_MAX_BYTES = 1450;
+
+// UiLayoutConfig v3 menu items (0..9)
+constexpr uint8_t UI_MENU_ITEM_COUNT = 10;
+constexpr uint16_t UI_MENU_DEFAULT_MASK = 0x03FF;
 
 // LittleFS cache limit bounds (KB)
 constexpr uint16_t CACHE_LIMIT_MIN_KB = 64;
@@ -65,6 +71,7 @@ enum class PacketType : uint8_t {
     STREAM_TEXT_CHUNK     = 0x24,
     STREAM_BITMAP_RLE     = 0x25,
     STREAM_END            = 0x26,
+    TEXT_QUERY_SEND       = 0x27,
     TELEMETRY             = 0x30,
     HISTORY_INDEX_SYNC    = 0x40,
     HISTORY_LOAD_REQ      = 0x41,
@@ -72,6 +79,9 @@ enum class PacketType : uint8_t {
     CACHE_LIMIT_SET       = 0x43,
     NOTE_UPSERT           = 0x44,
     NOTE_DELETE           = 0x45,
+    KEYBOARD_CONFIG_SET   = 0x46,
+    KEYBOARD_CONFIG_GET   = 0x47,
+    KEYBOARD_CONFIG_STATE = 0x48,
 };
 
 enum class RecordMode : uint8_t {
@@ -118,18 +128,18 @@ struct DeviceConfig {
     uint8_t wordWrapMode = WORD_WRAP_BY_WORD;    // 0 = BY_WORD, 1 = COMPACT_BREAK
 };
 
-// Stage 3.2 (v0.10): 20-byte customizable OLED UI layout (v2, backward compatible with 16-byte v1)
-// Menu IDs: 0=Subject, 1=Subprompt, 2=History, 3=Pin, 4=Notes, 5=+VoiceSubprompt, 6=Mode, 7=Brightness, 8=Status
+// Stage 3.3 (v0.11): 21-byte customizable OLED UI layout (v3, backward compatible with 16B v1 and 20B v2)
+// Menu IDs: 0=Subject, 1=Subprompt, 2=History, 3=Pin, 4=Notes, 5=+VoiceSubprompt, 6=Mode, 7=Brightness, 8=Status, 9=Keyboard
 struct UiLayoutConfig {
-    uint8_t version = 2;
+    uint8_t version = 3;
     uint8_t idleClockStyle = 1;    // 0=HIDDEN, 1=LARGE_CENTER, 2=COMPACT_TOP
     uint8_t signalStyle = 1;       // 0=HIDDEN, 1=ICON_BARS, 2=ICON_PLUS_DBM
     uint8_t batteryStyle = 1;      // 0=HIDDEN, 1=ICON_ONLY, 2=ICON_PLUS_PCT, 3=ICON_PLUS_VOLTS
     uint8_t showContextOnIdle = 1; // 0=OFF, 1=ON
     uint8_t waitingMiniClock = 1;  // 0=OFF, 1=ON
     uint8_t bossMode = 0;          // 0=BLACK_SCREEN, 1=CLOCK_DISGUISE
-    uint16_t menuVisibleMask = UI_MENU_DEFAULT_MASK; // bits 0..8
-    uint8_t menuOrder[UI_MENU_ITEM_COUNT] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+    uint16_t menuVisibleMask = UI_MENU_DEFAULT_MASK; // bits 0..9
+    uint8_t menuOrder[UI_MENU_ITEM_COUNT] = {0, 1, 9, 2, 3, 4, 5, 6, 7, 8};
     uint8_t flags = 0;             // bit0 = show tiny IDLE bottom hint (only when subprompt empty)
     uint8_t reserved = 0;
 };
@@ -185,8 +195,11 @@ size_t encodeTelemetry(uint32_t uptimeS, uint32_t psramFreeKb, int8_t rssiDbm,
                        DeviceState state, uint16_t batMv, uint8_t batPct, uint8_t out[13]);
 bool decodeTimeSync(const uint8_t* payload, size_t len, uint32_t& outUtcSec, int16_t& outTzOffsetMin);
 void sanitizeUiLayout(UiLayoutConfig& cfg);
-size_t encodeUiLayoutState(const UiLayoutConfig& cfg, uint8_t out[20]);
+size_t encodeUiLayoutState(const UiLayoutConfig& cfg, uint8_t out[21]);
 bool decodeUiLayoutSet(const uint8_t* payload, size_t len, UiLayoutConfig& outCfg);
+
+// Stage 3.3 (v0.11): Text query from OLED keyboard
+size_t encodeTextQuerySend(uint8_t flags, uint32_t chatId, const char* utf8Text, uint8_t* outBuf, size_t outCap);
 
 // Stage 3.2 (v0.10): History, pin & cache limit codecs
 size_t encodeHistoryLoadReq(uint32_t chatId, uint8_t out[4]);

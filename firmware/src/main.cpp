@@ -7,6 +7,7 @@
 #include "audio_streamer.h"
 #include "feed_viewer.h"
 #include "storage_manager.h"
+#include "oled_keyboard.h"
 #include "ui_oled.h"
 
 namespace {
@@ -56,6 +57,7 @@ ButtonManager buttons;
 AudioStreamer audio(transport);
 FeedViewer feed;
 StorageManager storage;
+OledKeyboard keyboard;
 UiOled oled;
 
 proto::DeviceConfig deviceCfg;
@@ -77,7 +79,7 @@ uint32_t lastBatSampleMs = 0;
 uint16_t currentBatMv = 0;
 uint8_t currentBatPct = 255; // 255 = USB powered / divider absent
 
-uint8_t visibleMenuIds[proto::UI_MENU_ITEM_COUNT] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+uint8_t visibleMenuIds[proto::UI_MENU_ITEM_COUNT] = {0, 1, 9, 2, 3, 4, 5, 6, 7, 8};
 uint8_t visibleMenuCount = proto::UI_MENU_ITEM_COUNT;
 int8_t menuCheckedIdx = -1;
 
@@ -94,6 +96,8 @@ uint32_t activeChatId = 0;
 uint32_t streamChatId = 0;
 char activeChatTitle[StorageManager::MAX_TITLE_BYTES + 1] = "";
 bool continueChatPending = false;
+bool lastRecContinueChat = false;
+uint32_t lastRecChatId = 0;
 bool toggleOkWaitActive = false;
 uint32_t toggleOkFirstClickMs = 0;
 bool holdDoubleWaitActive = false;
@@ -138,6 +142,7 @@ const char* uiModeName(UiScreenMode m) {
         case UiScreenMode::FEED:       return "FEED";
         case UiScreenMode::MENU:       return "MENU";
         case UiScreenMode::BOSS_BLANK: return "BOSS";
+        case UiScreenMode::KEYBOARD:   return "KBD";
         default:                       return "?";
     }
 }
@@ -246,9 +251,27 @@ void sampleBatteryIfAllowed(uint32_t now) {
 }
 
 void sendUiLayoutState() {
-    uint8_t payload[20];
+    uint8_t payload[21];
     const size_t len = proto::encodeUiLayoutState(uiLayout, payload);
     transport.sendFrame(proto::PacketType::UI_LAYOUT_STATE, payload, static_cast<uint16_t>(len));
+}
+
+void sendKeyboardConfigState() {
+    uint8_t payload[proto::KEYBOARD_CONFIG_MAX_BYTES];
+    const size_t len = keyboard.serializeConfig(payload, sizeof(payload));
+    if (len > 0) {
+        transport.sendFrame(proto::PacketType::KEYBOARD_CONFIG_STATE, payload, static_cast<uint16_t>(len));
+    }
+}
+
+void openKeyboard(const char* initialText, bool fromPreview, bool continueChat, uint32_t chatId) {
+    toggleOkWaitActive = false;
+    holdDoubleWaitActive = false;
+    const bool useMath = keyboard.isMathSubject(activeSubjectId);
+    keyboard.open(initialText, useMath, fromPreview, continueChat, chatId);
+    setScreenMode(UiScreenMode::KEYBOARD);
+    oled.setPowerSave(false);
+    oledDirty = true;
 }
 
 void sendConfigState() {
@@ -487,6 +510,7 @@ void buildMenuItems(uint8_t& outCount) {
                 case 6: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "Режим: %s", qm); break;
                 case 7: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "Яркость: %u", deviceCfg.oledContrast); break;
                 case 8: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "Статус BLE/RAM"); break;
+                case 9: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "Клавиатура"); break;
             }
             visibleMenuIds[visibleMenuCount++] = id;
             outCount++;
@@ -544,6 +568,8 @@ void buildMenuItems(uint8_t& outCount) {
 void startVoiceRecording(bool asSubprompt, bool continueChat, uint32_t chatId) {
     voiceSubpromptPending = asSubprompt;
     continueChatPending = (!asSubprompt && continueChat && chatId != 0);
+    lastRecContinueChat = continueChatPending;
+    lastRecChatId = continueChatPending ? chatId : 0;
     toggleOkWaitActive = false;
     previewAccepted = false;
     if (asSubprompt) {
@@ -620,6 +646,24 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
 
         case proto::PacketType::UI_LAYOUT_GET:
             sendUiLayoutState();
+            break;
+
+        case proto::PacketType::KEYBOARD_CONFIG_SET:
+            if (frame.payload && frame.len >= 8) {
+                if (keyboard.deserializeConfig(frame.payload, frame.len)) {
+                    uint8_t buf[proto::KEYBOARD_CONFIG_MAX_BYTES];
+                    const size_t serLen = keyboard.serializeConfig(buf, sizeof(buf));
+                    if (serLen > 0) {
+                        storage.saveKeyboardConfig(buf, serLen);
+                    }
+                    sendKeyboardConfigState();
+                    oledDirty = true;
+                }
+            }
+            break;
+
+        case proto::PacketType::KEYBOARD_CONFIG_GET:
+            sendKeyboardConfigState();
             break;
 
         case proto::PacketType::CONTEXT_SYNC:
@@ -923,6 +967,9 @@ void handleMenuButton(const ButtonEvent& ev) {
                 case 8: // Статус
                     menuLevel = 4;
                     break;
+                case 9: // Клавиатура
+                    openKeyboard("", false, false, 0);
+                    break;
             }
         } else if (menuLevel == 1 && menuIndex < subjectCount) {
             activeSubjectId = subjects[menuIndex].id;
@@ -1052,19 +1099,67 @@ void handleButtonEvents() {
             continue;
         }
 
-        // Prompt preview confirmation
+        // Prompt preview confirmation / edit via UP
         if (screenMode == UiScreenMode::PREVIEW) {
             if (ev.button == ButtonId::OK && ev.type == ButtonEventType::SHORT_CLICK) {
                 previewAccepted = true;
                 uint8_t act = 1;
                 transport.sendFrame(proto::PacketType::PROMPT_CONFIRM, &act, 1);
                 enterWaiting("Думаю");
+            } else if (ev.button == ButtonId::UP && ev.type == ButtonEventType::SHORT_CLICK) {
+                openKeyboard(previewBuf, true, lastRecContinueChat, lastRecChatId);
             } else if (ev.button == ButtonId::DOWN && ev.type == ButtonEventType::SHORT_CLICK) {
                 previewAccepted = false;
                 uint8_t act = 0;
                 transport.sendFrame(proto::PacketType::PROMPT_CONFIRM, &act, 1);
                 transport.sendFrame(proto::PacketType::AUDIO_CANCEL, nullptr, 0);
                 screenMode = feed.hasContent() ? UiScreenMode::FEED : UiScreenMode::IDLE;
+            }
+            continue;
+        }
+
+        // OLED 3-button keyboard (hold UP/DOWN reserved strictly for circular auto-repeat!)
+        if (screenMode == UiScreenMode::KEYBOARD) {
+            const uint32_t evNow = millis();
+            if (ev.button == ButtonId::UP && ev.type == ButtonEventType::PRESSED) {
+                keyboard.onUpPressed(evNow);
+                oledDirty = true;
+            } else if (ev.button == ButtonId::DOWN && ev.type == ButtonEventType::PRESSED) {
+                keyboard.onDownPressed(evNow);
+                oledDirty = true;
+            } else if (ev.button == ButtonId::OK && ev.type == ButtonEventType::SHORT_CLICK) {
+                const KbAction act = keyboard.onOkShortClick();
+                if (act == KbAction::CANCELLED) {
+                    setScreenMode(keyboard.isFromPreview()
+                        ? UiScreenMode::PREVIEW
+                        : (feed.hasContent() ? UiScreenMode::FEED : UiScreenMode::IDLE));
+                }
+                oledDirty = true;
+            } else if (ev.button == ButtonId::OK && ev.type == ButtonEventType::LONG_PRESS) {
+                const KbAction act = keyboard.onOkLongPress();
+                if (act == KbAction::SUBMITTED) {
+                    uint8_t flags = 0;
+                    if (keyboard.isContinueChat()) flags |= proto::TEXT_QUERY_FLAG_CONTINUE_CHAT;
+                    if (keyboard.isFromPreview()) flags |= proto::TEXT_QUERY_FLAG_FROM_PREVIEW;
+                    uint8_t payload[5 + proto::TEXT_QUERY_MAX_BYTES];
+                    const size_t n = proto::encodeTextQuerySend(
+                        flags,
+                        keyboard.getChatId(),
+                        keyboard.getText(),
+                        payload,
+                        sizeof(payload)
+                    );
+                    if (n > 5) {
+                        transport.sendFrame(proto::PacketType::TEXT_QUERY_SEND, payload, static_cast<uint16_t>(n));
+                    }
+                    previewAccepted = true;
+                    enterWaiting("Думаю");
+                } else {
+                    setScreenMode(keyboard.isFromPreview()
+                        ? UiScreenMode::PREVIEW
+                        : (feed.hasContent() ? UiScreenMode::FEED : UiScreenMode::IDLE));
+                }
+                oledDirty = true;
             }
             continue;
         }
@@ -1105,6 +1200,13 @@ void handleButtonEvents() {
             menuLevel = 0;
             menuIndex = 0;
             screenMode = UiScreenMode::MENU;
+            continue;
+        }
+
+        // IDLE: short UP opens empty dual OLED keyboard immediately
+        if (screenMode == UiScreenMode::IDLE &&
+            ev.button == ButtonId::UP && ev.type == ButtonEventType::SHORT_CLICK) {
+            openKeyboard("", false, false, 0);
             continue;
         }
 
@@ -1168,6 +1270,13 @@ void setup() {
     feed.setWordWrapMode(deviceCfg.wordWrapMode);
     const uint16_t cacheLimitKb = buttons.loadCacheLimitKb();
     const bool fsOk = storage.begin(cacheLimitKb);
+    if (fsOk) {
+        uint8_t kbBuf[proto::KEYBOARD_CONFIG_MAX_BYTES];
+        size_t kbLen = 0;
+        if (storage.loadKeyboardConfig(kbBuf, sizeof(kbBuf), kbLen)) {
+            keyboard.deserializeConfig(kbBuf, kbLen);
+        }
+    }
     const bool i2cOk = oled.begin(deviceCfg.oledContrast);
     audio.setMicSensitivity(static_cast<proto::MicSensitivity>(deviceCfg.micSensitivity));
     audio.setAudioCodec(deviceCfg.audioCodec);
@@ -1177,8 +1286,8 @@ void setup() {
     transport.onFrameReceived(handleIncomingFrame);
     const bool bleOk = transport.begin();
 
-    Serial.println("=== Voice AI Cheat: Stage 3.2a Firmware ===");
-    Serial.printf("I2C:%s I2S:%s BLE:%s FEED:%s(%s) FS:%s(%lu/%uKB) PSRAM_FREE:%luKB\n",
+    Serial.println("=== Voice AI Cheat: Stage 3.3a Firmware ===");
+    Serial.printf("I2C:%s I2S:%s BLE:%s FEED:%s(%s) FS:%s(%lu/%uKB) KBD:OK(v1,UiV%u) PSRAM_FREE:%luKB\n",
                   i2cOk ? "OK" : "ER",
                   i2sOk ? "OK" : "ER",
                   bleOk ? "OK" : "ER",
@@ -1187,6 +1296,7 @@ void setup() {
                   fsOk ? "OK" : "ER",
                   static_cast<unsigned long>(storage.getChatsUsedKb()),
                   static_cast<unsigned>(storage.getCacheLimitKb()),
+                  static_cast<unsigned>(uiLayout.version),
                   static_cast<unsigned long>(ESP.getFreePsram() / 1024));
 }
 
@@ -1216,10 +1326,17 @@ void loop() {
     if (subNow && !prevSubscribed) {
         sendConfigState();
         sendUiLayoutState();
+        sendKeyboardConfigState();
         sendTelemetry();
         oledDirty = true;
     }
     prevSubscribed = subNow;
+
+    // Circular hold-to-scroll auto-repeat on OLED keyboard
+    if (screenMode == UiScreenMode::KEYBOARD &&
+        keyboard.tick(millis(), buttons.isHeld(ButtonId::UP), buttons.isHeld(ButtonId::DOWN))) {
+        oledDirty = true;
+    }
 
     sampleBatteryIfAllowed(now);
 
@@ -1330,7 +1447,7 @@ void loop() {
         snap.menuRowFlags = menuRowFlags;
         snap.menuItems = menuPtrs;
         snap.menuItemCount = mCount;
-        oled.render(snap, feed);
+        oled.render(snap, feed, keyboard);
     }
 
     if (now - lastSerialMs >= SERIAL_MS) {

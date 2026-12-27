@@ -68,7 +68,7 @@ class HybridStreamDispatcher(
             return
         }
 
-        // Wait until leading Markdown/numbering prefix ("### ", "* ", "4. ", "`", "PLOT:", "INTERVALS:") is unambiguous
+        // Wait until leading Markdown/numbering prefix ("### ", "* ", "4. ", "`", "PLOT:", "INTERVALS:", "SYSTEM_INTERVALS:") is unambiguous
         val trimmedStart = cur.trimStart()
         if (!lineStreamedAny) {
             if (trimmedStart.isEmpty()) return
@@ -80,11 +80,16 @@ class HybridStreamDispatcher(
             if (trimmedStart.equals("x", ignoreCase = true) ||
                 trimmedStart.equals("y", ignoreCase = true) ||
                 "PLOT:".startsWith(trimmedStart.uppercase()) ||
-                "INTERVALS:".startsWith(trimmedStart.uppercase())
+                "INTERVALS:".startsWith(trimmedStart.uppercase()) ||
+                "SYSTEM_INTERVALS:".startsWith(trimmedStart.uppercase())
             ) {
                 return
             }
         }
+
+        // Hold "Ответ: ..." and interval notation "(a; b)" / "[a; b]" until newline so splitLeadingTextPrefix renders math cleanly!
+        if (trimmedStart.startsWith("Ответ:", ignoreCase = true)) return
+        if ((cur.contains('(') || cur.contains('[')) && cur.contains(';')) return
 
         // Check if we have enough bytes (~32-48) up to a word/punctuation boundary
         val byteLen = cur.toByteArray(Charsets.UTF_8).size
@@ -231,7 +236,8 @@ class HybridStreamDispatcher(
             '→', '←', '↔', '⇒', '⇐', '⇔', '∠', '△', '⊥', '∥', '∫', '∑', '∏', '∞', '√'
         )
         private val ANY_BACKSLASH_CMD_RE = Regex("""\\[a-zA-Z]+""")
-        private val NUMBERING_PREFIX_PARTIAL_RE = Regex("""^(\d+[.)]?|[-*•])\s*[A-Za-z`]{0,10}$""")
+        private val INFINITY_WORD_RE = Regex("""(?i)(?:^|[^a-zA-Zа-яА-Я])([+-]?infinity)\b""")
+        private val NUMBERING_PREFIX_PARTIAL_RE = Regex("""^(\d+[.)]?|[-*•])\s*[A-Za-z_`]{0,18}$""")
         private val DEFAULT_REGISTRY = BlockRendererRegistry()
 
         /**
@@ -256,6 +262,7 @@ class HybridStreamDispatcher(
                 }
             }
             if (registry.hasStreamTrigger(clean)) return true
+            if (INFINITY_WORD_RE.containsMatchIn(clean)) return true
             val t = clean.trimStart()
             return t.startsWith("x:", ignoreCase = true) ||
                 t.startsWith("y:", ignoreCase = true)
@@ -321,6 +328,7 @@ class HybridStreamDispatcher(
 
         fun looksLike2dFormula(line: String): Boolean {
             if (line.contains('\\') || ANY_BACKSLASH_CMD_RE.containsMatchIn(line)) return true
+            if (line.contains('∞') || INFINITY_WORD_RE.containsMatchIn(line)) return true
             if (line.any { it in UNSUPPORTED_OLED_SYMBOLS }) return true
             if (line.startsWith("$$") && line.endsWith("$$")) return true
             if (line.contains("^{") || line.contains("_{")) return true

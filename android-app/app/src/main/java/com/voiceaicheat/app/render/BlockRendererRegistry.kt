@@ -43,6 +43,31 @@ class PlotBlockRenderer : SpecialBlockRenderer {
 }
 
 /**
+ * Matches `SYSTEM_INTERVALS:` parallel axes for inequality systems & domain intersections.
+ * Registered BEFORE IntervalsBlockRenderer because "SYSTEM_INTERVALS:" contains "INTERVALS:".
+ */
+class SystemIntervalsBlockRenderer : SpecialBlockRenderer {
+    private val directiveRe = Regex("""SYSTEM_INTERVALS\s*:""", RegexOption.IGNORE_CASE)
+
+    override fun matchesLine(trimmedLine: String): Boolean {
+        return directiveRe.containsMatchIn(trimmedLine.replace("`", ""))
+    }
+
+    override fun hasStreamTrigger(partialLine: String): Boolean {
+        return matchesLine(partialLine)
+    }
+
+    override fun renderLine(trimmedLine: String): RenderedBlock? {
+        val cleaned = trimmedLine.replace("`", "")
+        val match = directiveRe.find(cleaned) ?: return null
+        val directive = cleaned.substring(match.range.first).trim()
+        val leading = extractCleanLeadingText(cleaned.substring(0, match.range.first))
+        val bmp = PlotAndTableRenderer.renderSystemIntervals(directive) ?: return null
+        return RenderedBlock(leading, bmp, "Система интервалов")
+    }
+}
+
+/**
  * Matches `INTERVALS:` even with leading numbering ("4. INTERVALS: ..."), bullets ("- INTERVALS: ..."),
  * backticks, or a title ("Прямая: INTERVALS: ...").
  */
@@ -96,6 +121,7 @@ class BlockRendererRegistry(
 
     companion object {
         fun defaultRenderers(): List<SpecialBlockRenderer> = listOf(
+            SystemIntervalsBlockRenderer(),
             PlotBlockRenderer(),
             IntervalsBlockRenderer()
         )

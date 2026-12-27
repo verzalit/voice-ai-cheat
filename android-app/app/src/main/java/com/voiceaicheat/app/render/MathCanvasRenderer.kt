@@ -112,6 +112,8 @@ object MathCanvasRenderer {
             .replace("\\mathbb{N}", "N")
             .replace("\\mathbb{Q}", "Q")
             .replace("\\mathbb{C}", "C")
+            .replace("\\infty", "∞")
+            .replace(Regex("""(?i)\binfinity\b"""), "∞")
 
         for (wrap in TEXT_WRAP_CMDS) {
             s = s.replace(wrap, "{")

@@ -379,4 +379,45 @@ class RenderAndProtocolTest {
         assertEquals("x_1 = 0, x_2 = 5,", wrapped[0])
         assertEquals("x_3 = -5", wrapped[1])
     }
+
+    @Test
+    fun evalExpressionHandlesUnaryMinusNegativePowersAndOddRoots() {
+        assertEquals(-4.0, PlotAndTableRenderer.evalExpression("-x^2", 2.0), 1e-6)
+        assertEquals(5.0, PlotAndTableRenderer.evalExpression("(x-2)^(-3)+4", 3.0), 1e-6)
+        assertEquals(3.0, PlotAndTableRenderer.evalExpression("(x-2)^(-3)+4", 1.0), 1e-6)
+        assertEquals(-2.0, PlotAndTableRenderer.evalExpression("x^(1/3)", -8.0), 1e-6)
+    }
+
+    @Test
+    fun systemIntervalsParserAndRegistryHandleDomainAndNumberedLines() {
+        val registry = BlockRendererRegistry()
+        val d1 = "SYSTEM_INTERVALS: ОДЗ: (-8; +inf) | Реш: (17; +inf)"
+        assertTrue(registry.findRenderer(d1)?.javaClass?.simpleName == "SystemIntervalsBlockRenderer")
+        val s1 = PlotAndTableRenderer.parseSystemIntervals(d1)!!
+        assertEquals(2, s1.rows.size)
+        assertEquals("ОДЗ", s1.rows[0].label)
+        assertEquals("Реш", s1.rows[1].label)
+        assertEquals(listOf(-8.0, 17.0), s1.sortedPoints.map { it.first })
+
+        val d2 = "5. SYSTEM_INTERVALS: 1: (-∞; -2] U [3; +∞) | 2: (-5; 4)"
+        assertTrue(registry.findRenderer(d2)?.javaClass?.simpleName == "SystemIntervalsBlockRenderer")
+        val s2 = PlotAndTableRenderer.parseSystemIntervals(d2)!!
+        assertEquals(2, s2.rows.size)
+        assertEquals(2, s2.rows[0].spans.size)
+        assertEquals(listOf(-5.0, -2.0, 3.0, 4.0), s2.sortedPoints.map { it.first })
+    }
+
+    @Test
+    fun infinityWordAndAnswerIntervalNeverLeakToPlainText() {
+        val action = HybridStreamDispatcher.classifyLine("Ответ: (17; +infinity)")
+        assertTrue("Expected RenderMath for +infinity: $action", action is HybridStreamDispatcher.LineAction.RenderMath)
+
+        val (prefix, formula) = HybridStreamDispatcher.splitLeadingTextPrefix("Ответ: (17; +infinity)")
+        assertEquals("Ответ:", prefix)
+        assertEquals("(17; +infinity)", formula)
+
+        val processed = MathCanvasRenderer.preprocessLatex("(17; +infinity)")
+        assertEquals("(17; +∞)", processed)
+        assertFalse(processed.contains("infinity", ignoreCase = true))
+    }
 }

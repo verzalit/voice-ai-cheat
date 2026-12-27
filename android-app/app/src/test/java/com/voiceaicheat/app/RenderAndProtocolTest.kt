@@ -151,7 +151,7 @@ class RenderAndProtocolTest {
             audioCodec = ProtocolCodec.AUDIO_CODEC_RAW_PCM_16
         )
         val encoded = ProtocolCodec.encodeConfigSet(cfg)
-        assertEquals(13, encoded.size)
+        assertEquals(14, encoded.size)
         val decoded = ProtocolCodec.decodeConfigState(encoded)!!
         assertEquals(ProtocolCodec.AUDIO_CODEC_RAW_PCM_16, decoded.audioCodec)
         assertEquals(ProtocolCodec.QUERY_MODE_VERIFY, decoded.queryMode)
@@ -235,17 +235,51 @@ class RenderAndProtocolTest {
     }
 
     @Test
-    fun protocolConfigV07IncludesAudioTxModeAndScrollLines() {
+    fun protocolConfigV08IncludesWordWrapMode() {
         val cfg = ProtocolCodec.DeviceConfig(
             audioCodec = ProtocolCodec.AUDIO_CODEC_RAW_PCM_16,
             audioTxMode = ProtocolCodec.AUDIO_TX_AFTER_STOP,
-            scrollLines = 4
+            scrollLines = 4,
+            wordWrapMode = ProtocolCodec.WORD_WRAP_COMPACT_BREAK
         )
         val encoded = ProtocolCodec.encodeConfigSet(cfg)
-        assertEquals(13, encoded.size)
+        assertEquals(14, encoded.size)
         val decoded = ProtocolCodec.decodeConfigState(encoded)!!
         assertEquals(ProtocolCodec.AUDIO_TX_AFTER_STOP, decoded.audioTxMode)
         assertEquals(4, decoded.scrollLines)
+        assertEquals(ProtocolCodec.WORD_WRAP_COMPACT_BREAK, decoded.wordWrapMode)
+    }
+
+    @Test
+    fun escapedBracesRenderCleanlyWithoutBackslashes() {
+        val out = MathCanvasRenderer.preprocessLatex("Ответ: x \\in \\{2; 3\\}")
+        assertTrue("Expected ∈: $out", out.contains('∈'))
+        assertTrue("Expected {2; 3}: $out", out.contains("{2; 3}"))
+        assertFalse("Zero backslashes allowed: $out", out.contains('\\'))
+    }
+
+    @Test
+    fun intervalsDirectiveAndLeadingPrefixSplitWork() {
+        val directive = "INTERVALS: [-5], [0], [5] | -, +, -, + | want=+"
+        assertTrue(HybridStreamDispatcher.hasSpecialTrigger(directive))
+        val spec = PlotAndTableRenderer.parseIntervals(directive)!!
+        assertEquals(3, spec.points.size)
+        assertEquals("-5", spec.points[0].label)
+        assertTrue(spec.points[0].filled)
+        assertEquals(listOf('-', '+', '-', '+'), spec.signs)
+        assertEquals('+', spec.want)
+
+        val emitted = mutableListOf<String>()
+        val dispatcher = HybridStreamDispatcher(
+            onText = { emitted.add(it) },
+            onBitmap = { _, _, _ -> }
+        )
+        dispatcher.feedDelta(directive)
+        assertTrue("INTERVALS directive must NOT stream into plain text: $emitted", emitted.isEmpty())
+
+        val (prefix, formula) = HybridStreamDispatcher.splitLeadingTextPrefix("Квадратное уравнение: \$ax^2 + bx + c = 0\$")
+        assertEquals("Квадратное уравнение:", prefix)
+        assertEquals("\$ax^2 + bx + c = 0\$", formula)
     }
 
     @Test

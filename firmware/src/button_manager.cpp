@@ -13,6 +13,7 @@ constexpr const char* kKeyMicSens   = "mic_sens";
 constexpr const char* kKeyCodec     = "audio_codec";
 constexpr const char* kKeyTxMode    = "audio_tx_mode";
 constexpr const char* kKeyScrollLn  = "scroll_ln";
+constexpr const char* kKeyWordWrap  = "word_wrap";
 
 uint16_t clampU16(uint16_t val, uint16_t lo, uint16_t hi) {
     if (val < lo) return lo;
@@ -82,6 +83,7 @@ proto::DeviceConfig ButtonManager::loadDeviceConfig() {
         cfg.audioCodec = prefs.getUChar(kKeyCodec, cfg.audioCodec);
         cfg.audioTxMode = prefs.getUChar(kKeyTxMode, cfg.audioTxMode);
         cfg.scrollLines = prefs.getUChar(kKeyScrollLn, cfg.scrollLines);
+        cfg.wordWrapMode = prefs.getUChar(kKeyWordWrap, cfg.wordWrapMode);
         prefs.end();
     }
     cfg.recordMode = (cfg.recordMode == static_cast<uint8_t>(proto::RecordMode::HOLD))
@@ -104,6 +106,9 @@ proto::DeviceConfig ButtonManager::loadDeviceConfig() {
         : proto::AUDIO_TX_AFTER_STOP;
     if (cfg.scrollLines < 1) cfg.scrollLines = 1;
     if (cfg.scrollLines > 6) cfg.scrollLines = 6;
+    cfg.wordWrapMode = (cfg.wordWrapMode == proto::WORD_WRAP_COMPACT_BREAK)
+        ? proto::WORD_WRAP_COMPACT_BREAK
+        : proto::WORD_WRAP_BY_WORD;
     applyDeviceConfig(cfg);
     return cfg;
 }
@@ -145,6 +150,10 @@ bool ButtonManager::saveDeviceConfig(const proto::DeviceConfig& cfg) {
     if (clean.scrollLines < 1) clean.scrollLines = 1;
     if (clean.scrollLines > 6) clean.scrollLines = 6;
     prefs.putUChar(kKeyScrollLn, clean.scrollLines);
+    clean.wordWrapMode = (clean.wordWrapMode == proto::WORD_WRAP_COMPACT_BREAK)
+        ? proto::WORD_WRAP_COMPACT_BREAK
+        : proto::WORD_WRAP_BY_WORD;
+    prefs.putUChar(kKeyWordWrap, clean.wordWrapMode);
     prefs.end();
 
     applyDeviceConfig(clean);

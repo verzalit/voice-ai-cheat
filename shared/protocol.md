@@ -1,4 +1,4 @@
-# Voice AI Cheat — Binary Protocol Specification (v0.7)
+# Voice AI Cheat — Binary Protocol Specification (v0.8)
 
 Единый транспортно-независимый бинарный протокол поверх абстракции `ITransport` (**BLE 5.0 GATT** / будущий **Wi-Fi TCP/WebSocket**).
 
@@ -39,9 +39,9 @@
 | `0x02` | `AUDIO_CHUNK` | ESP32 → Phone | Блок аудио (`codec=0`: RAW_PCM_16 LE 480Б; `codec=1`: самосинхронизирующийся IMA-ADPCM 244Б) |
 | `0x03` | `AUDIO_STOP` | ESP32 → Phone | Завершение потока (`total_chunks`, `total_bytes`, `duration_ms`, `dropped_chunks`, `cancelled`[, `session_id: u32`]) |
 | `0x04` | `AUDIO_CANCEL` | ESP32 → Phone | Отмена записи или ожидания |
-| `0x10` | `CONFIG_SET` | Phone → ESP32 | Записать конфиг (сохраняется в NVS, 13 байт) |
+| `0x10` | `CONFIG_SET` | Phone → ESP32 | Записать конфиг (сохраняется в NVS, 14 байт) |
 | `0x11` | `CONFIG_GET` | Phone → ESP32 | Запросить текущий конфиг |
-| `0x12` | `CONFIG_STATE` | ESP32 → Phone | Текущий конфиг (13 байт, обратная совместимость с 8/9/10/11/12 Б) |
+| `0x12` | `CONFIG_STATE` | ESP32 → Phone | Текущий конфиг (14 байт, обратная совместимость с 8..13 Б) |
 | `0x13` | `CONTEXT_SYNC` | Phone → ESP32 | Компактный индекс предметов/подпромптов (ID + имя ≤ 20 Б) |
 | `0x14` | `CONTEXT_SELECT` | ESP32 ↔ Phone | Смена активного `subject_id` / `subprompt_id` |
 | `0x15` | `SUBPROMPT_VOICE_START` | ESP32 → Phone | Следующая запись создаёт новый подпромпт в активном предмете |
@@ -56,7 +56,7 @@
 
 ---
 
-## 4. Новые / обновлённые поля v0.7
+## 4. Новые / обновлённые поля v0.8
 
 ### Кодеки аудио (`0x01 AUDIO_START` / `0x10 CONFIG_SET`)
 - `codec = 0` (**`RAW_PCM_16`**, по умолчанию): 16 kHz, mono, signed 16-bit LE без потерь. Блок `240` сэмплов = `480` байт (15 мс, ~67 пакетов/с, помещается в 1 BLE-пакет при `MTU = 517`). Буферизуется в 512 КБ кольцевом буфере PSRAM на ESP32.
@@ -66,7 +66,7 @@
 - `0` (**`AFTER_STOP`**, по умолчанию): запись идёт в 512 КБ PSRAM при полностью молчащем BLE-передатчике (ноль радиопомех в микрофон), затем после остановки плавно выгружается по BLE 2M PHY (1 кадр / 10 мс).
 - `1` (**`LIVE_STREAM`**): потоковая отправка во время речи (1 кадр / 10 мс).
 
-### `0x10 CONFIG_SET` / `0x12 CONFIG_STATE` (13 байт)
+### `0x10 CONFIG_SET` / `0x12 CONFIG_STATE` (14 байт)
 | Поле | Тип | Описание |
 | :--- | :--- | :--- |
 | `record_mode` | `u8` | `0=TOGGLE`, `1=HOLD` |
@@ -79,6 +79,7 @@
 | `audio_codec` | `u8` | `0=RAW_PCM_16` (default), `1=IMA_ADPCM` |
 | `audio_tx_mode` | `u8` | `0=AFTER_STOP` (default), `1=LIVE_STREAM` |
 | `scroll_lines` | `u8` | `1..5`: шаг `scroll_lines * LINE_HEIGHT`; `6`: «Страница» (`55 px`) (default `2`) |
+| `word_wrap_mode` | `u8` | `0=BY_WORD` (без разрыва, default), `1=COMPACT_BREAK` (посимвольно без `-`) |
 
 ### `0x25 STREAM_BITMAP_RLE` (10 + `rle_len` байт, до 1500 Б)
 | Поле | Тип | Описание |

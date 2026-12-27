@@ -62,6 +62,8 @@ object MathCanvasRenderer {
         "\\text{", "\\mathrm{", "\\textbf{", "\\textit{",
         "\\textrm{", "\\mathbf{", "\\mathcal{", "\\operatorname{"
     )
+    private const val ESC_LBRACE = '\uE001'
+    private const val ESC_RBRACE = '\uE002'
 
     private val VECTOR_SYMBOLS = setOf(
         '∈', '∉', '∪', '∩', '⊂', '∅', '→', '←', '↔', '⇒', '⇔',
@@ -82,12 +84,23 @@ object MathCanvasRenderer {
         '₊' to "+", '₋' to "-"
     )
 
-    /** Normalize LaTeX commands and unicode scripts before AST parsing. */
+    /** Normalize LaTeX commands and unicode scripts before display/testing (clean {}, no backslashes). */
     fun preprocessLatex(input: String): String {
+        return prepareForAst(input)
+            .replace(ESC_LBRACE, '{')
+            .replace(ESC_RBRACE, '}')
+    }
+
+    /** Internal variant keeping escaped \{ and \} as sentinels so LatexParser renders them literally. */
+    private fun prepareForAst(input: String): String {
         var s = input.trim()
             .removeSurrounding("$$", "$$")
             .removeSurrounding("\\[", "\\]")
             .removeSurrounding("$", "$")
+            .replace("\\{", ESC_LBRACE.toString())
+            .replace("\\}", ESC_RBRACE.toString())
+            .replace("\\|", "|")
+            .replace("\\%", "%")
             .replace("\\,", " ")
             .replace("\\;", " ")
             .replace("\\quad", "  ")
@@ -262,10 +275,15 @@ object MathCanvasRenderer {
             val descent = ceil(fm.descent).toInt().coerceAtLeast(2)
             var w = 0
             for (ch in text) {
+                val drawCh = when (ch) {
+                    ESC_LBRACE -> '{'
+                    ESC_RBRACE -> '}'
+                    else -> ch
+                }
                 w += when {
-                    ch in VECTOR_MATH_OPS -> if (sz <= 9f) 6 else 8
-                    ch in VECTOR_SYMBOLS -> (sz * 0.9f).roundToInt().coerceAtLeast(7)
-                    else -> ceil(local.measureText(ch.toString())).toInt().coerceAtLeast(1)
+                    drawCh in VECTOR_MATH_OPS -> if (sz <= 9f) 6 else 8
+                    drawCh in VECTOR_SYMBOLS -> (sz * 0.9f).roundToInt().coerceAtLeast(7)
+                    else -> ceil(local.measureText(drawCh.toString())).toInt().coerceAtLeast(1)
                 }
             }
             val h = (ascent + descent).coerceAtLeast(8)
@@ -276,19 +294,24 @@ object MathCanvasRenderer {
                 val baseY = oy + ascent
                 val axisY = oy + axisOffset
                 for (ch in text) {
+                    val drawCh = when (ch) {
+                        ESC_LBRACE -> '{'
+                        ESC_RBRACE -> '}'
+                        else -> ch
+                    }
                     when {
-                        ch in VECTOR_MATH_OPS -> {
+                        drawCh in VECTOR_MATH_OPS -> {
                             val adv = if (sz <= 9f) 6 else 8
-                            drawVectorMathOp(canvas, ch, cx, axisY, adv, sz)
+                            drawVectorMathOp(canvas, drawCh, cx, axisY, adv, sz)
                             cx += adv
                         }
-                        ch in VECTOR_SYMBOLS -> {
+                        drawCh in VECTOR_SYMBOLS -> {
                             val gw = (sz * 0.9f).roundToInt().coerceAtLeast(7)
-                            drawVectorSymbol(canvas, ch, cx, oy + 1, gw, ascent.coerceAtLeast(7), lp)
+                            drawVectorSymbol(canvas, drawCh, cx, oy + 1, gw, ascent.coerceAtLeast(7), lp)
                             cx += gw
                         }
                         else -> {
-                            val s = ch.toString()
+                            val s = drawCh.toString()
                             canvas.drawText(s, cx.toFloat(), baseY.toFloat(), lp)
                             cx += ceil(lp.measureText(s)).toInt().coerceAtLeast(1)
                         }
@@ -334,13 +357,13 @@ object MathCanvasRenderer {
                 val dx = ox + (w - db.width) / 2
                 nb.draw(canvas, nx, oy, p)
                 val barY = oy + nb.height + gap
-                // Crisp 1px pure-white fraction bar inset by padX on both sides
-                canvas.drawLine(
+                // Crisp pixel-perfect 1px pure-white fraction bar via drawRect (never loses end pixel!)
+                canvas.drawRect(
                     (ox + padX).toFloat(),
                     barY.toFloat(),
-                    (ox + w - 1 - padX).toFloat(),
-                    barY.toFloat(),
-                    linePaint
+                    (ox + w - padX).toFloat(),
+                    (barY + 1).toFloat(),
+                    fillPaint
                 )
                 db.draw(canvas, dx, barY + 1 + gap, p)
             }
@@ -580,27 +603,33 @@ object MathCanvasRenderer {
             strokeWidth = 1f
         }
 
+    private val fillPaint: Paint
+        get() = Paint().apply {
+            color = Color.WHITE
+            isAntiAlias = false
+            style = Paint.Style.FILL
+        }
+
     private fun drawVectorMathOp(canvas: Canvas, op: Char, ox: Int, axisY: Int, advance: Int, sz: Float) {
-        val sp = linePaint
+        val fp = fillPaint
         val barW = if (sz <= 9f) 4 else 5
         val x0 = ox + (advance - barW) / 2
-        val x1 = x0 + barW - 1
+        val midX = ox + advance / 2
+        val half = if (sz <= 9f) 1 else 2 // 3x3 at <=9px, symmetric 5x5 at >9px (zero dropped end pixels!)
         when (op) {
             '-', '−' -> {
-                canvas.drawLine(x0.toFloat(), axisY.toFloat(), x1.toFloat(), axisY.toFloat(), sp)
+                canvas.drawRect(x0.toFloat(), axisY.toFloat(), (x0 + barW).toFloat(), (axisY + 1).toFloat(), fp)
             }
             '+' -> {
-                val midX = x0 + barW / 2
-                val half = barW / 2
-                canvas.drawLine(x0.toFloat(), axisY.toFloat(), x1.toFloat(), axisY.toFloat(), sp)
-                canvas.drawLine(midX.toFloat(), (axisY - half).toFloat(), midX.toFloat(), (axisY + half).toFloat(), sp)
+                canvas.drawRect((midX - half).toFloat(), axisY.toFloat(), (midX + half + 1).toFloat(), (axisY + 1).toFloat(), fp)
+                canvas.drawRect(midX.toFloat(), (axisY - half).toFloat(), (midX + 1).toFloat(), (axisY + half + 1).toFloat(), fp)
             }
             '=' -> {
-                // Two parallel 1px lines separated by a crisp 2px gap
+                // Two parallel 1px rects separated by a crisp 2px gap
                 val yTop = axisY - 1
                 val yBot = axisY + 2
-                canvas.drawLine(x0.toFloat(), yTop.toFloat(), x1.toFloat(), yTop.toFloat(), sp)
-                canvas.drawLine(x0.toFloat(), yBot.toFloat(), x1.toFloat(), yBot.toFloat(), sp)
+                canvas.drawRect(x0.toFloat(), yTop.toFloat(), (x0 + barW).toFloat(), (yTop + 1).toFloat(), fp)
+                canvas.drawRect(x0.toFloat(), yBot.toFloat(), (x0 + barW).toFloat(), (yBot + 1).toFloat(), fp)
             }
         }
     }
@@ -637,12 +666,14 @@ object MathCanvasRenderer {
                 canvas.drawLine((x + 2).toFloat(), (midY + 3).toFloat(), x.toFloat(), midY.toFloat(), sp)
             }
             '⊥' -> {
-                canvas.drawLine(x.toFloat(), (y + h - 1).toFloat(), (x + w - 1).toFloat(), (y + h - 1).toFloat(), sp)
-                canvas.drawLine(midX.toFloat(), (y + 1).toFloat(), midX.toFloat(), (y + h - 1).toFloat(), sp)
+                val fp = fillPaint
+                canvas.drawRect(x.toFloat(), (y + h - 1).toFloat(), (x + w).toFloat(), (y + h).toFloat(), fp)
+                canvas.drawRect(midX.toFloat(), (y + 1).toFloat(), (midX + 1).toFloat(), (y + h).toFloat(), fp)
             }
             '∥' -> {
-                canvas.drawLine((midX - 1).toFloat(), (y + 1).toFloat(), (midX - 1).toFloat(), (y + h - 1).toFloat(), sp)
-                canvas.drawLine((midX + 1).toFloat(), (y + 1).toFloat(), (midX + 1).toFloat(), (y + h - 1).toFloat(), sp)
+                val fp = fillPaint
+                canvas.drawRect((midX - 1).toFloat(), (y + 1).toFloat(), midX.toFloat(), (y + h).toFloat(), fp)
+                canvas.drawRect((midX + 1).toFloat(), (y + 1).toFloat(), (midX + 2).toFloat(), (y + h).toFloat(), fp)
             }
             '△' -> {
                 canvas.drawLine(midX.toFloat(), (y + 1).toFloat(), (x + 1).toFloat(), (y + h - 1).toFloat(), sp)
@@ -659,14 +690,16 @@ object MathCanvasRenderer {
                 if (sym == '∉') canvas.drawLine((x + w - 1).toFloat(), (y + 1).toFloat(), (x + 1).toFloat(), (y + h - 1).toFloat(), sp)
             }
             '∪' -> {
-                canvas.drawLine((x + 1).toFloat(), (y + 1).toFloat(), (x + 1).toFloat(), (y + h - 3).toFloat(), sp)
-                canvas.drawLine((x + w - 2).toFloat(), (y + 1).toFloat(), (x + w - 2).toFloat(), (y + h - 3).toFloat(), sp)
-                canvas.drawLine((x + 1).toFloat(), (y + h - 2).toFloat(), (x + w - 2).toFloat(), (y + h - 2).toFloat(), sp)
+                val fp = fillPaint
+                canvas.drawRect((x + 1).toFloat(), (y + 1).toFloat(), (x + 2).toFloat(), (y + h - 2).toFloat(), fp)
+                canvas.drawRect((x + w - 2).toFloat(), (y + 1).toFloat(), (x + w - 1).toFloat(), (y + h - 2).toFloat(), fp)
+                canvas.drawRect((x + 1).toFloat(), (y + h - 2).toFloat(), (x + w - 1).toFloat(), (y + h - 1).toFloat(), fp)
             }
             '∩' -> {
-                canvas.drawLine((x + 1).toFloat(), (y + h - 1).toFloat(), (x + 1).toFloat(), (y + 3).toFloat(), sp)
-                canvas.drawLine((x + w - 2).toFloat(), (y + h - 1).toFloat(), (x + w - 2).toFloat(), (y + 3).toFloat(), sp)
-                canvas.drawLine((x + 1).toFloat(), (y + 2).toFloat(), (x + w - 2).toFloat(), (y + 2).toFloat(), sp)
+                val fp = fillPaint
+                canvas.drawRect((x + 1).toFloat(), (y + 3).toFloat(), (x + 2).toFloat(), (y + h).toFloat(), fp)
+                canvas.drawRect((x + w - 2).toFloat(), (y + 3).toFloat(), (x + w - 1).toFloat(), (y + h).toFloat(), fp)
+                canvas.drawRect((x + 1).toFloat(), (y + 2).toFloat(), (x + w - 1).toFloat(), (y + 3).toFloat(), fp)
             }
             '∅' -> {
                 canvas.drawCircle(midX.toFloat(), midY.toFloat(), (minOf(w, h) / 2 - 1).toFloat(), sp)
@@ -697,7 +730,7 @@ object MathCanvasRenderer {
      * (=, +, -, ,, ;, space) so the right side is NEVER clipped!
      */
     fun renderFormulaBlocks(rawLatex: String, maxWidth: Int = 124, maxHeight: Int = 62): List<Bitmap> {
-        val processed = preprocessLatex(rawLatex)
+        val processed = prepareForAst(rawLatex)
         val basePaint = Paint().apply {
             color = Color.WHITE
             typeface = RenderFonts.dejavu
@@ -730,9 +763,9 @@ object MathCanvasRenderer {
         val wrappedLines = wrapFormulaLines(
             rawLatex = rawLatex,
             maxWidthPx = maxWidth - 2,
-            measureWidth = { expr -> LatexParser(expr).parseAll().layout(basePaint, chosenSize).width.toFloat() }
+            measureWidth = { expr -> LatexParser(prepareForAst(expr)).parseAll().layout(basePaint, chosenSize).width.toFloat() }
         )
-        val rowBoxes = wrappedLines.map { LatexParser(it).parseAll().layout(basePaint, chosenSize) }
+        val rowBoxes = wrappedLines.map { LatexParser(prepareForAst(it)).parseAll().layout(basePaint, chosenSize) }
         val rowGap = 2
         val blocks = ArrayList<Bitmap>()
         var idx = 0

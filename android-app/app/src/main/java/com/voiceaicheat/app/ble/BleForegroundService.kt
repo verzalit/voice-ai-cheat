@@ -491,7 +491,8 @@ class BleForegroundService : Service() {
                     micSensitivity = updated.micSensitivity,
                     audioCodec = updated.audioCodec,
                     audioTxMode = updated.audioTxMode,
-                    scrollLines = updated.scrollLines
+                    scrollLines = updated.scrollLines,
+                    wordWrapMode = updated.wordWrapMode
                 )
             )
             _queryState.update { it.copy(queryStatus = "Настройки сохранены и отправлены на плату") }
@@ -506,7 +507,8 @@ class BleForegroundService : Service() {
             micSensitivity = cfg.micSensitivity,
             audioCodec = cfg.audioCodec,
             audioTxMode = cfg.audioTxMode,
-            scrollLines = cfg.scrollLines
+            scrollLines = cfg.scrollLines,
+            wordWrapMode = cfg.wordWrapMode
         )
         _settings.value = updated
         settingsStore.save(updated)
@@ -592,14 +594,16 @@ class BleForegroundService : Service() {
                     cur.micSensitivity != cfg.micSensitivity ||
                     cur.audioCodec != cfg.audioCodec ||
                     cur.audioTxMode != cfg.audioTxMode ||
-                    cur.scrollLines != cfg.scrollLines
+                    cur.scrollLines != cfg.scrollLines ||
+                    cur.wordWrapMode != cfg.wordWrapMode
                 ) {
                     val updated = cur.copy(
                         queryMode = cfg.queryMode,
                         micSensitivity = cfg.micSensitivity,
                         audioCodec = cfg.audioCodec,
                         audioTxMode = cfg.audioTxMode,
-                        scrollLines = cfg.scrollLines
+                        scrollLines = cfg.scrollLines,
+                        wordWrapMode = cfg.wordWrapMode
                     )
                     _settings.value = updated
                     settingsStore.save(updated)

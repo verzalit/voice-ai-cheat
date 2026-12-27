@@ -250,6 +250,23 @@ void FeedViewer::layoutTextEntry(U8G2& u8g2, const FeedEntry& e) {
         if (wordLen == 0) return;
         const int w = measureStr(wordBuf, wordLen, wordBold);
         if (curX > 0 && curX + w > CONTENT_W) {
+            if (wordWrapMode_ == 1) {
+                // COMPACT_BREAK: pack UTF-8 characters tightly to right edge without '-'
+                size_t i = 0;
+                while (i < wordLen) {
+                    const size_t clen = utf8CharLen(&wordBuf[i]);
+                    const size_t step = (i + clen <= wordLen) ? clen : (wordLen - i);
+                    const int cw = measureStr(&wordBuf[i], step, wordBold);
+                    if (curX > 0 && curX + cw > CONTENT_W) {
+                        flushLine();
+                    }
+                    pushSpan(cur, &wordBuf[i], step, wordBold);
+                    curX += cw;
+                    i += step;
+                }
+                wordLen = 0;
+                return;
+            }
             flushLine();
         }
         if (w <= CONTENT_W) {

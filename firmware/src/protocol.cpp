@@ -61,7 +61,7 @@ size_t encodeAudioStop(uint32_t totalChunks, uint32_t totalBytes, uint32_t durat
     return 21;
 }
 
-size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[13]) {
+size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[14]) {
     out[0] = cfg.recordMode;
     writeU16LE(&out[1], cfg.pressDebounceMs);
     writeU16LE(&out[3], cfg.releaseDebounceMs);
@@ -72,7 +72,8 @@ size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[13]) {
     out[10] = cfg.audioCodec;
     out[11] = cfg.audioTxMode;
     out[12] = cfg.scrollLines;
-    return 13;
+    out[13] = cfg.wordWrapMode;
+    return 14;
 }
 
 bool decodeConfigSet(const uint8_t* payload, size_t len, DeviceConfig& outCfg) {
@@ -108,6 +109,11 @@ bool decodeConfigSet(const uint8_t* payload, size_t len, DeviceConfig& outCfg) {
         if (sl < 1) sl = 1;
         if (sl > 6) sl = 6;
         outCfg.scrollLines = sl;
+    }
+    if (len >= 14) {
+        outCfg.wordWrapMode = (payload[13] == WORD_WRAP_COMPACT_BREAK)
+            ? WORD_WRAP_COMPACT_BREAK
+            : WORD_WRAP_BY_WORD;
     }
     return true;
 }

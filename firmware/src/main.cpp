@@ -129,7 +129,7 @@ void refreshContextLabel() {
 }
 
 void sendConfigState() {
-    uint8_t payload[13];
+    uint8_t payload[14];
     const size_t len = proto::encodeConfigState(deviceCfg, payload);
     transport.sendFrame(proto::PacketType::CONFIG_STATE, payload, static_cast<uint16_t>(len));
 }
@@ -292,6 +292,7 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
                     audio.setMicSensitivity(static_cast<proto::MicSensitivity>(deviceCfg.micSensitivity));
                     audio.setAudioCodec(deviceCfg.audioCodec);
                     audio.setAudioTxMode(deviceCfg.audioTxMode);
+                    feed.setWordWrapMode(deviceCfg.wordWrapMode);
                     oledDirty = true;
                     sendConfigState();
                 }
@@ -631,6 +632,7 @@ void setup() {
     deviceCfg = buttons.loadDeviceConfig();
 
     const bool feedOk = feed.begin();
+    feed.setWordWrapMode(deviceCfg.wordWrapMode);
     const bool i2cOk = oled.begin(deviceCfg.oledContrast);
     audio.setMicSensitivity(static_cast<proto::MicSensitivity>(deviceCfg.micSensitivity));
     audio.setAudioCodec(deviceCfg.audioCodec);
@@ -640,7 +642,7 @@ void setup() {
     transport.onFrameReceived(handleIncomingFrame);
     const bool bleOk = transport.begin();
 
-    Serial.println("=== Voice AI Cheat: Stage 2.2.6 Firmware ===");
+    Serial.println("=== Voice AI Cheat: Stage 2.2.9 Firmware ===");
     Serial.printf("I2C:%s I2S:%s BLE:%s FEED:%s(%s) PSRAM_FREE:%luKB\n",
                   i2cOk ? "OK" : "ER",
                   i2sOk ? "OK" : "ER",

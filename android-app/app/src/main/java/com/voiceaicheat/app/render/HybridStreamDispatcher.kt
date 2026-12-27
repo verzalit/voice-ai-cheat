@@ -76,7 +76,8 @@ class HybridStreamDispatcher(
             if (first == '*' && trimmedStart.length < 2) return
             if (trimmedStart.equals("x", ignoreCase = true) ||
                 trimmedStart.equals("y", ignoreCase = true) ||
-                "PLOT:".startsWith(trimmedStart.uppercase())
+                "PLOT:".startsWith(trimmedStart.uppercase()) ||
+                "INTERVALS:".startsWith(trimmedStart.uppercase())
             ) {
                 return
             }
@@ -167,6 +168,16 @@ class HybridStreamDispatcher(
             }
         }
 
+        // Method of Intervals directive
+        if (trimmed.startsWith("INTERVALS:", ignoreCase = true)) {
+            val bmp = PlotAndTableRenderer.renderIntervals(trimmed)
+            if (bmp != null) {
+                val enc = BitmapXbmRleEncoder.encodeBitmap(bmp)
+                onBitmap(BitmapXbmRleEncoder.xbmToMonochromeBitmap(enc), enc, "Интервалы")
+                return
+            }
+        }
+
         // Multi-line LaTeX environment start
         if (trimmed.contains("\\begin{cases}") || trimmed.contains("\\begin{bmatrix}")) {
             if (trimmed.contains("\\end{cases}") || trimmed.contains("\\end{bmatrix}")) {
@@ -182,8 +193,14 @@ class HybridStreamDispatcher(
         val cleanLine = stripMarkdown(trimmed)
         when (val classified = classifyLine(cleanLine)) {
             is LineAction.RenderMath -> {
-                if (wasStreamed) emitPlainText("\n")
-                emitFormulaBlock(classified.expression)
+                val (prefix, formula) = splitLeadingTextPrefix(classified.expression)
+                if (prefix != null && formula.isNotEmpty()) {
+                    emitPlainText(prefix + "\n")
+                    emitFormulaBlock(formula)
+                } else {
+                    if (wasStreamed) emitPlainText("\n")
+                    emitFormulaBlock(classified.expression)
+                }
             }
             is LineAction.PlainText -> emitPlainText(classified.cleanText + "\n")
         }
@@ -242,8 +259,31 @@ class HybridStreamDispatcher(
             }
             val t = clean.trimStart()
             return t.startsWith("PLOT:", ignoreCase = true) ||
+                t.startsWith("INTERVALS:", ignoreCase = true) ||
                 t.startsWith("x:", ignoreCase = true) ||
                 t.startsWith("y:", ignoreCase = true)
+        }
+
+        /**
+         * Splits a plain Russian/text label ending with ':' from a following formula,
+         * e.g. "Квадратное уравнение: $ax^2 + bx + c = 0$" -> ("Квадратное уравнение:", "$ax^2 + bx + c = 0$").
+         * Returns (null, line) if no clean label prefix exists.
+         */
+        fun splitLeadingTextPrefix(line: String): Pair<String?, String> {
+            val colonIdx = line.indexOf(':')
+            if (colonIdx <= 0 || colonIdx >= line.length - 1) return null to line
+            val before = line.substring(0, colonIdx + 1).trim()
+            val after = line.substring(colonIdx + 1).trim()
+            if (after.isEmpty()) return null to line
+            // Prefix must be pure plain text (no formula triggers)
+            val prefixBody = before.dropLast(1)
+            if (prefixBody.isBlank() || prefixBody.any {
+                    it == '$' || it == '\\' || it == '^' || it == '_' || it == '|' || it in UNSUPPORTED_OLED_SYMBOLS
+                }
+            ) return null to line
+            // Prefix should look like a label/phrase (contains at least one letter)
+            if (prefixBody.none { it.isLetter() }) return null to line
+            return before to after
         }
 
         private fun findWordBoundary(s: String): Int {

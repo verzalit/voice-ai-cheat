@@ -57,6 +57,9 @@ object ProtocolCodec {
     const val AUDIO_TX_AFTER_STOP: Int = 0
     const val AUDIO_TX_LIVE_STREAM: Int = 1
 
+    const val WORD_WRAP_BY_WORD: Int = 0
+    const val WORD_WRAP_COMPACT_BREAK: Int = 1
+
     data class Frame(val type: Byte, val seq: Int, val payload: ByteArray)
 
     data class AudioStartPayload(
@@ -85,7 +88,8 @@ object ProtocolCodec {
         val micSensitivity: Int = MIC_SENS_WHISPER,
         val audioCodec: Int = AUDIO_CODEC_RAW_PCM_16,
         val audioTxMode: Int = AUDIO_TX_AFTER_STOP,
-        val scrollLines: Int = 2 // 1..5 lines, 6 = Page (55 px)
+        val scrollLines: Int = 2, // 1..5 lines, 6 = Page (55 px)
+        val wordWrapMode: Int = WORD_WRAP_BY_WORD // 0 = BY_WORD, 1 = COMPACT_BREAK
     )
 
     data class ContextSelectPayload(val subjectId: Int, val subpromptId: Int)
@@ -129,7 +133,7 @@ object ProtocolCodec {
     }
 
     fun encodeConfigSet(cfg: DeviceConfig): ByteArray {
-        val buf = ByteBuffer.allocate(13).order(ByteOrder.LITTLE_ENDIAN)
+        val buf = ByteBuffer.allocate(14).order(ByteOrder.LITTLE_ENDIAN)
         buf.put(cfg.recordMode.toByte())
         buf.putShort(cfg.pressDebounceMs.toShort())
         buf.putShort(cfg.releaseDebounceMs.toShort())
@@ -140,6 +144,7 @@ object ProtocolCodec {
         buf.put(cfg.audioCodec.toByte())
         buf.put(cfg.audioTxMode.toByte())
         buf.put(cfg.scrollLines.coerceIn(1, 6).toByte())
+        buf.put(cfg.wordWrapMode.coerceIn(0, 1).toByte())
         return buf.array()
     }
 
@@ -288,7 +293,10 @@ object ProtocolCodec {
         val audioCodec = if (payload.size >= 11) (buf.get().toInt() and 0xFF) else AUDIO_CODEC_RAW_PCM_16
         val audioTxMode = if (payload.size >= 12) (buf.get().toInt() and 0xFF) else AUDIO_TX_AFTER_STOP
         val scrollLines = if (payload.size >= 13) (buf.get().toInt() and 0xFF).coerceIn(1, 6) else 2
-        return DeviceConfig(mode, press, release, longMs, contrast, queryMode, micSens, audioCodec, audioTxMode, scrollLines)
+        val wordWrapMode = if (payload.size >= 14) {
+            if ((buf.get().toInt() and 0xFF) == WORD_WRAP_COMPACT_BREAK) WORD_WRAP_COMPACT_BREAK else WORD_WRAP_BY_WORD
+        } else WORD_WRAP_BY_WORD
+        return DeviceConfig(mode, press, release, longMs, contrast, queryMode, micSens, audioCodec, audioTxMode, scrollLines, wordWrapMode)
     }
 
     fun decodeContextSelect(payload: ByteArray): ContextSelectPayload? {

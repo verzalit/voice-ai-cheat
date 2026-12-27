@@ -77,6 +77,14 @@ public:
                          const uint8_t* rleData, size_t rleLen);
 
     void setStreaming(bool active) { streaming_ = active; }
+    void setWordWrapMode(uint8_t mode) {
+        const uint8_t clean = (mode == 1) ? 1 : 0;
+        if (wordWrapMode_ != clean) {
+            wordWrapMode_ = clean;
+            dirtyLayout_ = true;
+        }
+    }
+    uint8_t getWordWrapMode() const { return wordWrapMode_; }
 
     // Smooth vertical scroll in pixels (~16px per click)
     void scrollPixels(int deltaPx);
@@ -106,6 +114,7 @@ private:
     bool initialized_ = false;
     uint32_t answerId_ = 0;
     bool streaming_ = false;
+    uint8_t wordWrapMode_ = 0; // 0 = BY_WORD, 1 = COMPACT_BREAK
     bool dirtyLayout_ = false;
 
     // All large buffers live in PSRAM

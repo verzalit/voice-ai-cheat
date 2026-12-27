@@ -64,6 +64,7 @@ fun SettingsScreen(
     var audioCodec by remember { mutableIntStateOf(settings.audioCodec) }
     var audioTxMode by remember { mutableIntStateOf(settings.audioTxMode) }
     var scrollLines by remember { mutableFloatStateOf(settings.scrollLines.toFloat().coerceIn(1f, 6f)) }
+    var wordWrapMode by remember { mutableIntStateOf(settings.wordWrapMode) }
     var releaseDebounce by remember { mutableFloatStateOf(bleState.config.releaseDebounceMs.toFloat().coerceIn(40f, 200f)) }
     var contrast by remember { mutableFloatStateOf(bleState.config.oledContrast.toFloat().coerceIn(10f, 255f)) }
 
@@ -74,6 +75,7 @@ fun SettingsScreen(
             audioCodec = bleState.config.audioCodec
             audioTxMode = bleState.config.audioTxMode
             scrollLines = bleState.config.scrollLines.toFloat().coerceIn(1f, 6f)
+            wordWrapMode = bleState.config.wordWrapMode
             releaseDebounce = bleState.config.releaseDebounceMs.toFloat().coerceIn(40f, 200f)
             contrast = bleState.config.oledContrast.toFloat().coerceIn(10f, 255f)
             queryMode = bleState.config.queryMode
@@ -225,7 +227,8 @@ fun SettingsScreen(
                             micSensitivity = micSensitivity,
                             audioCodec = audioCodec,
                             audioTxMode = audioTxMode,
-                            scrollLines = scrollLines.roundToInt().coerceIn(1, 6)
+                            scrollLines = scrollLines.roundToInt().coerceIn(1, 6),
+                            wordWrapMode = wordWrapMode
                         )
                     )
                 }
@@ -273,7 +276,8 @@ fun SettingsScreen(
                                 micSensitivity = micSensitivity,
                                 audioCodec = audioCodec,
                                 audioTxMode = audioTxMode,
-                                scrollLines = scrollLines.roundToInt().coerceIn(1, 6)
+                                scrollLines = scrollLines.roundToInt().coerceIn(1, 6),
+                                wordWrapMode = wordWrapMode
                             )
                         )
                     }
@@ -383,6 +387,25 @@ fun SettingsScreen(
                 steps = 4,
                 colors = SliderDefaults.colors(thumbColor = GlassColors.Emerald, activeTrackColor = GlassColors.Emerald)
             )
+            Spacer(Modifier.height(8.dp))
+            Text("Перенос слов", color = GlassColors.TextSecondary, fontSize = 12.sp)
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GlassChip(
+                    label = "Без разрыва",
+                    selected = wordWrapMode == ProtocolCodec.WORD_WRAP_BY_WORD,
+                    accent = GlassColors.Violet,
+                    onClick = { wordWrapMode = ProtocolCodec.WORD_WRAP_BY_WORD },
+                    modifier = Modifier.weight(1f)
+                )
+                GlassChip(
+                    label = "Компактно",
+                    selected = wordWrapMode == ProtocolCodec.WORD_WRAP_COMPACT_BREAK,
+                    accent = GlassColors.Violet,
+                    onClick = { wordWrapMode = ProtocolCodec.WORD_WRAP_COMPACT_BREAK },
+                    modifier = Modifier.weight(1f)
+                )
+            }
             Spacer(Modifier.height(6.dp))
             GlassOutlineButton(
                 text = "Применить к плате",
@@ -398,7 +421,8 @@ fun SettingsScreen(
                         micSensitivity = micSensitivity,
                         audioCodec = audioCodec,
                         audioTxMode = audioTxMode,
-                        scrollLines = scrollLines.roundToInt().coerceIn(1, 6)
+                        scrollLines = scrollLines.roundToInt().coerceIn(1, 6),
+                        wordWrapMode = wordWrapMode
                     )
                     onApplyBoardConfig(cfg)
                 }

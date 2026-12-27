@@ -335,4 +335,159 @@ object PlotAndTableRenderer {
         }
         return bmp
     }
+
+    data class IntervalPoint(val label: String, val filled: Boolean)
+    data class IntervalSpec(val points: List<IntervalPoint>, val signs: List<Char>, val want: Char)
+
+    /** Pure-JVM parser for `INTERVALS: [-5], (0), [5] | -, +, -, + | want=+` */
+    fun parseIntervals(directive: String): IntervalSpec? {
+        val body = directive.removePrefix("INTERVALS:").removePrefix("intervals:").trim()
+        if (body.isEmpty()) return null
+        val blocks = body.split('|').map { it.trim() }
+        if (blocks.size < 2) return null
+
+        val rawPoints = blocks[0].split(',', ';').map { it.trim() }.filter { it.isNotEmpty() }
+        if (rawPoints.isEmpty() || rawPoints.size > 6) return null
+        val points = rawPoints.map { tok ->
+            when {
+                tok.startsWith('(') && tok.endsWith(')') ->
+                    IntervalPoint(tok.substring(1, tok.length - 1).trim(), filled = false)
+                tok.startsWith('[') && tok.endsWith(']') ->
+                    IntervalPoint(tok.substring(1, tok.length - 1).trim(), filled = true)
+                else -> IntervalPoint(tok, filled = true)
+            }
+        }
+
+        val signs = blocks[1].split(',', ';')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { if (it.startsWith('-')) '-' else '+' }
+        if (signs.size != points.size + 1) return null
+
+        val want = blocks.getOrNull(2)
+            ?.lowercase()
+            ?.substringAfter('=', "+")
+            ?.trim()
+            ?.let { if (it.startsWith('-')) '-' else '+' }
+            ?: '+'
+
+        return IntervalSpec(points, signs, want)
+    }
+
+    /**
+     * Notebook-grade 1-bit Method of Intervals renderer (124x40 px):
+     * - Horizontal axis y=22 with crisp arrow + 'x' label
+     * - Smooth 1px arcs above each interval with pixel-perfect '+' / '-' (via drawRect)
+     * - Filled dot [x] or hollow ring (x) with black interior
+     * - Diagonal '///' hatching (step 4px, y=23..27) under intervals matching `want`
+     * - Non-overlapping centered DejaVuSans 9px labels at y=30..39
+     */
+    fun renderIntervals(directive: String, width: Int = 124, height: Int = 40): Bitmap? {
+        val spec = parseIntervals(directive) ?: return null
+        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        canvas.drawColor(Color.BLACK)
+
+        val lp = linePaint()
+        val fp = Paint().apply {
+            color = Color.WHITE
+            isAntiAlias = false
+            style = Paint.Style.FILL
+        }
+        val blackFill = Paint().apply {
+            color = Color.BLACK
+            isAntiAlias = false
+            style = Paint.Style.FILL
+        }
+        val tp = textPaint(9f)
+
+        val axisX0 = 2
+        val axisX1 = width - 8 // 116
+        val axisY = 22
+
+        // Axis line + arrowhead + 'x'
+        canvas.drawRect(axisX0.toFloat(), axisY.toFloat(), (axisX1 + 1).toFloat(), (axisY + 1).toFloat(), fp)
+        canvas.drawLine((axisX1 - 3).toFloat(), (axisY - 2).toFloat(), axisX1.toFloat(), axisY.toFloat(), lp)
+        canvas.drawLine((axisX1 - 3).toFloat(), (axisY + 2).toFloat(), axisX1.toFloat(), axisY.toFloat(), lp)
+        canvas.drawText("x", (axisX1 + 2).toFloat(), (axisY + 3).toFloat(), tp)
+
+        // Evenly distribute points across inner span (leaving space for outer intervals)
+        val n = spec.points.size
+        val innerStart = axisX0 + 18
+        val innerEnd = axisX1 - 18
+        val pointXs = IntArray(n) { i ->
+            if (n == 1) (innerStart + innerEnd) / 2
+            else innerStart + ((innerEnd - innerStart) * i) / (n - 1)
+        }
+
+        // Draw parabolic 1px arcs above each interval + pixel-perfect '+'/'-' + diagonal hatching
+        val bounds = IntArray(n + 2)
+        bounds[0] = axisX0
+        for (i in 0 until n) bounds[i + 1] = pointXs[i]
+        bounds[n + 1] = axisX1 - 3
+
+        for (i in 0..n) {
+            val lx = bounds[i]
+            val rx = bounds[i + 1]
+            val segW = (rx - lx).coerceAtLeast(8)
+            val arcTop = 3
+            val arcH = (axisY - arcTop).toFloat()
+
+            // Parabolic curve sampled per pixel for clean 1px arc
+            var prevPx = lx
+            var prevPy = axisY
+            for (px in lx..rx) {
+                val t = ((px - lx).toFloat() / segW.toFloat()) * 2f - 1f // -1..+1
+                val py = (axisY - arcH * (1f - t * t)).roundToInt().coerceIn(arcTop, axisY)
+                canvas.drawLine(prevPx.toFloat(), prevPy.toFloat(), px.toFloat(), py.toFloat(), lp)
+                prevPx = px
+                prevPy = py
+            }
+
+            // Crisp '+' or '-' centered inside the arc via drawRect
+            val cx = (lx + rx) / 2
+            val cy = axisY - 8
+            val sign = spec.signs[i]
+            canvas.drawRect((cx - 2).toFloat(), cy.toFloat(), (cx + 3).toFloat(), (cy + 1).toFloat(), fp)
+            if (sign == '+') {
+                canvas.drawRect(cx.toFloat(), (cy - 2).toFloat(), (cx + 1).toFloat(), (cy + 3).toFloat(), fp)
+            }
+
+            // Diagonal '///' hatching under matching intervals (y=23..27, step 4px)
+            if (sign == spec.want) {
+                var hx = lx + 1
+                while (hx < rx - 1) {
+                    canvas.drawLine(hx.toFloat(), (axisY + 5).toFloat(), (hx + 4).toFloat(), (axisY + 1).toFloat(), lp)
+                    hx += 4
+                }
+            }
+        }
+
+        // Critical points on axis (filled dot for [x], hollow ring with black core for (x))
+        for (i in 0 until n) {
+            val px = pointXs[i].toFloat()
+            val py = axisY.toFloat()
+            if (spec.points[i].filled) {
+                canvas.drawCircle(px, py, 2.2f, fp)
+            } else {
+                canvas.drawCircle(px, py, 2.6f, fp)
+                canvas.drawCircle(px, py, 1.4f, blackFill)
+            }
+        }
+
+        // Centered point labels below (y=30..39), skipping overlap
+        var lastLabelRight = -10
+        val labelY = 38f
+        for (i in 0 until n) {
+            val lbl = spec.points[i].label
+            val lw = tp.measureText(lbl)
+            val lx = (pointXs[i] - lw / 2f).coerceIn(1f, (width - lw - 1f).coerceAtLeast(1f))
+            if (lx > lastLabelRight + 2) {
+                canvas.drawText(lbl, lx, labelY, tp)
+                lastLabelRight = (lx + lw).roundToInt()
+            }
+        }
+
+        return bmp
+    }
 }

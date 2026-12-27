@@ -59,6 +59,8 @@ public:
     void applyDeviceConfig(const proto::DeviceConfig& cfg);
     proto::UiLayoutConfig loadUiLayout();
     bool saveUiLayout(const proto::UiLayoutConfig& cfg);
+    uint16_t loadCacheLimitKb();
+    bool saveCacheLimitKb(uint16_t limitKb);
 
 private:
     static constexpr uint8_t kCount = static_cast<uint8_t>(ButtonId::COUNT);

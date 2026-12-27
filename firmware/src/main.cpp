@@ -6,6 +6,7 @@
 #include "button_manager.h"
 #include "audio_streamer.h"
 #include "feed_viewer.h"
+#include "storage_manager.h"
 #include "ui_oled.h"
 
 namespace {
@@ -18,6 +19,11 @@ constexpr uint32_t WAITING_TIMEOUT_MS = 30000; // 30s safety timeout from LAST W
 constexpr size_t MAX_SUBJECTS      = 12;
 constexpr size_t MAX_SUBPROMPTS    = 12;
 constexpr size_t MAX_NAME_LEN      = 24;
+constexpr size_t MAX_REMOTE_HIST   = 40;
+constexpr size_t MAX_MENU_ITEMS    = StorageManager::MAX_LOCAL_CHATS;
+constexpr uint32_t TOGGLE_DOUBLE_OK_MS = 260;
+constexpr uint32_t HOLD_SHORT_TAP_MS   = 240;
+constexpr uint32_t HOLD_DOUBLE_OK_MS   = 320;
 
 struct SubpromptItem {
     uint16_t id = proto::ID_NONE;
@@ -31,10 +37,25 @@ struct SubjectItem {
     SubpromptItem subs[MAX_SUBPROMPTS];
 };
 
+struct RemoteHistoryItem {
+    uint32_t chatId = 0;
+    bool pinned = false;
+    char title[23] = {};
+};
+
+struct MergedHistoryItem {
+    uint32_t chatId = 0;
+    bool pinned = false;
+    bool isLocal = false;
+    uint32_t orderSeq = 0;
+    char title[StorageManager::MAX_TITLE_BYTES + 1] = {};
+};
+
 BleTransport transport;
 ButtonManager buttons;
 AudioStreamer audio(transport);
 FeedViewer feed;
+StorageManager storage;
 UiOled oled;
 
 proto::DeviceConfig deviceCfg;
@@ -56,15 +77,35 @@ uint32_t lastBatSampleMs = 0;
 uint16_t currentBatMv = 0;
 uint8_t currentBatPct = 255; // 255 = USB powered / divider absent
 
-uint8_t visibleMenuIds[6] = {0, 1, 2, 3, 4, 5};
-uint8_t visibleMenuCount = 6;
+uint8_t visibleMenuIds[proto::UI_MENU_ITEM_COUNT] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+uint8_t visibleMenuCount = proto::UI_MENU_ITEM_COUNT;
 int8_t menuCheckedIdx = -1;
 
 SubjectItem subjects[MAX_SUBJECTS];
 uint8_t subjectCount = 0;
 uint16_t activeSubjectId = proto::ID_NONE;
 uint16_t activeSubpromptId = proto::ID_NONE;
+char subjectLabel[MAX_NAME_LEN + 1] = "";
+char subpromptLabel[MAX_NAME_LEN + 1] = "";
 char contextLabel[64] = "";
+
+// Stage 3.2: Active chat, remote history index, and double-OK continuation state
+uint32_t activeChatId = 0;
+uint32_t streamChatId = 0;
+char activeChatTitle[StorageManager::MAX_TITLE_BYTES + 1] = "";
+bool continueChatPending = false;
+bool toggleOkWaitActive = false;
+uint32_t toggleOkFirstClickMs = 0;
+bool holdDoubleWaitActive = false;
+uint32_t holdShortReleaseMs = 0;
+uint32_t holdRecPressStartMs = 0;
+
+RemoteHistoryItem remoteHistory[MAX_REMOTE_HIST];
+uint8_t remoteHistoryCount = 0;
+MergedHistoryItem mergedHistory[MAX_MENU_ITEMS];
+uint8_t mergedHistoryCount = 0;
+StorageManager::NoteMeta noteList[StorageManager::MAX_NOTES];
+uint8_t noteListCount = 0;
 
 char previewBuf[proto::MAX_PAYLOAD_SIZE + 1] = {};
 uint8_t previewAutoSec = 0;
@@ -74,11 +115,12 @@ bool voiceSubpromptPending = false;
 char waitingLabel[32] = "Думаю";
 uint32_t waitingStartMs = 0;
 
-// Menu state
-uint8_t menuLevel = 0; // 0=root, 1=subjects, 2=subprompts, 3=brightness, 4=status
+// Menu state: 0=root, 1=subjects, 2=subprompts, 3=brightness, 4=status, 5=history, 6=notes
+uint8_t menuLevel = 0;
 int8_t menuIndex = 0;
-char menuLineBufs[MAX_SUBJECTS + 1][40];
-const char* menuPtrs[MAX_SUBJECTS + 1];
+char menuLineBufs[MAX_MENU_ITEMS][40];
+const char* menuPtrs[MAX_MENU_ITEMS];
+uint8_t menuRowFlags[MAX_MENU_ITEMS];
 
 bool prevSubscribed = false;
 bool oledDirty = true;
@@ -131,9 +173,13 @@ SubjectItem* findSubject(uint16_t id) {
 void refreshContextLabel() {
     SubjectItem* sub = findSubject(activeSubjectId);
     if (!sub) {
+        subjectLabel[0] = '\0';
+        subpromptLabel[0] = '\0';
         contextLabel[0] = '\0';
         return;
     }
+    snprintf(subjectLabel, sizeof(subjectLabel), "%s", sub->name);
+
     const char* spName = nullptr;
     for (uint8_t j = 0; j < sub->subCount; ++j) {
         if (sub->subs[j].id == activeSubpromptId) {
@@ -142,8 +188,10 @@ void refreshContextLabel() {
         }
     }
     if (spName && spName[0] != '\0') {
+        snprintf(subpromptLabel, sizeof(subpromptLabel), "%s", spName);
         snprintf(contextLabel, sizeof(contextLabel), "%s · %s", sub->name, spName);
     } else {
+        subpromptLabel[0] = '\0';
         snprintf(contextLabel, sizeof(contextLabel), "%s", sub->name);
     }
 }
@@ -188,9 +236,9 @@ void sampleBatteryIfAllowed(uint32_t now) {
     uint32_t sum = 0;
     for (uint8_t i = 0; i < batSampleCount; ++i) sum += batSamples[i];
     const uint32_t avgMv = sum / batSampleCount;
-    if (avgMv < 2500) {
+    if (avgMv < 2500 || avgMv > 4450) {
         currentBatMv = 0;
-        currentBatPct = 255; // USB powered / divider not connected
+        currentBatPct = 255; // USB powered / divider not connected / floating ADC
     } else {
         currentBatMv = static_cast<uint16_t>(avgMv);
         currentBatPct = lipoMvToPercent(avgMv);
@@ -198,7 +246,7 @@ void sampleBatteryIfAllowed(uint32_t now) {
 }
 
 void sendUiLayoutState() {
-    uint8_t payload[16];
+    uint8_t payload[20];
     const size_t len = proto::encodeUiLayoutState(uiLayout, payload);
     transport.sendFrame(proto::PacketType::UI_LAYOUT_STATE, payload, static_cast<uint16_t>(len));
 }
@@ -293,9 +341,124 @@ void parseContextSync(const uint8_t* p, size_t len) {
                   subjectCount, activeSubjectId, activeSubpromptId, contextLabel);
 }
 
+int8_t findVisibleMenuIndex(uint8_t itemId) {
+    if (visibleMenuCount == 0) return 0;
+    for (uint8_t i = 0; i < visibleMenuCount; ++i) {
+        if (visibleMenuIds[i] == itemId) return static_cast<int8_t>(i);
+    }
+    if (menuIndex < 0) return 0;
+    if (menuIndex >= static_cast<int8_t>(visibleMenuCount)) {
+        return static_cast<int8_t>(visibleMenuCount - 1);
+    }
+    return menuIndex;
+}
+
+bool isChatPinnedAnywhere(uint32_t chatId) {
+    if (chatId == 0) return false;
+    if (storage.hasLocalChat(chatId)) return storage.isChatPinned(chatId);
+    for (uint8_t i = 0; i < remoteHistoryCount; ++i) {
+        if (remoteHistory[i].chatId == chatId) return remoteHistory[i].pinned;
+    }
+    return false;
+}
+
+void setRemoteHistoryPinned(uint32_t chatId, bool pinned) {
+    for (uint8_t i = 0; i < remoteHistoryCount; ++i) {
+        if (remoteHistory[i].chatId == chatId) {
+            remoteHistory[i].pinned = pinned;
+            break;
+        }
+    }
+}
+
+void rebuildMergedHistory() {
+    mergedHistoryCount = 0;
+    StorageManager::ChatMeta locals[StorageManager::MAX_LOCAL_CHATS];
+    const size_t localCnt = storage.listLocalChats(locals, StorageManager::MAX_LOCAL_CHATS);
+
+    for (size_t i = 0; i < localCnt && mergedHistoryCount < MAX_MENU_ITEMS; ++i) {
+        MergedHistoryItem& dst = mergedHistory[mergedHistoryCount++];
+        dst.chatId = locals[i].chatId;
+        dst.pinned = locals[i].pinned;
+        dst.isLocal = true;
+        dst.orderSeq = locals[i].orderSeq;
+        snprintf(dst.title, sizeof(dst.title), "%s", locals[i].title);
+    }
+
+    // Append remote entries not already cached locally
+    for (uint8_t r = 0; r < remoteHistoryCount && mergedHistoryCount < MAX_MENU_ITEMS; ++r) {
+        const uint32_t cid = remoteHistory[r].chatId;
+        if (cid == 0) continue;
+        bool exists = false;
+        for (uint8_t m = 0; m < mergedHistoryCount; ++m) {
+            if (mergedHistory[m].chatId == cid) {
+                exists = true;
+                break;
+            }
+        }
+        if (exists) continue;
+        MergedHistoryItem& dst = mergedHistory[mergedHistoryCount++];
+        dst.chatId = cid;
+        dst.pinned = remoteHistory[r].pinned;
+        dst.isLocal = false;
+        dst.orderSeq = 0;
+        if (remoteHistory[r].title[0] != '\0') {
+            snprintf(dst.title, sizeof(dst.title), "%s", remoteHistory[r].title);
+        } else {
+            snprintf(dst.title, sizeof(dst.title), "Чат #%lu", static_cast<unsigned long>(cid));
+        }
+    }
+
+    // Keep pinned first, then local recent (orderSeq desc), then remote order
+    for (uint8_t i = 0; i < mergedHistoryCount; ++i) {
+        for (uint8_t j = i + 1; j < mergedHistoryCount; ++j) {
+            const MergedHistoryItem& a = mergedHistory[i];
+            const MergedHistoryItem& b = mergedHistory[j];
+            const bool swapNeeded =
+                (!a.pinned && b.pinned) ||
+                (a.pinned == b.pinned && !a.isLocal && b.isLocal) ||
+                (a.pinned == b.pinned && a.isLocal && b.isLocal && b.orderSeq > a.orderSeq);
+            if (swapNeeded) {
+                const MergedHistoryItem tmp = mergedHistory[i];
+                mergedHistory[i] = mergedHistory[j];
+                mergedHistory[j] = tmp;
+            }
+        }
+    }
+}
+
+void parseHistoryIndexSync(const uint8_t* p, size_t len) {
+    if (!p || len < 1) return;
+    uint8_t count = p[0];
+    if (count > MAX_REMOTE_HIST) count = MAX_REMOTE_HIST;
+    size_t pos = 1;
+    remoteHistoryCount = 0;
+
+    for (uint8_t i = 0; i < count && pos + 6 <= len; ++i) {
+        const uint32_t chatId = proto::readU32LE(&p[pos]); pos += 4;
+        const bool pinned = (p[pos++] != 0);
+        uint8_t tLen = p[pos++];
+        if (pos + tLen > len) break;
+
+        if (chatId != 0 && remoteHistoryCount < MAX_REMOTE_HIST) {
+            RemoteHistoryItem& item = remoteHistory[remoteHistoryCount++];
+            item.chatId = chatId;
+            item.pinned = pinned;
+            const size_t cpy = (tLen < sizeof(item.title) - 1) ? tLen : (sizeof(item.title) - 1);
+            if (cpy > 0) memcpy(item.title, &p[pos], cpy);
+            item.title[cpy] = '\0';
+        }
+        pos += tLen;
+    }
+
+    oledDirty = true;
+    Serial.printf("[HIST] Synced %u remote index entries\n", remoteHistoryCount);
+}
+
 void buildMenuItems(uint8_t& outCount) {
     outCount = 0;
     menuCheckedIdx = -1;
+    memset(menuRowFlags, 0, sizeof(menuRowFlags));
     if (menuLevel == 0) {
         visibleMenuCount = 0;
         SubjectItem* s = findSubject(activeSubjectId);
@@ -307,25 +470,31 @@ void buildMenuItems(uint8_t& outCount) {
         }
         const char* qm = (deviceCfg.queryMode == 0) ? "Турбо" :
                          (deviceCfg.queryMode == 1 ? "Пров" : "Авто2с");
+        const char* pinLabel = (activeChatId == 0)
+            ? "Закрепить: —"
+            : (isChatPinnedAnywhere(activeChatId) ? "Открепить чат" : "Закрепить чат");
 
-        for (uint8_t k = 0; k < 6; ++k) {
+        for (uint8_t k = 0; k < proto::UI_MENU_ITEM_COUNT; ++k) {
             const uint8_t id = uiLayout.menuOrder[k];
-            if (id >= 6 || !(uiLayout.menuVisibleMask & (1U << id))) continue;
+            if (id >= proto::UI_MENU_ITEM_COUNT || !(uiLayout.menuVisibleMask & (1U << id))) continue;
             switch (id) {
                 case 0: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "Предм: %s", s ? s->name : "—"); break;
                 case 1: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "Подпр: %s", spName); break;
-                case 2: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "+ Подпр. голосом"); break;
-                case 3: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "Режим: %s", qm); break;
-                case 4: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "Яркость: %u", deviceCfg.oledContrast); break;
-                case 5: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "Статус BLE/RAM"); break;
+                case 2: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "История"); break;
+                case 3: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "%s", pinLabel); break;
+                case 4: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "Заметки"); break;
+                case 5: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "+ Подпр. голосом"); break;
+                case 6: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "Режим: %s", qm); break;
+                case 7: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "Яркость: %u", deviceCfg.oledContrast); break;
+                case 8: snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "Статус BLE/RAM"); break;
             }
             visibleMenuIds[visibleMenuCount++] = id;
             outCount++;
         }
     } else if (menuLevel == 1) {
-        for (uint8_t i = 0; i < subjectCount; ++i) {
-            snprintf(menuLineBufs[i], sizeof(menuLineBufs[i]), "%s", subjects[i].name);
-            if (subjects[i].id == activeSubjectId) menuCheckedIdx = static_cast<int8_t>(i);
+        for (uint8_t i = 0; i < subjectCount && outCount < MAX_MENU_ITEMS; ++i) {
+            snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "%s", subjects[i].name);
+            if (subjects[i].id == activeSubjectId) menuCheckedIdx = static_cast<int8_t>(outCount);
             outCount++;
         }
     } else if (menuLevel == 2) {
@@ -334,9 +503,32 @@ void buildMenuItems(uint8_t& outCount) {
         if (activeSubpromptId == proto::ID_NONE) menuCheckedIdx = 0;
         outCount = 1;
         if (s) {
-            for (uint8_t j = 0; j < s->subCount; ++j) {
-                snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[outCount]), "%s", s->subs[j].name);
+            for (uint8_t j = 0; j < s->subCount && outCount < MAX_MENU_ITEMS; ++j) {
+                snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "%s", s->subs[j].name);
                 if (s->subs[j].id == activeSubpromptId) menuCheckedIdx = static_cast<int8_t>(outCount);
+                outCount++;
+            }
+        }
+    } else if (menuLevel == 5) {
+        rebuildMergedHistory();
+        if (mergedHistoryCount == 0) {
+            snprintf(menuLineBufs[0], sizeof(menuLineBufs[0]), "История пуста");
+            outCount = 1;
+        } else {
+            for (uint8_t i = 0; i < mergedHistoryCount && outCount < MAX_MENU_ITEMS; ++i) {
+                snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "%s", mergedHistory[i].title);
+                if (mergedHistory[i].pinned) menuRowFlags[outCount] |= 0x01;
+                outCount++;
+            }
+        }
+    } else if (menuLevel == 6) {
+        noteListCount = static_cast<uint8_t>(storage.listNotes(noteList, StorageManager::MAX_NOTES));
+        if (noteListCount == 0) {
+            snprintf(menuLineBufs[0], sizeof(menuLineBufs[0]), "Заметок нет");
+            outCount = 1;
+        } else {
+            for (uint8_t i = 0; i < noteListCount && outCount < MAX_MENU_ITEMS; ++i) {
+                snprintf(menuLineBufs[outCount], sizeof(menuLineBufs[0]), "%s", noteList[i].title);
                 outCount++;
             }
         }
@@ -344,17 +536,22 @@ void buildMenuItems(uint8_t& outCount) {
     for (uint8_t i = 0; i < outCount; ++i) {
         menuPtrs[i] = menuLineBufs[i];
     }
+    if (outCount > 0 && menuIndex >= static_cast<int8_t>(outCount)) {
+        menuIndex = static_cast<int8_t>(outCount - 1);
+    }
 }
 
-void startVoiceRecording(bool asSubprompt) {
+void startVoiceRecording(bool asSubprompt, bool continueChat, uint32_t chatId) {
     voiceSubpromptPending = asSubprompt;
+    continueChatPending = (!asSubprompt && continueChat && chatId != 0);
+    toggleOkWaitActive = false;
     previewAccepted = false;
     if (asSubprompt) {
         uint8_t p[2];
         proto::encodeSubpromptVoiceStart(activeSubjectId, p);
         transport.sendFrame(proto::PacketType::SUBPROMPT_VOICE_START, p, 2);
     }
-    if (audio.startRecording()) {
+    if (audio.startRecording(continueChatPending, continueChatPending ? chatId : 0)) {
         setScreenMode(UiScreenMode::RECORDING);
         oledDirty = true;
     }
@@ -413,9 +610,9 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
                     uiLayout = buttons.loadUiLayout();
                     oledDirty = true;
                     sendUiLayoutState();
-                    Serial.printf("[UI_LAYOUT] Saved clk=%u sig=%u bat=%u boss=%u mask=0x%02X\n",
-                                  uiLayout.idleClockStyle, uiLayout.signalStyle, uiLayout.batteryStyle,
-                                  uiLayout.bossMode, uiLayout.menuVisibleMask);
+                    Serial.printf("[UI_LAYOUT] Saved v%u clk=%u sig=%u bat=%u boss=%u mask=0x%03X\n",
+                                  uiLayout.version, uiLayout.idleClockStyle, uiLayout.signalStyle,
+                                  uiLayout.batteryStyle, uiLayout.bossMode, uiLayout.menuVisibleMask);
                 }
             }
             break;
@@ -441,6 +638,8 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
         case proto::PacketType::DISPLAY_TEXT:
             if (frame.len == 0 || !frame.payload) {
                 feed.clear(0);
+                activeChatId = 0;
+                activeChatTitle[0] = '\0';
                 setScreenMode(UiScreenMode::IDLE);
             } else {
                 char tmp[proto::MAX_PAYLOAD_SIZE + 1];
@@ -482,12 +681,21 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
         case proto::PacketType::STREAM_START:
             if (frame.len >= 4 && frame.payload) {
                 const uint32_t ansId = proto::readU32LE(frame.payload);
+                streamChatId = (frame.len >= 8) ? proto::readU32LE(&frame.payload[4]) : 0;
+                if (streamChatId != 0) {
+                    activeChatId = streamChatId;
+                } else {
+                    activeChatId = 0;
+                }
+                activeChatTitle[0] = '\0';
                 previewAccepted = true;
                 // ALWAYS unconditionally wipe previous answer/timeout/error notice and reset scroll
                 feed.clear(ansId);
                 feed.scrollToTop();
                 feed.setStreaming(true);
-                Serial.printf("[FEED] START id=%lu (hard clear)\n", static_cast<unsigned long>(ansId));
+                Serial.printf("[FEED] START id=%lu chat=%lu (hard clear)\n",
+                              static_cast<unsigned long>(ansId),
+                              static_cast<unsigned long>(streamChatId));
                 // Reset waitingStartMs freshly on every STREAM_START
                 enterWaiting("Думаю");
             }
@@ -522,10 +730,98 @@ void handleIncomingFrame(const proto::ParsedFrame& frame) {
             }
             break;
 
-        case proto::PacketType::STREAM_END:
+        case proto::PacketType::STREAM_END: {
+            uint32_t ansId = feed.getAnswerId();
+            uint8_t status = 0;
+            if (frame.len >= 5 && frame.payload) {
+                ansId = proto::readU32LE(&frame.payload[0]);
+                status = frame.payload[4];
+                if (frame.len > 5) {
+                    size_t tLen = frame.len - 5;
+                    if (tLen > StorageManager::MAX_TITLE_BYTES) tLen = StorageManager::MAX_TITLE_BYTES;
+                    while (tLen > 0 && tLen < (frame.len - 5) &&
+                           ((frame.payload[5 + tLen] & 0xC0) == 0x80)) {
+                        tLen--;
+                    }
+                    memcpy(activeChatTitle, &frame.payload[5], tLen);
+                    activeChatTitle[tLen] = '\0';
+                }
+            }
             feed.setStreaming(false);
             previewAccepted = false;
             oledDirty = true;
+
+            // status == 0 means OK in Android ProtocolCodec.encodeStreamEnd
+            if (status == 0 && feed.hasContent()) {
+                const uint32_t saveChatId = (streamChatId != 0) ? streamChatId : ansId;
+                if (saveChatId != 0) {
+                    storage.saveChat(saveChatId, activeChatTitle, feed, true);
+                }
+            }
+            break;
+        }
+
+        case proto::PacketType::HISTORY_INDEX_SYNC:
+            parseHistoryIndexSync(frame.payload, frame.len);
+            break;
+
+        case proto::PacketType::CHAT_PIN_SET: {
+            uint32_t chatId = 0;
+            bool pinned = false;
+            if (proto::decodeChatPinSet(frame.payload, frame.len, chatId, pinned)) {
+                storage.setChatPinned(chatId, pinned);
+                setRemoteHistoryPinned(chatId, pinned);
+                oledDirty = true;
+            }
+            break;
+        }
+
+        case proto::PacketType::CACHE_LIMIT_SET: {
+            uint16_t limitKb = proto::CACHE_LIMIT_DEFAULT_KB;
+            if (proto::decodeCacheLimitSet(frame.payload, frame.len, limitKb)) {
+                buttons.saveCacheLimitKb(limitKb);
+                storage.setCacheLimitKb(limitKb);
+                oledDirty = true;
+                Serial.printf("[FS] Cache limit updated to %u KB\n", static_cast<unsigned>(limitKb));
+            }
+            break;
+        }
+
+        case proto::PacketType::NOTE_UPSERT: {
+            if (frame.len >= 4 && frame.payload) {
+                const uint16_t noteId = proto::readU16LE(&frame.payload[0]);
+                const uint8_t chunkIdx = frame.payload[2];
+                const bool isLast = (frame.payload[3] != 0);
+                if (chunkIdx == 0) {
+                    if (frame.len >= 5) {
+                        const uint8_t tLen = frame.payload[4];
+                        if (5U + tLen <= frame.len) {
+                            const char* titlePtr = (tLen > 0)
+                                ? reinterpret_cast<const char*>(&frame.payload[5])
+                                : nullptr;
+                            const size_t dataOff = 5U + tLen;
+                            const uint8_t* dataPtr = (dataOff < frame.len) ? &frame.payload[dataOff] : nullptr;
+                            const size_t dataLen = frame.len - dataOff;
+                            storage.upsertNoteChunk(noteId, 0, isLast, titlePtr, tLen, dataPtr, dataLen);
+                            if (isLast) oledDirty = true;
+                        }
+                    }
+                } else {
+                    const uint8_t* dataPtr = (frame.len > 4) ? &frame.payload[4] : nullptr;
+                    const size_t dataLen = (frame.len > 4) ? (frame.len - 4) : 0;
+                    storage.upsertNoteChunk(noteId, chunkIdx, isLast, nullptr, 0, dataPtr, dataLen);
+                    if (isLast) oledDirty = true;
+                }
+            }
+            break;
+        }
+
+        case proto::PacketType::NOTE_DELETE:
+            if (frame.len >= 2 && frame.payload) {
+                const uint16_t noteId = proto::readU16LE(frame.payload);
+                storage.deleteNote(noteId);
+                oledDirty = true;
+            }
             break;
 
         default:
@@ -537,11 +833,18 @@ void handleMenuButton(const ButtonEvent& ev) {
     uint8_t count = 0;
     buildMenuItems(count);
 
-    // Long DOWN exits menu (or back to root)
+    // Long DOWN exits menu (or back to root with cursor restored to its parent item)
     if (ev.button == ButtonId::DOWN && ev.type == ButtonEventType::LONG_PRESS) {
         if (menuLevel != 0) {
+            const uint8_t prevLevel = menuLevel;
             menuLevel = 0;
-            menuIndex = 0;
+            if (prevLevel == 1) menuIndex = findVisibleMenuIndex(0);
+            else if (prevLevel == 2) menuIndex = findVisibleMenuIndex(1);
+            else if (prevLevel == 3) menuIndex = findVisibleMenuIndex(7);
+            else if (prevLevel == 4) menuIndex = findVisibleMenuIndex(8);
+            else if (prevLevel == 5) menuIndex = findVisibleMenuIndex(2);
+            else if (prevLevel == 6) menuIndex = findVisibleMenuIndex(4);
+            else menuIndex = 0;
         } else {
             screenMode = feed.hasContent() ? UiScreenMode::FEED : UiScreenMode::IDLE;
         }
@@ -562,7 +865,7 @@ void handleMenuButton(const ButtonEvent& ev) {
             buttons.saveDeviceConfig(deviceCfg);
             sendConfigState();
             menuLevel = 0;
-            menuIndex = 4;
+            menuIndex = findVisibleMenuIndex(7);
         }
         return;
     }
@@ -570,7 +873,7 @@ void handleMenuButton(const ButtonEvent& ev) {
     if (menuLevel == 4) {
         if (ev.button == ButtonId::OK && ev.type == ButtonEventType::SHORT_CLICK) {
             menuLevel = 0;
-            menuIndex = 5;
+            menuIndex = findVisibleMenuIndex(8);
         }
         return;
     }
@@ -582,24 +885,42 @@ void handleMenuButton(const ButtonEvent& ev) {
     } else if (ev.button == ButtonId::OK && ev.type == ButtonEventType::SHORT_CLICK) {
         if (menuLevel == 0 && menuIndex < visibleMenuCount) {
             switch (visibleMenuIds[menuIndex]) {
-                case 0:
+                case 0: // Предмет
                     if (subjectCount > 0) { menuLevel = 1; menuIndex = 0; }
                     break;
-                case 1:
+                case 1: // Подпромпт
                     if (findSubject(activeSubjectId)) { menuLevel = 2; menuIndex = 0; }
                     break;
-                case 2:
-                    startVoiceRecording(true);
+                case 2: // История
+                    menuLevel = 5;
+                    menuIndex = 0;
                     break;
-                case 3:
+                case 3: // Закрепить / Открепить activeChatId
+                    if (activeChatId != 0) {
+                        const bool nextPin = !isChatPinnedAnywhere(activeChatId);
+                        storage.setChatPinned(activeChatId, nextPin);
+                        setRemoteHistoryPinned(activeChatId, nextPin);
+                        uint8_t p[5];
+                        const size_t n = proto::encodeChatPinSet(activeChatId, nextPin, p);
+                        transport.sendFrame(proto::PacketType::CHAT_PIN_SET, p, static_cast<uint16_t>(n));
+                    }
+                    break;
+                case 4: // Заметки
+                    menuLevel = 6;
+                    menuIndex = 0;
+                    break;
+                case 5: // +Подпр. голосом
+                    startVoiceRecording(true, false, 0);
+                    break;
+                case 6: // Режим
                     deviceCfg.queryMode = (deviceCfg.queryMode + 1) % 3;
                     buttons.saveDeviceConfig(deviceCfg);
                     sendConfigState();
                     break;
-                case 4:
+                case 7: // Яркость
                     menuLevel = 3;
                     break;
-                case 5:
+                case 8: // Статус
                     menuLevel = 4;
                     break;
             }
@@ -609,7 +930,7 @@ void handleMenuButton(const ButtonEvent& ev) {
             refreshContextLabel();
             sendContextSelect();
             menuLevel = 0;
-            menuIndex = 0;
+            menuIndex = findVisibleMenuIndex(0);
         } else if (menuLevel == 2) {
             SubjectItem* s = findSubject(activeSubjectId);
             if (menuIndex == 0) {
@@ -620,7 +941,33 @@ void handleMenuButton(const ButtonEvent& ev) {
             refreshContextLabel();
             sendContextSelect();
             menuLevel = 0;
-            menuIndex = 1;
+            menuIndex = findVisibleMenuIndex(1);
+        } else if (menuLevel == 5 && mergedHistoryCount > 0 && menuIndex < mergedHistoryCount) {
+            const MergedHistoryItem& item = mergedHistory[menuIndex];
+            if (item.isLocal && storage.loadChat(item.chatId, feed, activeChatTitle, sizeof(activeChatTitle))) {
+                activeChatId = item.chatId;
+                feed.setStreaming(false);
+                setScreenMode(UiScreenMode::FEED);
+                oled.setPowerSave(false);
+                oledDirty = true;
+            } else {
+                activeChatId = item.chatId;
+                snprintf(activeChatTitle, sizeof(activeChatTitle), "%s", item.title);
+                uint8_t p[4];
+                const size_t n = proto::encodeHistoryLoadReq(item.chatId, p);
+                transport.sendFrame(proto::PacketType::HISTORY_LOAD_REQ, p, static_cast<uint16_t>(n));
+                enterWaiting("Загрузка");
+            }
+        } else if (menuLevel == 6 && noteListCount > 0 && menuIndex < noteListCount) {
+            const StorageManager::NoteMeta& nm = noteList[menuIndex];
+            if (storage.loadNoteToFeed(nm.noteId, feed)) {
+                activeChatId = 0;
+                activeChatTitle[0] = '\0';
+                feed.setStreaming(false);
+                setScreenMode(UiScreenMode::FEED);
+                oled.setPowerSave(false);
+                oledDirty = true;
+            }
         }
     }
 }
@@ -645,16 +992,45 @@ void handleButtonEvents() {
                 audio.stopRecording(true);
                 transport.sendFrame(proto::PacketType::AUDIO_CANCEL, nullptr, 0);
                 voiceSubpromptPending = false;
+                continueChatPending = false;
+                holdDoubleWaitActive = false;
                 screenMode = feed.hasContent() ? UiScreenMode::FEED : UiScreenMode::IDLE;
                 continue;
             }
             const bool holdMode = (deviceCfg.recordMode == static_cast<uint8_t>(proto::RecordMode::HOLD));
             if (ev.button == ButtonId::OK) {
-                if ((holdMode && ev.type == ButtonEventType::RELEASED) ||
-                    (!holdMode && ev.type == ButtonEventType::SHORT_CLICK)) {
+                if (holdMode && ev.type == ButtonEventType::RELEASED) {
+                    const uint32_t heldMs = (ev.timestampMs >= holdRecPressStartMs)
+                        ? (ev.timestampMs - holdRecPressStartMs)
+                        : audio.getRecordingDurationMs();
+                    if (!continueChatPending && !voiceSubpromptPending &&
+                        activeChatId != 0 && heldMs < HOLD_SHORT_TAP_MS) {
+                        // Short tap in Hold mode: cancel locally (no BLE TX) & open 320ms continuation window
+                        audio.stopRecording(true);
+                        holdDoubleWaitActive = true;
+                        holdShortReleaseMs = millis();
+                        screenMode = feed.hasContent() ? UiScreenMode::FEED : UiScreenMode::IDLE;
+                        Serial.printf("[UI] Hold short tap (%lums) -> waiting %lums for continue\n",
+                                      static_cast<unsigned long>(heldMs),
+                                      static_cast<unsigned long>(HOLD_DOUBLE_OK_MS));
+                        continue;
+                    }
                     const bool wasSubprompt = voiceSubpromptPending;
                     audio.stopRecording(false);
                     voiceSubpromptPending = false;
+                    continueChatPending = false;
+                    holdDoubleWaitActive = false;
+                    previewAccepted = false;
+                    if (wasSubprompt || deviceCfg.queryMode != static_cast<uint8_t>(proto::QueryMode::TURBO)) {
+                        enterWaiting("Распознаю");
+                    } else {
+                        enterWaiting("Думаю");
+                    }
+                } else if (!holdMode && ev.type == ButtonEventType::SHORT_CLICK) {
+                    const bool wasSubprompt = voiceSubpromptPending;
+                    audio.stopRecording(false);
+                    voiceSubpromptPending = false;
+                    continueChatPending = false;
                     previewAccepted = false;
                     if (wasSubprompt || deviceCfg.queryMode != static_cast<uint8_t>(proto::QueryMode::TURBO)) {
                         enterWaiting("Распознаю");
@@ -700,8 +1076,12 @@ void handleButtonEvents() {
         }
 
         // IDLE / FEED modes:
+        const bool holdMode = (deviceCfg.recordMode == static_cast<uint8_t>(proto::RecordMode::HOLD));
+
         // Long UP -> Boss key (black screen OR clock disguise per uiLayout.bossMode)
         if (ev.button == ButtonId::UP && ev.type == ButtonEventType::LONG_PRESS) {
+            toggleOkWaitActive = false;
+            holdDoubleWaitActive = false;
             modeBeforeBoss = screenMode;
             screenMode = UiScreenMode::BOSS_BLANK;
             oled.setPowerSave(uiLayout.bossMode == 0);
@@ -709,8 +1089,19 @@ void handleButtonEvents() {
             continue;
         }
 
-        // Long OK -> Compact Menu
-        if (ev.button == ButtonId::OK && ev.type == ButtonEventType::LONG_PRESS) {
+        // Long DOWN -> ALWAYS open Compact Menu (both Hold & Toggle, symmetric with long DOWN exit)
+        if (ev.button == ButtonId::DOWN && ev.type == ButtonEventType::LONG_PRESS) {
+            toggleOkWaitActive = false;
+            holdDoubleWaitActive = false;
+            menuLevel = 0;
+            menuIndex = 0;
+            screenMode = UiScreenMode::MENU;
+            continue;
+        }
+
+        // In Toggle mode, Long OK also continues to open Compact Menu
+        if (!holdMode && ev.button == ButtonId::OK && ev.type == ButtonEventType::LONG_PRESS) {
+            toggleOkWaitActive = false;
             menuLevel = 0;
             menuIndex = 0;
             screenMode = UiScreenMode::MENU;
@@ -732,13 +1123,32 @@ void handleButtonEvents() {
             }
         }
 
-        // OK starts recording based on mode
-        const bool holdMode = (deviceCfg.recordMode == static_cast<uint8_t>(proto::RecordMode::HOLD));
+        // OK starts recording (with double-OK dialog continuation when activeChatId != 0)
         if (ev.button == ButtonId::OK) {
             if (holdMode && ev.type == ButtonEventType::PRESSED) {
-                startVoiceRecording(false);
+                const uint32_t pressNow = millis();
+                holdRecPressStartMs = ev.timestampMs;
+                if (holdDoubleWaitActive && activeChatId != 0 &&
+                    (pressNow - holdShortReleaseMs) <= HOLD_DOUBLE_OK_MS) {
+                    holdDoubleWaitActive = false;
+                    startVoiceRecording(false, true, activeChatId);
+                } else {
+                    holdDoubleWaitActive = false;
+                    startVoiceRecording(false, false, 0);
+                }
             } else if (!holdMode && ev.type == ButtonEventType::SHORT_CLICK) {
-                startVoiceRecording(false);
+                if (activeChatId == 0) {
+                    startVoiceRecording(false, false, 0);
+                } else {
+                    const uint32_t clickNow = millis();
+                    if (toggleOkWaitActive && (clickNow - toggleOkFirstClickMs) <= TOGGLE_DOUBLE_OK_MS) {
+                        toggleOkWaitActive = false;
+                        startVoiceRecording(false, true, activeChatId);
+                    } else {
+                        toggleOkWaitActive = true;
+                        toggleOkFirstClickMs = clickNow;
+                    }
+                }
             }
         }
     }
@@ -756,6 +1166,8 @@ void setup() {
 
     const bool feedOk = feed.begin();
     feed.setWordWrapMode(deviceCfg.wordWrapMode);
+    const uint16_t cacheLimitKb = buttons.loadCacheLimitKb();
+    const bool fsOk = storage.begin(cacheLimitKb);
     const bool i2cOk = oled.begin(deviceCfg.oledContrast);
     audio.setMicSensitivity(static_cast<proto::MicSensitivity>(deviceCfg.micSensitivity));
     audio.setAudioCodec(deviceCfg.audioCodec);
@@ -765,13 +1177,16 @@ void setup() {
     transport.onFrameReceived(handleIncomingFrame);
     const bool bleOk = transport.begin();
 
-    Serial.println("=== Voice AI Cheat: Stage 3.1 Firmware ===");
-    Serial.printf("I2C:%s I2S:%s BLE:%s FEED:%s(%s) PSRAM_FREE:%luKB\n",
+    Serial.println("=== Voice AI Cheat: Stage 3.2a Firmware ===");
+    Serial.printf("I2C:%s I2S:%s BLE:%s FEED:%s(%s) FS:%s(%lu/%uKB) PSRAM_FREE:%luKB\n",
                   i2cOk ? "OK" : "ER",
                   i2sOk ? "OK" : "ER",
                   bleOk ? "OK" : "ER",
                   feedOk ? "OK" : "ER",
                   feed.isUsingPsram() ? "PSRAM" : "SRAM",
+                  fsOk ? "OK" : "ER",
+                  static_cast<unsigned long>(storage.getChatsUsedKb()),
+                  static_cast<unsigned>(storage.getCacheLimitKb()),
                   static_cast<unsigned long>(ESP.getFreePsram() / 1024));
 }
 
@@ -783,6 +1198,18 @@ void loop() {
 
     transport.poll();
     audio.poll();
+
+    // Deferred single-click OK in Toggle mode (waits 260ms for possible 2nd click to continue chat)
+    if (toggleOkWaitActive && (millis() - toggleOkFirstClickMs) >= TOGGLE_DOUBLE_OK_MS) {
+        toggleOkWaitActive = false;
+        if ((screenMode == UiScreenMode::IDLE || screenMode == UiScreenMode::FEED) && !audio.isRecording()) {
+            startVoiceRecording(false, false, 0);
+        }
+    }
+    // Expire Hold double-tap continuation window after 320ms
+    if (holdDoubleWaitActive && (millis() - holdShortReleaseMs) > HOLD_DOUBLE_OK_MS) {
+        holdDoubleWaitActive = false;
+    }
 
     // Sync initial state on subscribe
     const bool subNow = transport.isSubscribed();
@@ -868,10 +1295,15 @@ void loop() {
         snap.queryMode = static_cast<proto::QueryMode>(deviceCfg.queryMode);
         snap.contrast = deviceCfg.oledContrast;
         snap.voiceSubprompt = voiceSubpromptPending;
+        snap.continueChat = continueChatPending;
         snap.uiLayout = uiLayout;
         getLocalTime(snap.hour, snap.minute, snap.timeSynced);
         snap.batMv = currentBatMv;
         snap.batPct = currentBatPct;
+        snap.fsUsedKb = storage.getChatsUsedKb();
+        snap.fsLimitKb = storage.getCacheLimitKb();
+        snap.subjectLabel = subjectLabel;
+        snap.subpromptLabel = subpromptLabel;
         snap.contextLabel = contextLabel;
         snap.waitingLabel = waitingLabel;
         const uint32_t elNow = millis();
@@ -895,6 +1327,7 @@ void loop() {
         snap.menuLevel = menuLevel;
         snap.menuIndex = menuIndex;
         snap.menuCheckedIndex = menuCheckedIdx;
+        snap.menuRowFlags = menuRowFlags;
         snap.menuItems = menuPtrs;
         snap.menuItemCount = mCount;
         oled.render(snap, feed);
@@ -902,15 +1335,34 @@ void loop() {
 
     if (now - lastSerialMs >= SERIAL_MS) {
         lastSerialMs = now;
-        Serial.printf("BLE:%d MTU:%u RSSI:%d MODE:%u REC:%d CHK:%lu DRP:%lu RMS:%.1f PSRAM:%luKB\n",
-                      transport.isConnected() ? 1 : 0,
-                      transport.getMtu(),
-                      transport.getRssi(),
-                      static_cast<unsigned>(screenMode),
-                      audio.isRecording() ? 1 : 0,
-                      static_cast<unsigned long>(audio.getChunksSent()),
-                      static_cast<unsigned long>(audio.getDroppedChunks()),
-                      audio.getMicRms(),
-                      static_cast<unsigned long>(ESP.getFreePsram() / 1024));
+        if (currentBatPct == 255 || currentBatMv == 0) {
+            Serial.printf("BLE:%d MTU:%u RSSI:%d MODE:%u REC:%d CHK:%lu DRP:%lu RMS:%.1f BAT:USB FS:%lu/%uKB PSRAM:%luKB\n",
+                          transport.isConnected() ? 1 : 0,
+                          transport.getMtu(),
+                          transport.getRssi(),
+                          static_cast<unsigned>(screenMode),
+                          audio.isRecording() ? 1 : 0,
+                          static_cast<unsigned long>(audio.getChunksSent()),
+                          static_cast<unsigned long>(audio.getDroppedChunks()),
+                          audio.getMicRms(),
+                          static_cast<unsigned long>(storage.getChatsUsedKb()),
+                          static_cast<unsigned>(storage.getCacheLimitKb()),
+                          static_cast<unsigned long>(ESP.getFreePsram() / 1024));
+        } else {
+            Serial.printf("BLE:%d MTU:%u RSSI:%d MODE:%u REC:%d CHK:%lu DRP:%lu RMS:%.1f BAT:%umV(%u%%) FS:%lu/%uKB PSRAM:%luKB\n",
+                          transport.isConnected() ? 1 : 0,
+                          transport.getMtu(),
+                          transport.getRssi(),
+                          static_cast<unsigned>(screenMode),
+                          audio.isRecording() ? 1 : 0,
+                          static_cast<unsigned long>(audio.getChunksSent()),
+                          static_cast<unsigned long>(audio.getDroppedChunks()),
+                          audio.getMicRms(),
+                          static_cast<unsigned>(currentBatMv),
+                          static_cast<unsigned>(currentBatPct),
+                          static_cast<unsigned long>(storage.getChatsUsedKb()),
+                          static_cast<unsigned>(storage.getCacheLimitKb()),
+                          static_cast<unsigned long>(ESP.getFreePsram() / 1024));
+        }
     }
 }

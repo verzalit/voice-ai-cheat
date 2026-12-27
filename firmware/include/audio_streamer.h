@@ -16,11 +16,13 @@ public:
     bool begin();
 
     // Start/stop streaming audio blocks over ITransport
-    bool startRecording();
+    bool startRecording(bool continueChat = false, uint32_t chatId = 0);
     void stopRecording(bool cancelled = false);
     bool isRecording() const { return recording_; }
     bool isFlushing() const { return flushing_; }
     uint32_t getSessionId() const { return sessionId_; }
+    bool isContinueChat() const { return activeContinueChat_; }
+    uint32_t getActiveChatId() const { return activeChatId_; }
 
     // Drain PSRAM ring buffer and transmit over ITransport (call from main loop)
     void poll();
@@ -102,6 +104,8 @@ private:
     uint32_t lastTxOkMs_ = 0;
 
     uint32_t sessionId_ = 0;
+    bool activeContinueChat_ = false;
+    uint32_t activeChatId_ = 0;
     volatile uint8_t configuredCodec_ = proto::AUDIO_CODEC_RAW_PCM_16;
     uint8_t activeCodec_ = proto::AUDIO_CODEC_RAW_PCM_16;
     volatile uint8_t configuredTxMode_ = proto::AUDIO_TX_AFTER_STOP;

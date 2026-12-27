@@ -25,16 +25,21 @@ struct UiSnapshot {
     proto::QueryMode queryMode = proto::QueryMode::TURBO;
     uint8_t contrast = 180;
     bool voiceSubprompt = false;
+    bool continueChat = false;
 
-    // Stage 3.1: Customizable OLED layout, clock, and battery
+    // Stage 3.1 / 3.2: Customizable OLED layout, clock, battery, LittleFS
     proto::UiLayoutConfig uiLayout;
     bool timeSynced = false;
     uint8_t hour = 0;
     uint8_t minute = 0;
     uint16_t batMv = 0;    // 0 = USB powered / divider absent
     uint8_t batPct = 255;  // 0..100, or 255 = USB
+    uint32_t fsUsedKb = 0;
+    uint16_t fsLimitKb = 512;
 
-    const char* contextLabel = nullptr; // e.g. "Математика · Шаги"
+    const char* subjectLabel = nullptr;   // e.g. "Математика"
+    const char* subpromptLabel = nullptr; // e.g. "Шаги"
+    const char* contextLabel = nullptr;   // e.g. "Математика · Шаги" (for RECORDING)
     const char* waitingLabel = nullptr; // e.g. "Распознаю" / "Думаю"
     uint32_t waitingElapsedMs = 0;
     const char* previewText = nullptr;
@@ -55,9 +60,10 @@ struct UiSnapshot {
     uint32_t filteredBounces = 0;
 
     // Compact menu state
-    uint8_t menuLevel = 0;       // 0=root, 1=subjects, 2=subprompts, 3=brightness, 4=status
+    uint8_t menuLevel = 0;       // 0=root, 1=subjects, 2=subprompts, 3=brightness, 4=status, 5=history, 6=notes
     int8_t menuIndex = 0;
     int8_t menuCheckedIndex = -1; // Draws SPRITE_CHECK on active subject/subprompt row
+    const uint8_t* menuRowFlags = nullptr; // Per-row flags (bit0 = pinned -> draws SPRITE_PIN)
     const char* const* menuItems = nullptr;
     uint8_t menuItemCount = 0;
 };

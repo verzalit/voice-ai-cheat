@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Unified binary protocol v0.9 (shared/protocol.md)
+// Unified binary protocol v0.10 (shared/protocol.md)
 // Frame layout (Little-Endian):
 //   [MAGIC: 2B = 0xAA 0x55][TYPE: 1B][SEQ: 2B LE][LEN: 2B LE][PAYLOAD: LEN B][CRC16-CCITT: 2B LE]
 
@@ -14,7 +14,7 @@ constexpr uint8_t MAGIC_1 = 0x55;
 constexpr size_t HEADER_SIZE = 7;
 constexpr size_t CRC_SIZE = 2;
 constexpr size_t OVERHEAD_SIZE = HEADER_SIZE + CRC_SIZE;
-constexpr size_t MAX_PAYLOAD_SIZE = 1500; // Fits RLE 1-bit XBM formulas & plots
+constexpr size_t MAX_PAYLOAD_SIZE = 1500; // Fits RLE 1-bit XBM formulas, plots & history index
 constexpr size_t MAX_FRAME_SIZE = OVERHEAD_SIZE + MAX_PAYLOAD_SIZE;
 
 // Audio defaults
@@ -28,6 +28,18 @@ constexpr size_t AUDIO_ADPCM_HEADER_SIZE = 4;
 constexpr size_t AUDIO_ADPCM_DATA_BYTES = (AUDIO_BLOCK_SAMPLES - 1) / 2;
 constexpr size_t AUDIO_CHUNK_PAYLOAD_SIZE = AUDIO_ADPCM_HEADER_SIZE + AUDIO_ADPCM_DATA_BYTES;
 constexpr size_t AUDIO_MAX_CHUNK_BYTES = AUDIO_PCM_CHUNK_BYTES; // 480B >= 244B
+
+// AUDIO_START flags (v0.10)
+constexpr uint8_t AUDIO_FLAG_CONTINUE_CHAT = 0x01;
+
+// UiLayoutConfig v2 menu items (0..8)
+constexpr uint8_t UI_MENU_ITEM_COUNT = 9;
+constexpr uint16_t UI_MENU_DEFAULT_MASK = 0x01FF;
+
+// LittleFS cache limit bounds (KB)
+constexpr uint16_t CACHE_LIMIT_MIN_KB = 64;
+constexpr uint16_t CACHE_LIMIT_MAX_KB = 2048;
+constexpr uint16_t CACHE_LIMIT_DEFAULT_KB = 512;
 
 constexpr uint16_t ID_NONE = 0xFFFF;
 
@@ -54,6 +66,12 @@ enum class PacketType : uint8_t {
     STREAM_BITMAP_RLE     = 0x25,
     STREAM_END            = 0x26,
     TELEMETRY             = 0x30,
+    HISTORY_INDEX_SYNC    = 0x40,
+    HISTORY_LOAD_REQ      = 0x41,
+    CHAT_PIN_SET          = 0x42,
+    CACHE_LIMIT_SET       = 0x43,
+    NOTE_UPSERT           = 0x44,
+    NOTE_DELETE           = 0x45,
 };
 
 enum class RecordMode : uint8_t {
@@ -100,18 +118,19 @@ struct DeviceConfig {
     uint8_t wordWrapMode = WORD_WRAP_BY_WORD;    // 0 = BY_WORD, 1 = COMPACT_BREAK
 };
 
-// Stage 3.1: 16-byte customizable OLED UI layout
+// Stage 3.2 (v0.10): 20-byte customizable OLED UI layout (v2, backward compatible with 16-byte v1)
+// Menu IDs: 0=Subject, 1=Subprompt, 2=History, 3=Pin, 4=Notes, 5=+VoiceSubprompt, 6=Mode, 7=Brightness, 8=Status
 struct UiLayoutConfig {
-    uint8_t version = 1;
+    uint8_t version = 2;
     uint8_t idleClockStyle = 1;    // 0=HIDDEN, 1=LARGE_CENTER, 2=COMPACT_TOP
     uint8_t signalStyle = 1;       // 0=HIDDEN, 1=ICON_BARS, 2=ICON_PLUS_DBM
     uint8_t batteryStyle = 1;      // 0=HIDDEN, 1=ICON_ONLY, 2=ICON_PLUS_PCT, 3=ICON_PLUS_VOLTS
     uint8_t showContextOnIdle = 1; // 0=OFF, 1=ON
     uint8_t waitingMiniClock = 1;  // 0=OFF, 1=ON
     uint8_t bossMode = 0;          // 0=BLACK_SCREEN, 1=CLOCK_DISGUISE
-    uint8_t menuVisibleMask = 0x3F;// bits 0..5 for root menu items
-    uint8_t menuOrder[6] = {0, 1, 2, 3, 4, 5};
-    uint8_t flags = 0;             // bit0 = show tiny IDLE bottom hint
+    uint16_t menuVisibleMask = UI_MENU_DEFAULT_MASK; // bits 0..8
+    uint8_t menuOrder[UI_MENU_ITEM_COUNT] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+    uint8_t flags = 0;             // bit0 = show tiny IDLE bottom hint (only when subprompt empty)
     uint8_t reserved = 0;
 };
 
@@ -155,7 +174,7 @@ size_t buildFrame(PacketType type, uint16_t seq, const uint8_t* payload, uint16_
                   uint8_t* outBuf, size_t outCap);
 
 size_t encodeAudioStart(uint32_t sampleRate, uint8_t codec, uint16_t blockSamples,
-                        uint32_t sessionId, uint8_t out[11]);
+                        uint32_t sessionId, uint8_t flags, uint32_t chatId, uint8_t out[16]);
 size_t encodeAudioStop(uint32_t totalChunks, uint32_t totalBytes, uint32_t durationMs,
                        uint32_t droppedChunks, bool cancelled, uint32_t sessionId, uint8_t out[21]);
 size_t encodeConfigState(const DeviceConfig& cfg, uint8_t out[14]);
@@ -166,8 +185,14 @@ size_t encodeTelemetry(uint32_t uptimeS, uint32_t psramFreeKb, int8_t rssiDbm,
                        DeviceState state, uint16_t batMv, uint8_t batPct, uint8_t out[13]);
 bool decodeTimeSync(const uint8_t* payload, size_t len, uint32_t& outUtcSec, int16_t& outTzOffsetMin);
 void sanitizeUiLayout(UiLayoutConfig& cfg);
-size_t encodeUiLayoutState(const UiLayoutConfig& cfg, uint8_t out[16]);
+size_t encodeUiLayoutState(const UiLayoutConfig& cfg, uint8_t out[20]);
 bool decodeUiLayoutSet(const uint8_t* payload, size_t len, UiLayoutConfig& outCfg);
+
+// Stage 3.2 (v0.10): History, pin & cache limit codecs
+size_t encodeHistoryLoadReq(uint32_t chatId, uint8_t out[4]);
+size_t encodeChatPinSet(uint32_t chatId, bool pinned, uint8_t out[5]);
+bool decodeChatPinSet(const uint8_t* payload, size_t len, uint32_t& outChatId, bool& outPinned);
+bool decodeCacheLimitSet(const uint8_t* payload, size_t len, uint16_t& outLimitKb);
 
 class FrameParser {
 public:

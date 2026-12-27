@@ -15,6 +15,7 @@ constexpr const char* kKeyTxMode    = "audio_tx_mode";
 constexpr const char* kKeyScrollLn  = "scroll_ln";
 constexpr const char* kKeyWordWrap  = "word_wrap";
 constexpr const char* kKeyUiLayout  = "ui_layout";
+constexpr const char* kKeyCacheKb   = "cache_kb";
 
 uint16_t clampU16(uint16_t val, uint16_t lo, uint16_t hi) {
     if (val < lo) return lo;
@@ -171,9 +172,17 @@ proto::UiLayoutConfig ButtonManager::loadUiLayout() {
     proto::UiLayoutConfig cfg;
     Preferences prefs;
     if (prefs.begin(kNvsNamespace, true)) {
-        uint8_t raw[16];
-        if (prefs.getBytesLength(kKeyUiLayout) == 16 && prefs.getBytes(kKeyUiLayout, raw, 16) == 16) {
-            proto::decodeUiLayoutSet(raw, 16, cfg);
+        const size_t n = prefs.getBytesLength(kKeyUiLayout);
+        if (n == 20) {
+            uint8_t raw[20];
+            if (prefs.getBytes(kKeyUiLayout, raw, 20) == 20) {
+                proto::decodeUiLayoutSet(raw, 20, cfg);
+            }
+        } else if (n == 16) {
+            uint8_t raw[16];
+            if (prefs.getBytes(kKeyUiLayout, raw, 16) == 16) {
+                proto::decodeUiLayoutSet(raw, 16, cfg);
+            }
         }
         prefs.end();
     }
@@ -182,13 +191,34 @@ proto::UiLayoutConfig ButtonManager::loadUiLayout() {
 }
 
 bool ButtonManager::saveUiLayout(const proto::UiLayoutConfig& cfg) {
-    uint8_t raw[16];
+    uint8_t raw[20];
     proto::encodeUiLayoutState(cfg, raw);
     Preferences prefs;
     if (!prefs.begin(kNvsNamespace, false)) {
         return false;
     }
-    const bool ok = (prefs.putBytes(kKeyUiLayout, raw, 16) == 16);
+    const bool ok = (prefs.putBytes(kKeyUiLayout, raw, 20) == 20);
+    prefs.end();
+    return ok;
+}
+
+uint16_t ButtonManager::loadCacheLimitKb() {
+    uint16_t limitKb = proto::CACHE_LIMIT_DEFAULT_KB;
+    Preferences prefs;
+    if (prefs.begin(kNvsNamespace, true)) {
+        limitKb = prefs.getUShort(kKeyCacheKb, proto::CACHE_LIMIT_DEFAULT_KB);
+        prefs.end();
+    }
+    return clampU16(limitKb, proto::CACHE_LIMIT_MIN_KB, proto::CACHE_LIMIT_MAX_KB);
+}
+
+bool ButtonManager::saveCacheLimitKb(uint16_t limitKb) {
+    const uint16_t clean = clampU16(limitKb, proto::CACHE_LIMIT_MIN_KB, proto::CACHE_LIMIT_MAX_KB);
+    Preferences prefs;
+    if (!prefs.begin(kNvsNamespace, false)) {
+        return false;
+    }
+    const bool ok = (prefs.putUShort(kKeyCacheKb, clean) == sizeof(uint16_t));
     prefs.end();
     return ok;
 }

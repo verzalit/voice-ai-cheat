@@ -42,12 +42,14 @@ size_t buildFrame(PacketType type, uint16_t seq, const uint8_t* payload, uint16_
 }
 
 size_t encodeAudioStart(uint32_t sampleRate, uint8_t codec, uint16_t blockSamples,
-                        uint32_t sessionId, uint8_t out[11]) {
+                        uint32_t sessionId, uint8_t flags, uint32_t chatId, uint8_t out[16]) {
     writeU32LE(&out[0], sampleRate);
     out[4] = codec;
     writeU16LE(&out[5], blockSamples);
     writeU32LE(&out[7], sessionId);
-    return 11;
+    out[11] = flags;
+    writeU32LE(&out[12], chatId);
+    return 16;
 }
 
 size_t encodeAudioStop(uint32_t totalChunks, uint32_t totalBytes, uint32_t durationMs,
@@ -148,35 +150,35 @@ bool decodeTimeSync(const uint8_t* payload, size_t len, uint32_t& outUtcSec, int
 }
 
 void sanitizeUiLayout(UiLayoutConfig& cfg) {
-    cfg.version = 1;
+    cfg.version = 2;
     if (cfg.idleClockStyle > 2) cfg.idleClockStyle = 1;
     if (cfg.signalStyle > 2) cfg.signalStyle = 1;
     if (cfg.batteryStyle > 3) cfg.batteryStyle = 1;
     cfg.showContextOnIdle = cfg.showContextOnIdle ? 1 : 0;
     cfg.waitingMiniClock = cfg.waitingMiniClock ? 1 : 0;
     cfg.bossMode = cfg.bossMode ? 1 : 0;
-    cfg.menuVisibleMask &= 0x3F;
-    if (cfg.menuVisibleMask == 0) cfg.menuVisibleMask = 0x3F;
+    cfg.menuVisibleMask &= UI_MENU_DEFAULT_MASK;
+    if (cfg.menuVisibleMask == 0) cfg.menuVisibleMask = UI_MENU_DEFAULT_MASK;
 
-    // Ensure menuOrder is a strict permutation of 0..5
-    bool seen[6] = {false, false, false, false, false, false};
-    uint8_t cleanOrder[6] = {};
+    // Ensure menuOrder is a strict permutation of 0..8
+    bool seen[UI_MENU_ITEM_COUNT] = {};
+    uint8_t cleanOrder[UI_MENU_ITEM_COUNT] = {};
     uint8_t pos = 0;
-    for (uint8_t i = 0; i < 6; ++i) {
+    for (uint8_t i = 0; i < UI_MENU_ITEM_COUNT; ++i) {
         const uint8_t id = cfg.menuOrder[i];
-        if (id < 6 && !seen[id]) {
+        if (id < UI_MENU_ITEM_COUNT && !seen[id]) {
             seen[id] = true;
             cleanOrder[pos++] = id;
         }
     }
-    for (uint8_t id = 0; id < 6 && pos < 6; ++id) {
+    for (uint8_t id = 0; id < UI_MENU_ITEM_COUNT && pos < UI_MENU_ITEM_COUNT; ++id) {
         if (!seen[id]) cleanOrder[pos++] = id;
     }
-    memcpy(cfg.menuOrder, cleanOrder, 6);
+    memcpy(cfg.menuOrder, cleanOrder, UI_MENU_ITEM_COUNT);
     cfg.reserved = 0;
 }
 
-size_t encodeUiLayoutState(const UiLayoutConfig& cfg, uint8_t out[16]) {
+size_t encodeUiLayoutState(const UiLayoutConfig& cfg, uint8_t out[20]) {
     UiLayoutConfig clean = cfg;
     sanitizeUiLayout(clean);
     out[0] = clean.version;
@@ -186,11 +188,11 @@ size_t encodeUiLayoutState(const UiLayoutConfig& cfg, uint8_t out[16]) {
     out[4] = clean.showContextOnIdle;
     out[5] = clean.waitingMiniClock;
     out[6] = clean.bossMode;
-    out[7] = clean.menuVisibleMask;
-    memcpy(&out[8], clean.menuOrder, 6);
-    out[14] = clean.flags;
-    out[15] = 0;
-    return 16;
+    writeU16LE(&out[7], clean.menuVisibleMask);
+    memcpy(&out[9], clean.menuOrder, UI_MENU_ITEM_COUNT);
+    out[18] = clean.flags;
+    out[19] = 0;
+    return 20;
 }
 
 bool decodeUiLayoutSet(const uint8_t* payload, size_t len, UiLayoutConfig& outCfg) {
@@ -202,11 +204,82 @@ bool decodeUiLayoutSet(const uint8_t* payload, size_t len, UiLayoutConfig& outCf
     outCfg.showContextOnIdle = payload[4];
     outCfg.waitingMiniClock = payload[5];
     outCfg.bossMode = payload[6];
-    outCfg.menuVisibleMask = payload[7];
-    memcpy(outCfg.menuOrder, &payload[8], 6);
-    outCfg.flags = payload[14];
-    outCfg.reserved = 0;
+
+    if (len >= 20) {
+        outCfg.menuVisibleMask = readU16LE(&payload[7]);
+        memcpy(outCfg.menuOrder, &payload[9], UI_MENU_ITEM_COUNT);
+        outCfg.flags = payload[18];
+        outCfg.reserved = 0;
+    } else {
+        // Backward compatibility with v1 16-byte payload:
+        // v1 IDs {0=Subject, 1=Subprompt, 2=+Voice, 3=Mode, 4=Bright, 5=Status}
+        // -> v2 IDs {0, 1, 5, 6, 7, 8}; new items {2=History, 3=Pin, 4=Notes} enabled by default.
+        static constexpr uint8_t kV1ToV2[6] = {0, 1, 5, 6, 7, 8};
+        const uint8_t oldMask = payload[7] & 0x3F;
+        uint16_t newMask = (1U << 2) | (1U << 3) | (1U << 4);
+        for (uint8_t oldId = 0; oldId < 6; ++oldId) {
+            if (oldMask & (1U << oldId)) {
+                newMask |= static_cast<uint16_t>(1U << kV1ToV2[oldId]);
+            }
+        }
+        outCfg.menuVisibleMask = newMask;
+
+        uint8_t pos = 0;
+        bool insertedNew = false;
+        for (uint8_t i = 0; i < 6 && pos < UI_MENU_ITEM_COUNT; ++i) {
+            const uint8_t oldId = payload[8 + i];
+            if (oldId >= 6) continue;
+            const uint8_t v2Id = kV1ToV2[oldId];
+            outCfg.menuOrder[pos++] = v2Id;
+            if (v2Id == 1 && !insertedNew && (pos + 3 <= UI_MENU_ITEM_COUNT)) {
+                outCfg.menuOrder[pos++] = 2;
+                outCfg.menuOrder[pos++] = 3;
+                outCfg.menuOrder[pos++] = 4;
+                insertedNew = true;
+            }
+        }
+        if (!insertedNew) {
+            const uint8_t extras[3] = {2, 3, 4};
+            for (uint8_t e = 0; e < 3 && pos < UI_MENU_ITEM_COUNT; ++e) {
+                outCfg.menuOrder[pos++] = extras[e];
+            }
+        }
+        while (pos < UI_MENU_ITEM_COUNT) {
+            outCfg.menuOrder[pos] = pos;
+            pos++;
+        }
+        outCfg.flags = payload[14];
+        outCfg.reserved = 0;
+    }
+
     sanitizeUiLayout(outCfg);
+    return true;
+}
+
+size_t encodeHistoryLoadReq(uint32_t chatId, uint8_t out[4]) {
+    writeU32LE(out, chatId);
+    return 4;
+}
+
+size_t encodeChatPinSet(uint32_t chatId, bool pinned, uint8_t out[5]) {
+    writeU32LE(&out[0], chatId);
+    out[4] = pinned ? 1 : 0;
+    return 5;
+}
+
+bool decodeChatPinSet(const uint8_t* payload, size_t len, uint32_t& outChatId, bool& outPinned) {
+    if (payload == nullptr || len < 5) return false;
+    outChatId = readU32LE(&payload[0]);
+    outPinned = (payload[4] != 0);
+    return true;
+}
+
+bool decodeCacheLimitSet(const uint8_t* payload, size_t len, uint16_t& outLimitKb) {
+    if (payload == nullptr || len < 2) return false;
+    uint16_t v = readU16LE(payload);
+    if (v < CACHE_LIMIT_MIN_KB) v = CACHE_LIMIT_MIN_KB;
+    if (v > CACHE_LIMIT_MAX_KB) v = CACHE_LIMIT_MAX_KB;
+    outLimitKb = v;
     return true;
 }
 

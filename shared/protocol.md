@@ -1,4 +1,4 @@
-# Voice AI Cheat — Binary Protocol Specification (v0.9)
+# Voice AI Cheat — Binary Protocol Specification (v0.10)
 
 Единый транспортно-независимый бинарный протокол поверх абстракции `ITransport` (**BLE 5.0 GATT** / будущий **Wi-Fi TCP/WebSocket**).
 
@@ -17,7 +17,7 @@
 | `PAYLOAD` | `LEN` | Полезная нагрузка |
 | `CRC16` | 2 | `CRC16-CCITT` (`poly = 0x1021`, `init = 0xFFFF`) LE по байтам `TYPE .. PAYLOAD` |
 
-- Overhead: **9 байт**. Максимальный `PAYLOAD` (Stage 2.2): **1500 байт** (длинные фреймы автоматически фрагментируются по `MTU - 3`).
+- Overhead: **9 байт**. Максимальный `PAYLOAD` (Stage 2.2+): **1500 байт** (длинные фреймы автоматически фрагментируются по `MTU - 3`).
 
 ---
 
@@ -35,7 +35,7 @@
 
 | Код | Название | Направление | Описание |
 | :---: | :--- | :---: | :--- |
-| `0x01` | `AUDIO_START` | ESP32 → Phone | Начало аудиопотока (`sample_rate: u32`, `codec: u8`, `block_samples: u16`[, `session_id: u32`]) |
+| `0x01` | `AUDIO_START` | ESP32 → Phone | Начало аудиопотока (16 Б, совместимо с 7/11 Б) |
 | `0x02` | `AUDIO_CHUNK` | ESP32 → Phone | Блок аудио (`codec=0`: RAW_PCM_16 LE 480Б; `codec=1`: самосинхронизирующийся IMA-ADPCM 244Б) |
 | `0x03` | `AUDIO_STOP` | ESP32 → Phone | Завершение потока (`total_chunks`, `total_bytes`, `duration_ms`, `dropped_chunks`, `cancelled`[, `session_id: u32`]) |
 | `0x04` | `AUDIO_CANCEL` | ESP32 → Phone | Отмена записи или ожидания |
@@ -46,44 +46,104 @@
 | `0x14` | `CONTEXT_SELECT` | ESP32 ↔ Phone | Смена активного `subject_id` / `subprompt_id` |
 | `0x15` | `SUBPROMPT_VOICE_START` | ESP32 → Phone | Следующая запись создаёт новый подпромпт в активном предмете |
 | `0x16` | `TIME_SYNC` | Phone → ESP32 | Синхронизация времени (6 Б: `utc_sec: u32 LE`, `tz_offset_min: i16 LE`) |
-| `0x17` | `UI_LAYOUT_SET` | Phone → ESP32 | Записать конфиг OLED-интерфейса `UiLayoutConfig` в NVS (16 Б) |
+| `0x17` | `UI_LAYOUT_SET` | Phone → ESP32 | Записать конфиг OLED-интерфейса `UiLayoutConfig` v2 в NVS (20 Б, совместимо с v1 16 Б) |
 | `0x18` | `UI_LAYOUT_GET` | Phone → ESP32 | Запросить текущий `UiLayoutConfig` (0 Б) |
-| `0x19` | `UI_LAYOUT_STATE` | ESP32 → Phone | Текущий `UiLayoutConfig` (16 Б) |
+| `0x19` | `UI_LAYOUT_STATE` | ESP32 → Phone | Текущий `UiLayoutConfig` v2 (20 Б) |
 | `0x20` | `DISPLAY_TEXT` | Phone → ESP32 | Прямой вывод UTF-8 текста на OLED |
 | `0x21` | `PROMPT_PREVIEW` | Phone → ESP32 | Распознанный вопрос для «Проверки» (`auto_send_sec` + UTF-8) |
 | `0x22` | `PROMPT_CONFIRM` | ESP32 → Phone | `1=CONFIRM`, `0=CANCEL` |
-| `0x23` | `STREAM_START` | Phone → ESP32 | Начать новый ответ (`answer_id: u32`) |
+| `0x23` | `STREAM_START` | Phone → ESP32 | Начать новый ответ (8 Б: `answer_id: u32`, `chat_id: u32`; совместимо с 4 Б) |
 | `0x24` | `STREAM_TEXT_CHUNK` | Phone → ESP32 | Чанк текста (`answer_id: u32` + UTF-8 с `**жирным**`) |
 | `0x25` | `STREAM_BITMAP_RLE` | Phone → ESP32 | 1-bit XBM изображение (формула/таблица/график) в PackBits RLE |
-| `0x26` | `STREAM_END` | Phone → ESP32 | Завершение ответа (`answer_id: u32`, `status: u8`) |
+| `0x26` | `STREAM_END` | Phone → ESP32 | Завершение ответа (5 Б + опционально UTF-8 `title` до 32 Б) |
 | `0x30` | `TELEMETRY` | ESP32 → Phone | Телеметрия (13 Б: `uptime_s`, `psram_free_kb`, `rssi_dbm`, `state`, `bat_mv`, `bat_pct`) |
+| `0x40` | `HISTORY_INDEX_SYNC` | Phone → ESP32 | Индекс чатов с телефона (`count: u8` + до 40 записей) |
+| `0x41` | `HISTORY_LOAD_REQ` | ESP32 → Phone | Запрос загрузки чата с телефона (4 Б: `chat_id: u32 LE`) |
+| `0x42` | `CHAT_PIN_SET` | ESP32 ↔ Phone | Закрепить/открепить чат (5 Б: `chat_id: u32 LE`, `pinned: u8`) |
+| `0x43` | `CACHE_LIMIT_SET` | Phone → ESP32 | Лимит кэша чатов в LittleFS (2 Б: `limit_kb: u16 LE`, `64..2048`, default `512`) |
+| `0x44` | `NOTE_UPSERT` | Phone → ESP32 | Запись/обновление оффлайн-заметки (чанками в `/notes/<noteId>.txt`) |
+| `0x45` | `NOTE_DELETE` | Phone → ESP32 | Удаление оффлайн-заметки (2 Б: `note_id: u16 LE`) |
 
 ---
 
-## 4. Новые / обновлённые поля v0.9
+## 4. Изменения и новые пакеты v0.10
 
-### `0x16 TIME_SYNC` (6 байт)
-- `[0..3]` `utc_sec: u32 LE` — Unix timestamp (UTC, секунды).
-- `[4..5]` `tz_offset_min: i16 LE` — смещение часового пояса в минутах (напр. `+180` для UTC+3).
+### `0x01 AUDIO_START` (16 байт, совместимо с 7/11 Б)
+- `[0..3]` `sample_rate: u32 LE` (default `16000`)
+- `[4]` `codec: u8` (`0=RAW_PCM_16`, `1=IMA_ADPCM`)
+- `[5..6]` `block_samples: u16 LE`
+- `[7..10]` `session_id: u32 LE`
+- `[11]` `flags: u8` (`bit0=1` — продолжение диалога)
+- `[12..15]` `chat_id: u32 LE` (`0` = новый чат)
 
-### `0x17 UI_LAYOUT_SET` / `0x19 UI_LAYOUT_STATE` (16 байт)
+### `0x23 STREAM_START` (8 байт, совместимо с 4 Б)
+- `[0..3]` `answer_id: u32 LE`
+- `[4..7]` `chat_id: u32 LE` (опционально; `0` при 4 Б пакете v0.9)
+
+### `0x26 STREAM_END` (5 байт + опционально UTF-8 `title` до 32 Б)
+- `[0..3]` `answer_id: u32 LE`
+- `[4]` `status: u8` (`0=OK`, `1=ERROR`)
+- `[5..]` опциональный UTF-8 заголовок чата (до 32 Б), сохраняется в LittleFS вместе со снимком ответа при `status == 0`.
+
+### `0x17 UI_LAYOUT_SET` / `0x19 UI_LAYOUT_STATE` — `UiLayoutConfig` v2 (20 байт, совместимо с v1 16 Б)
 | Байты | Поле | Описание |
 | :--- | :--- | :--- |
-| `[0]` | `version` | Версия структуры (`1`) |
+| `[0]` | `version` | Версия структуры (`2`) |
 | `[1]` | `idleClockStyle` | `0=HIDDEN`, `1=LARGE_CENTER` (default), `2=COMPACT_TOP` |
 | `[2]` | `signalStyle` | `0=HIDDEN`, `1=ICON_BARS` (default), `2=ICON_PLUS_DBM` |
 | `[3]` | `batteryStyle` | `0=HIDDEN`, `1=ICON_ONLY` (default), `2=ICON_PLUS_PCT`, `3=ICON_PLUS_VOLTS` |
 | `[4]` | `showContextOnIdle` | `0=OFF`, `1=ON` (default) |
 | `[5]` | `waitingMiniClock` | `0=OFF`, `1=ON` (default) |
 | `[6]` | `bossMode` | `0=BLACK_SCREEN` (default), `1=CLOCK_DISGUISE` |
-| `[7]` | `menuVisibleMask` | Биты `0..5` пунктов меню (default `0x3F`; `0` санитизируется в `0x3F`) |
-| `[8..13]` | `menuOrder[6]` | Перестановка ID `0..5` (default `{0,1,2,3,4,5}`) |
-| `[14]` | `flags` | `bit0`: мелкая подсказка внизу IDLE (default `0`) |
-| `[15]` | `reserved` | `0` |
+| `[7..8]` | `menuVisibleMask` | `u16 LE`, биты `0..8` пунктов меню (default `0x01FF`; `0` санитизируется в `0x01FF`) |
+| `[9..17]` | `menuOrder[9]` | Перестановка ID `0..8` (default `{0,1,2,3,4,5,6,7,8}`) |
+| `[18]` | `flags` | `bit0`: мелкая подсказка внизу IDLE при пустом подпромпте (default `0`) |
+| `[19]` | `reserved` | `0` |
+
+**ID пунктов корневого меню (v2):**
+`0` = Предмет, `1` = Подпромпт, `2` = История, `3` = Закрепить, `4` = Заметки, `5` = +Подпр. голосом, `6` = Режим, `7` = Яркость, `8` = Статус.
+
+При приёме старого 16-байтного `UiLayoutConfig` v1 старые ID `{0,1,2,3,4,5}` автоматически отображаются в `{0,1,5,6,7,8}`, а новые пункты `{2,3,4}` включаются по умолчанию.
+
+### `0x40 HISTORY_INDEX_SYNC` (Phone → ESP32)
+- `[0]` `count: u8` (`0..40`)
+- Далее `count` записей:
+  - `chat_id: u32 LE`
+  - `pinned: u8` (`0` / `1`)
+  - `title_len: u8` (`0..22`)
+  - `title_utf8: u8[title_len]`
+
+### `0x41 HISTORY_LOAD_REQ` (ESP32 → Phone, 4 байта)
+- `[0..3]` `chat_id: u32 LE`
+
+### `0x42 CHAT_PIN_SET` (ESP32 ↔ Phone, 5 байт)
+- `[0..3]` `chat_id: u32 LE`
+- `[4]` `pinned: u8` (`0` / `1`)
+
+### `0x43 CACHE_LIMIT_SET` (Phone → ESP32, 2 байта)
+- `[0..1]` `limit_kb: u16 LE` (диапазон `64..2048` КБ, по умолчанию `512`, сохраняется в NVS).
+
+### `0x44 NOTE_UPSERT` (Phone → ESP32)
+- `[0..1]` `note_id: u16 LE`
+- `[2]` `chunk_idx: u8` (`0` = начало заметки)
+- `[3]` `is_last: u8` (`1` = последний чанк, финализирует файл `/notes/<noteId>.txt`)
+- В чанке `0`: `[4]` `title_len: u8`, `[5..5+title_len-1]` UTF-8 заголовок, далее UTF-8 текст чанка.
+- В чанках `> 0`: `[4..]` UTF-8 текст чанка.
+
+### `0x45 NOTE_DELETE` (Phone → ESP32, 2 байта)
+- `[0..1]` `note_id: u16 LE`
+
+---
+
+## 5. Базовые поля (v0.9)
+
+### `0x16 TIME_SYNC` (6 байт)
+- `[0..3]` `utc_sec: u32 LE` — Unix timestamp (UTC, секунды).
+- `[4..5]` `tz_offset_min: i16 LE` — смещение часового пояса в минутах (напр. `+180` для UTC+3).
 
 ### `0x30 TELEMETRY` (13 байт, обратная совместимость с 10 Б)
 - `[0..3]` `uptime_s: u32 LE`, `[4..7]` `psram_free_kb: u32 LE`, `[8]` `rssi_dbm: i8`, `[9]` `state: u8`
-- `[10..11]` `bat_mv: u16 LE` (`0` = питание USB / делитель не подключён)
+- `[10..11]` `bat_mv: u16 LE` (`0` = питание USB / делитель не подключён / > 4450 мВ)
 - `[12]` `bat_pct: u8` (`0..100`, или `255` = USB)
 
 ### Кодеки аудио (`0x01 AUDIO_START` / `0x10 CONFIG_SET`)
@@ -122,4 +182,4 @@
 - Формат **PackBits RLE**: управляющий байт `ctrl`:
   - Если `(ctrl & 0x80) != 0`: повторить следующий байт `(ctrl & 0x7F) + 1` раз (run 1..128).
   - Иначе: скопировать следующие `(ctrl + 1)` литеральных байт (literal 1..128).
-- На ESP32 битмап декодируется напрямую в пул **PSRAM** (128 КБ) и рисуется через `u8g2.drawXBM(xCentered, y, w, h, ptr)` с отступом `2 px`.
+- На ESP32 битмап декодируется напрямую в пул **PSRAM** (64 КБ) и рисуется через `u8g2.drawXBM(xCentered, y, w, h, ptr)` с отступом `2 px`.

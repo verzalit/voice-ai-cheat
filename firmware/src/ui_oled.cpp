@@ -208,24 +208,36 @@ void UiOled::renderIdle(const UiSnapshot& snap) {
         formatClock(snap, clk);
         u8g2.setFont(u8g2_font_logisoso22_tn);
         const int tw = u8g2.getStrWidth(clk);
-        u8g2.drawStr((128 - tw) / 2, 40, clk);
+        u8g2.drawStr((128 - tw) / 2, 35, clk);
     }
 
-    if (lay.showContextOnIdle && snap.contextLabel != nullptr && snap.contextLabel[0] != '\0') {
+    const bool hasSubject = (snap.subjectLabel != nullptr && snap.subjectLabel[0] != '\0');
+    const bool hasSubprompt = (snap.subpromptLabel != nullptr && snap.subpromptLabel[0] != '\0');
+
+    if (lay.showContextOnIdle) {
         u8g2.setFont(u8g2_font_6x12_t_cyrillic);
-        renderClippedCentered(snap.contextLabel, 57, 124);
+        if (hasSubprompt) {
+            if (hasSubject) {
+                renderClippedCentered(snap.subjectLabel, 49, 124);
+            }
+            renderClippedCentered(snap.subpromptLabel, 61, 124);
+        } else if (hasSubject) {
+            renderClippedCentered(snap.subjectLabel, 54, 124);
+        }
     }
 
-    if (lay.flags & 0x01) {
+    if ((lay.flags & 0x01) && !hasSubprompt) {
         u8g2.setFont(u8g2_font_5x8_t_cyrillic);
-        renderClippedCentered("OK:Запись  HLD-OK:Меню", 63, 124);
+        renderClippedCentered("OK:Запись  DN-HLD:Меню", 63, 124);
     }
 }
 
 void UiOled::renderRecording(const UiSnapshot& snap) {
     // 100% STATIC screen drawn ONCE on entering RECORDING (zero I2C traffic during capture!)
     u8g2.setFont(u8g2_font_5x8_t_cyrillic);
-    if (snap.voiceSubprompt) {
+    if (snap.continueChat) {
+        u8g2.drawUTF8(2, 10, "+ ПРОДОЛЖЕНИЕ");
+    } else if (snap.voiceSubprompt) {
         u8g2.drawUTF8(2, 10, "+ ПОДПРОМПТ ГОЛОСОМ");
     } else if (snap.contextLabel != nullptr && snap.contextLabel[0] != '\0') {
         u8g2.drawUTF8(2, 10, snap.contextLabel);
@@ -313,9 +325,9 @@ void UiOled::renderMenu(const UiSnapshot& snap) {
     }
 
     if (snap.menuLevel == 4) {
-        // Status screen (BLE / RAM / BAT)
-        u8g2.setFont(u8g2_font_6x12_t_cyrillic);
-        char l1[28], l2[28], l3[28], l4[28];
+        // Status screen (BLE / BAT / PSRAM / FS / HW)
+        u8g2.setFont(u8g2_font_5x8_t_cyrillic);
+        char l1[32], l2[32], l3[32], l4[32], l5[32];
         snprintf(l1, sizeof(l1), "BLE:%s MTU:%u R:%d", snap.bleConnected ? "OK" : "--", snap.bleMtu, snap.bleRssi);
         if (snap.batPct == 255 || snap.batMv == 0) {
             snprintf(l2, sizeof(l2), "BAT: USB");
@@ -326,15 +338,19 @@ void UiOled::renderMenu(const UiSnapshot& snap) {
                      static_cast<unsigned>(snap.batPct));
         }
         snprintf(l3, sizeof(l3), "PSRAM: %lu KB", static_cast<unsigned long>(snap.psramFreeKb));
-        snprintf(l4, sizeof(l4), "I2C:%s I2S:%s F:%lu",
+        snprintf(l4, sizeof(l4), "FS: %lu/%uKB",
+                 static_cast<unsigned long>(snap.fsUsedKb),
+                 static_cast<unsigned>(snap.fsLimitKb));
+        snprintf(l5, sizeof(l5), "I2C:%s I2S:%s F:%lu",
                  snap.i2cOk ? "OK" : "ER",
                  snap.i2sOk ? "OK" : "ER",
                  static_cast<unsigned long>(snap.filteredBounces));
-        u8g2.drawUTF8(2, 12, l1);
-        u8g2.drawUTF8(2, 24, l2);
-        u8g2.drawUTF8(2, 36, l3);
-        u8g2.drawUTF8(2, 48, l4);
-        u8g2.setFont(u8g2_font_5x8_t_cyrillic);
+        u8g2.drawUTF8(2, 9, l1);
+        u8g2.drawUTF8(2, 19, l2);
+        u8g2.drawUTF8(2, 29, l3);
+        u8g2.drawUTF8(2, 39, l4);
+        u8g2.drawUTF8(2, 49, l5);
+        u8g2.drawHLine(0, 52, 128);
         u8g2.drawUTF8(2, 62, "OK/HLD-DN: Назад");
         return;
     }
@@ -351,6 +367,7 @@ void UiOled::renderMenu(const UiSnapshot& snap) {
     if (start < 0) start = 0;
 
     const bool hasCheckColumn = (snap.menuLevel == 1 || snap.menuLevel == 2);
+    const bool hasPinColumn = (snap.menuLevel == 5);
     for (int row = 0; row < visible && (start + row) < snap.menuItemCount; ++row) {
         const int idx = start + row;
         const int y = row * 12;
@@ -365,6 +382,11 @@ void UiOled::renderMenu(const UiSnapshot& snap) {
         if (hasCheckColumn) {
             if (idx == snap.menuCheckedIndex) {
                 u8g2.drawXBM(2, y + 3, ui_sprites::CHECK_W, ui_sprites::CHECK_H, ui_sprites::SPRITE_CHECK);
+            }
+            u8g2.drawUTF8(12, y + 10, snap.menuItems[idx]);
+        } else if (hasPinColumn) {
+            if (snap.menuRowFlags != nullptr && (snap.menuRowFlags[idx] & 0x01)) {
+                u8g2.drawXBM(2, y + 2, ui_sprites::PIN_W, ui_sprites::PIN_H, ui_sprites::SPRITE_PIN);
             }
             u8g2.drawUTF8(12, y + 10, snap.menuItems[idx]);
         } else {

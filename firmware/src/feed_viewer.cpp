@@ -1,4 +1,5 @@
 #include "feed_viewer.h"
+#include "protocol.h"
 #include <string.h>
 
 namespace {
@@ -470,4 +471,133 @@ void FeedViewer::render(U8G2& u8g2) {
         const int thumbY = (maxY > 0) ? ((currentScrollY_ * (SCREEN_H - thumbH)) / maxY) : 0;
         u8g2.drawBox(trackX, thumbY, 2, thumbH);
     }
+}
+
+namespace {
+constexpr uint32_t kSnapMagic = 0x56464431UL; // "VFD1"
+constexpr uint16_t kSnapVersion = 1;
+constexpr size_t kSnapHeaderBytes = 20;
+constexpr size_t kSnapEntryBytes = 24;
+} // namespace
+
+size_t FeedViewer::getSnapshotSize() const {
+    if (!initialized_) return 0;
+    return kSnapHeaderBytes + rawTextLen_ + (entryCount_ * kSnapEntryBytes) + bmpPoolLen_;
+}
+
+bool FeedViewer::exportSnapshot(uint8_t* outBuf, size_t outCap, size_t& outLen) const {
+    outLen = 0;
+    if (!initialized_ || outBuf == nullptr) return false;
+    const size_t total = getSnapshotSize();
+    if (outCap < total) return false;
+
+    size_t pos = 0;
+    proto::writeU32LE(&outBuf[pos], kSnapMagic); pos += 4;
+    proto::writeU16LE(&outBuf[pos], kSnapVersion); pos += 2;
+    proto::writeU16LE(&outBuf[pos], 0); pos += 2;
+    proto::writeU32LE(&outBuf[pos], static_cast<uint32_t>(rawTextLen_)); pos += 4;
+    proto::writeU32LE(&outBuf[pos], static_cast<uint32_t>(entryCount_)); pos += 4;
+    proto::writeU32LE(&outBuf[pos], static_cast<uint32_t>(bmpPoolLen_)); pos += 4;
+
+    if (rawTextLen_ > 0) {
+        memcpy(&outBuf[pos], rawText_, rawTextLen_);
+        pos += rawTextLen_;
+    }
+
+    for (size_t i = 0; i < entryCount_; ++i) {
+        const FeedEntry& e = entries_[i];
+        outBuf[pos + 0] = static_cast<uint8_t>(e.type);
+        outBuf[pos + 1] = 0;
+        outBuf[pos + 2] = 0;
+        outBuf[pos + 3] = 0;
+        proto::writeU32LE(&outBuf[pos + 4], e.textOffset);
+        proto::writeU32LE(&outBuf[pos + 8], e.textLen);
+        outBuf[pos + 12] = e.bmpWidth;
+        outBuf[pos + 13] = e.bmpHeight;
+        outBuf[pos + 14] = 0;
+        outBuf[pos + 15] = 0;
+        proto::writeU32LE(&outBuf[pos + 16], e.bmpOffset);
+        proto::writeU32LE(&outBuf[pos + 20], e.bmpLen);
+        pos += kSnapEntryBytes;
+    }
+
+    if (bmpPoolLen_ > 0) {
+        memcpy(&outBuf[pos], bmpPool_, bmpPoolLen_);
+        pos += bmpPoolLen_;
+    }
+
+    outLen = pos;
+    return true;
+}
+
+bool FeedViewer::importSnapshot(const uint8_t* data, size_t len, uint32_t answerId) {
+    if (!initialized_ || data == nullptr || len < kSnapHeaderBytes) return false;
+
+    const uint32_t magic = proto::readU32LE(&data[0]);
+    const uint16_t ver = proto::readU16LE(&data[4]);
+    if (magic != kSnapMagic || ver != kSnapVersion) return false;
+
+    const uint32_t rawLen = proto::readU32LE(&data[8]);
+    const uint32_t entCnt = proto::readU32LE(&data[12]);
+    const uint32_t bmpLen = proto::readU32LE(&data[16]);
+
+    if (rawLen > RAW_TEXT_POOL_SIZE || entCnt > MAX_ENTRIES || bmpLen > BMP_POOL_SIZE) {
+        return false;
+    }
+    const size_t entriesBytes = static_cast<size_t>(entCnt) * kSnapEntryBytes;
+    if (kSnapHeaderBytes + rawLen + entriesBytes + bmpLen != len) {
+        return false;
+    }
+
+    size_t pos = kSnapHeaderBytes;
+    const uint8_t* rawSrc = &data[pos];
+    pos += rawLen;
+    const uint8_t* entSrc = &data[pos];
+    pos += entriesBytes;
+    const uint8_t* bmpSrc = &data[pos];
+
+    // Validate all entry bounds before mutating viewer state
+    for (uint32_t i = 0; i < entCnt; ++i) {
+        const uint8_t* ep = entSrc + (i * kSnapEntryBytes);
+        const uint8_t type = ep[0];
+        if (type == static_cast<uint8_t>(FeedItemType::TEXT_SEG)) {
+            const uint32_t off = proto::readU32LE(&ep[4]);
+            const uint32_t slen = proto::readU32LE(&ep[8]);
+            if (off > rawLen || slen > rawLen - off) return false;
+        } else if (type == static_cast<uint8_t>(FeedItemType::BITMAP_XBM)) {
+            const uint8_t w = ep[12];
+            const uint8_t h = ep[13];
+            const uint32_t off = proto::readU32LE(&ep[16]);
+            const uint32_t blen = proto::readU32LE(&ep[20]);
+            if (w == 0 || h == 0 || w > 124 || h > 64) return false;
+            if (off > bmpLen || blen > bmpLen - off) return false;
+        } else {
+            return false;
+        }
+    }
+
+    clear(answerId);
+    streaming_ = false;
+    if (rawLen > 0) memcpy(rawText_, rawSrc, rawLen);
+    rawTextLen_ = rawLen;
+
+    for (uint32_t i = 0; i < entCnt; ++i) {
+        const uint8_t* ep = entSrc + (i * kSnapEntryBytes);
+        FeedEntry& e = entries_[i];
+        e.type = static_cast<FeedItemType>(ep[0]);
+        e.textOffset = proto::readU32LE(&ep[4]);
+        e.textLen = proto::readU32LE(&ep[8]);
+        e.bmpWidth = ep[12];
+        e.bmpHeight = ep[13];
+        e.bmpOffset = proto::readU32LE(&ep[16]);
+        e.bmpLen = proto::readU32LE(&ep[20]);
+    }
+    entryCount_ = entCnt;
+
+    if (bmpLen > 0) memcpy(bmpPool_, bmpSrc, bmpLen);
+    bmpPoolLen_ = bmpLen;
+
+    scrollToTop();
+    dirtyLayout_ = true;
+    return true;
 }

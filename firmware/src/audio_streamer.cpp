@@ -230,24 +230,30 @@ void AudioStreamer::sendAudioStartFrame() {
     const uint16_t blockSamples = (activeCodec_ == proto::AUDIO_CODEC_IMA_ADPCM)
         ? proto::AUDIO_BLOCK_SAMPLES
         : proto::AUDIO_PCM_BLOCK_SAMPLES;
-    uint8_t startPayload[11];
+    const uint8_t flags = activeContinueChat_ ? proto::AUDIO_FLAG_CONTINUE_CHAT : 0;
+    const uint32_t chatId = activeContinueChat_ ? activeChatId_ : 0;
+    uint8_t startPayload[16];
     const size_t len = proto::encodeAudioStart(
         proto::AUDIO_SAMPLE_RATE,
         activeCodec_,
         blockSamples,
         sessionId_,
+        flags,
+        chatId,
         startPayload
     );
     if (transport_.sendFrame(proto::PacketType::AUDIO_START, startPayload, static_cast<uint16_t>(len))) {
         startFrameSent_ = true;
-        Serial.printf("[AUDIO] TX AUDIO_START sid=%lu codec=%u block=%u\n",
+        Serial.printf("[AUDIO] TX AUDIO_START sid=%lu codec=%u block=%u cont=%u chat=%lu\n",
                       static_cast<unsigned long>(sessionId_),
                       static_cast<unsigned>(activeCodec_),
-                      static_cast<unsigned>(blockSamples));
+                      static_cast<unsigned>(blockSamples),
+                      static_cast<unsigned>(flags & proto::AUDIO_FLAG_CONTINUE_CHAT),
+                      static_cast<unsigned long>(chatId));
     }
 }
 
-bool AudioStreamer::startRecording() {
+bool AudioStreamer::startRecording(bool continueChat, uint32_t chatId) {
     if (!i2sOk_ || recording_) return false;
 
     // If a previous recording was still flushing tail, finish/abort it cleanly first
@@ -259,6 +265,8 @@ bool AudioStreamer::startRecording() {
     adpcmStepIndex_ = 0;
     activeCodec_ = configuredCodec_;
     activeTxMode_ = configuredTxMode_;
+    activeContinueChat_ = continueChat && (chatId != 0);
+    activeChatId_ = activeContinueChat_ ? chatId : 0;
     sessionId_ = sessionId_ + 1;
     if (sessionId_ == 0) sessionId_ = 1;
 
@@ -282,10 +290,12 @@ bool AudioStreamer::startRecording() {
         sendAudioStartFrame();
     }
 
-    Serial.printf("[AUDIO] REC START sid=%lu codec=%u txMode=%u (mono+pulldown)\n",
+    Serial.printf("[AUDIO] REC START sid=%lu codec=%u txMode=%u cont=%u chat=%lu (mono+pulldown)\n",
                   static_cast<unsigned long>(sessionId_),
                   static_cast<unsigned>(activeCodec_),
-                  static_cast<unsigned>(activeTxMode_));
+                  static_cast<unsigned>(activeTxMode_),
+                  activeContinueChat_ ? 1U : 0U,
+                  static_cast<unsigned long>(activeChatId_));
     return true;
 }
 

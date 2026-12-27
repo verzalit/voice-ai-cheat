@@ -93,6 +93,11 @@ public:
 
     void render(U8G2& u8g2);
 
+    // Serialize/restore full hybrid feed (rawText + FeedEntry[] + 1-bit bmpPool) for LittleFS cache
+    size_t getSnapshotSize() const;
+    bool exportSnapshot(uint8_t* outBuf, size_t outCap, size_t& outLen) const;
+    bool importSnapshot(const uint8_t* data, size_t len, uint32_t answerId = 0);
+
     bool hasContent() const { return entryCount_ > 0; }
     bool isStreaming() const { return streaming_; }
     bool isUsingPsram() const { return usingPsram_; }

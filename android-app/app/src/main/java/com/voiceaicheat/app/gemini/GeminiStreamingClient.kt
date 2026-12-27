@@ -65,6 +65,7 @@ class GeminiStreamingClient {
         subpromptInstruction: String?,
         questionText: String? = null,
         wavBytes: ByteArray? = null,
+        historyTurns: List<Pair<String, String>> = emptyList(),
         onStatus: (String) -> Unit = {},
         onTtft: (Long) -> Unit = {},
         onChunk: (String) -> Unit
@@ -86,6 +87,7 @@ class GeminiStreamingClient {
             subpromptInstruction = subpromptInstruction,
             questionText = questionText,
             wavBytes = wavBytes,
+            historyTurns = historyTurns,
             forceCloseSocket = false,
             ttftWatchdogMs = if (!backupModel.equals(firstModel, ignoreCase = true)) 9000L else 0L,
             onTtft = onTtft,
@@ -118,6 +120,7 @@ class GeminiStreamingClient {
             subpromptInstruction = subpromptInstruction,
             questionText = questionText,
             wavBytes = wavBytes,
+            historyTurns = historyTurns,
             forceCloseSocket = true, // Force fresh TCP/TLS socket after VPN drop
             ttftWatchdogMs = 0L,
             onTtft = onTtft,
@@ -135,6 +138,7 @@ class GeminiStreamingClient {
         subpromptInstruction: String?,
         questionText: String?,
         wavBytes: ByteArray?,
+        historyTurns: List<Pair<String, String>> = emptyList(),
         forceCloseSocket: Boolean,
         ttftWatchdogMs: Long,
         onTtft: (Long) -> Unit,
@@ -168,12 +172,25 @@ class GeminiStreamingClient {
             parts.put(JSONObject().put("text", questionText ?: ""))
         }
 
+        val contentsArray = JSONArray()
+        historyTurns.takeLast(10).forEach { (role, text) ->
+            val safeRole = if (role == "model") "model" else "user"
+            if (text.isNotBlank()) {
+                contentsArray.put(
+                    JSONObject()
+                        .put("role", safeRole)
+                        .put("parts", JSONArray().put(JSONObject().put("text", text)))
+                )
+            }
+        }
+        contentsArray.put(JSONObject().put("role", "user").put("parts", parts))
+
         val bodyJson = JSONObject()
             .put(
                 "system_instruction",
                 JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemBuilder.toString())))
             )
-            .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
+            .put("contents", contentsArray)
 
         // Pass thinkingConfig ONLY for gemini-4-* models (avoids HTTP 400 on fallback/flash-lite models)
         if (model.startsWith("gemini-4-", ignoreCase = true)) {

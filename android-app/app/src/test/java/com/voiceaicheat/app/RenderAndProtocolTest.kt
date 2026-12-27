@@ -436,25 +436,125 @@ class RenderAndProtocolTest {
     }
 
     @Test
-    fun uiLayout16ByteRoundTripAndSanitizationWork() {
+    fun uiLayout20ByteRoundTripAndSanitizationWork() {
         val bad = ProtocolCodec.UiLayoutConfig(
             idleClockStyle = 9,
             signalStyle = 2,
             batteryStyle = 3,
             bossMode = 1,
-            menuVisibleMask = 0x00, // Must sanitize to 0x3F (prevent empty menu!)
-            menuOrder = listOf(5, 5, 99, 2, 0, 1) // Must deduplicate & fill missing IDs
+            menuVisibleMask = 0x00, // Must sanitize to 0x01FF (prevent empty menu!)
+            menuOrder = listOf(8, 8, 99, 2, 0, 1) // Must deduplicate & fill missing IDs
         )
         val enc = ProtocolCodec.encodeUiLayout(bad)
-        assertEquals(16, enc.size)
+        assertEquals(20, enc.size)
         val dec = ProtocolCodec.decodeUiLayout(enc)!!
-        assertEquals(1, dec.version)
+        assertEquals(2, dec.version)
         assertEquals(1, dec.idleClockStyle)
         assertEquals(2, dec.signalStyle)
         assertEquals(3, dec.batteryStyle)
         assertEquals(1, dec.bossMode)
-        assertEquals(0x3F, dec.menuVisibleMask)
-        assertEquals(listOf(5, 2, 0, 1, 3, 4), dec.menuOrder)
+        assertEquals(0x01FF, dec.menuVisibleMask)
+        assertEquals(listOf(8, 2, 0, 1, 3, 4, 5, 6, 7), dec.menuOrder)
+    }
+
+    @Test
+    fun uiLayoutV1Legacy16ByteMigratesCleanlyToV2() {
+        // Legacy v1 layout: mask=0x3B (items 0,1,3,4,5 visible, item 2 "+Voice" hidden), order=[0,1,2,3,4,5]
+        val v1 = byteArrayOf(
+            1, // version
+            2, 1, 2, 1, 0, 1, // styles + boss
+            0x3B, // old 6-bit mask
+            0, 1, 2, 3, 4, 5, // old menuOrder
+            1, 0 // flags, reserved
+        )
+        val dec = ProtocolCodec.decodeUiLayout(v1)!!
+        assertEquals(2, dec.version)
+        assertEquals(2, dec.idleClockStyle)
+        assertEquals(1, dec.bossMode)
+        assertEquals(1, dec.flags)
+        // New items {2,3,4} enabled & inserted after 1; old item 2 (mapped to v2 id 5) stays hidden
+        assertEquals(listOf(0, 1, 2, 3, 4, 5, 6, 7, 8), dec.menuOrder)
+        assertEquals(0, dec.menuVisibleMask and (1 shl 5))
+        assertTrue((dec.menuVisibleMask and (1 shl 2)) != 0)
+        assertTrue((dec.menuVisibleMask and (1 shl 3)) != 0)
+        assertTrue((dec.menuVisibleMask and (1 shl 4)) != 0)
+    }
+
+    @Test
+    fun audioStart16ByteAndStreamStartEndV010CodecsWork() {
+        val aBuf = java.nio.ByteBuffer.allocate(16).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .putInt(16000)
+            .put(ProtocolCodec.AUDIO_CODEC_RAW_PCM_16.toByte())
+            .putShort(240.toShort())
+            .putInt(77)
+            .put(ProtocolCodec.AUDIO_FLAG_CONTINUE_CHAT.toByte())
+            .putInt(42)
+            .array()
+        val a = ProtocolCodec.decodeAudioStart(aBuf)!!
+        assertEquals(16000, a.sampleRate)
+        assertEquals(77L, a.sessionId)
+        assertTrue(a.continueChat)
+        assertEquals(42L, a.chatId)
+
+        val ss = ProtocolCodec.encodeStreamStart(123L, 42L)
+        assertEquals(8, ss.size)
+        val ssBuf = java.nio.ByteBuffer.wrap(ss).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        assertEquals(123, ssBuf.int)
+        assertEquals(42, ssBuf.int)
+
+        val se = ProtocolCodec.encodeStreamEnd(123L, ok = true, title = "Интегралы по частям и формулы")
+        assertTrue(se.size > 5 && se.size <= 37)
+        val seBuf = java.nio.ByteBuffer.wrap(se).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        assertEquals(123, seBuf.int)
+        assertEquals(0, seBuf.get().toInt() and 0xFF)
+    }
+
+    @Test
+    fun historyPinCacheLimitAndNotesV010CodecsWork() {
+        val idxBytes = ProtocolCodec.encodeHistoryIndexSync(
+            listOf(
+                ProtocolCodec.HistoryIndexEntry(10L, true, "Квадратные уравнения"),
+                ProtocolCodec.HistoryIndexEntry(11L, false, "Закон Ома")
+            )
+        )
+        assertEquals(2, idxBytes[0].toInt() and 0xFF)
+
+        val pinEnc = ProtocolCodec.encodeChatPinSet(10L, true)
+        assertEquals(5, pinEnc.size)
+        val pinDec = ProtocolCodec.decodeChatPinSet(pinEnc)!!
+        assertEquals(10L, pinDec.chatId)
+        assertTrue(pinDec.pinned)
+
+        val limLow = ProtocolCodec.encodeCacheLimitSet(10)
+        assertEquals(64, java.nio.ByteBuffer.wrap(limLow).order(java.nio.ByteOrder.LITTLE_ENDIAN).short.toInt())
+        val limHigh = ProtocolCodec.encodeCacheLimitSet(9999)
+        assertEquals(2048, java.nio.ByteBuffer.wrap(limHigh).order(java.nio.ByteOrder.LITTLE_ENDIAN).short.toInt())
+
+        val longCyrillic = "Формула дискриминанта: D = b^2 - 4ac. ".repeat(60)
+        val chunks = ProtocolCodec.encodeNoteUpsertChunks(7, "Шпаргалка Алгебра", longCyrillic)
+        assertTrue("Expected multi-chunk note, got ${chunks.size}", chunks.size >= 2)
+        val reconstructed = java.io.ByteArrayOutputStream()
+        chunks.forEachIndexed { i, c ->
+            assertTrue("Chunk exceeds 1400B: ${c.size}", c.size <= 1400)
+            val buf = java.nio.ByteBuffer.wrap(c).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            assertEquals(7, buf.short.toInt() and 0xFFFF)
+            assertEquals(i, buf.get().toInt() and 0xFF)
+            val isLast = buf.get().toInt() != 0
+            assertEquals(i == chunks.lastIndex, isLast)
+            if (i == 0) {
+                val tLen = buf.get().toInt() and 0xFF
+                assertTrue(tLen in 1..32)
+                buf.position(5 + tLen)
+            }
+            val rem = ByteArray(buf.remaining())
+            buf.get(rem)
+            reconstructed.write(rem)
+        }
+        assertEquals(longCyrillic, reconstructed.toString("UTF-8"))
+
+        val del = ProtocolCodec.encodeNoteDelete(7)
+        assertEquals(2, del.size)
+        assertEquals(7, java.nio.ByteBuffer.wrap(del).order(java.nio.ByteOrder.LITTLE_ENDIAN).short.toInt())
     }
 
     @Test

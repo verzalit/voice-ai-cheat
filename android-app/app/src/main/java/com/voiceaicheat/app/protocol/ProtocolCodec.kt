@@ -6,7 +6,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Mirror of firmware/include/protocol.h (v0.3).
+ * Mirror of firmware/include/protocol.h (v0.10).
  * Frame: [MAGIC: 0xAA 0x55][TYPE: 1B][SEQ: 2B LE][LEN: 2B LE][PAYLOAD: LEN B][CRC16-CCITT: 2B LE]
  */
 object ProtocolCodec {
@@ -45,6 +45,20 @@ object ProtocolCodec {
 
     const val TYPE_TELEMETRY: Byte = 0x30
 
+    const val TYPE_HISTORY_INDEX_SYNC: Byte = 0x40
+    const val TYPE_HISTORY_LOAD_REQ: Byte = 0x41
+    const val TYPE_CHAT_PIN_SET: Byte = 0x42
+    const val TYPE_CACHE_LIMIT_SET: Byte = 0x43
+    const val TYPE_NOTE_UPSERT: Byte = 0x44
+    const val TYPE_NOTE_DELETE: Byte = 0x45
+
+    const val AUDIO_FLAG_CONTINUE_CHAT: Int = 0x01
+    const val UI_MENU_ITEM_COUNT: Int = 9
+    const val UI_MENU_DEFAULT_MASK: Int = 0x01FF
+    const val CACHE_LIMIT_MIN_KB: Int = 64
+    const val CACHE_LIMIT_MAX_KB: Int = 2048
+    const val CACHE_LIMIT_DEFAULT_KB: Int = 512
+
     const val RECORD_MODE_TOGGLE: Int = 0
     const val RECORD_MODE_HOLD: Int = 1
 
@@ -70,7 +84,9 @@ object ProtocolCodec {
         val sampleRate: Int,
         val codec: Int,
         val blockSamples: Int,
-        val sessionId: Long = 0L
+        val sessionId: Long = 0L,
+        val continueChat: Boolean = false,
+        val chatId: Long = 0L
     )
 
     data class AudioStopPayload(
@@ -101,17 +117,28 @@ object ProtocolCodec {
     data class TimeSyncPayload(val utcSec: Long, val tzOffsetMin: Int)
 
     data class UiLayoutConfig(
-        val version: Int = 1,
+        val version: Int = 2,
         val idleClockStyle: Int = 1,     // 0=HIDDEN, 1=LARGE_CENTER, 2=COMPACT_TOP
         val signalStyle: Int = 1,        // 0=HIDDEN, 1=ICON_BARS, 2=ICON_PLUS_DBM
         val batteryStyle: Int = 1,       // 0=HIDDEN, 1=ICON_ONLY, 2=ICON_PLUS_PCT, 3=ICON_PLUS_VOLTS
         val showContextOnIdle: Int = 1,  // 0=OFF, 1=ON
         val waitingMiniClock: Int = 1,   // 0=OFF, 1=ON
         val bossMode: Int = 0,           // 0=BLACK_SCREEN, 1=CLOCK_DISGUISE
-        val menuVisibleMask: Int = 0x3F, // bits 0..5
-        val menuOrder: List<Int> = listOf(0, 1, 2, 3, 4, 5),
-        val flags: Int = 0,              // bit0 = IDLE bottom hint
+        val menuVisibleMask: Int = UI_MENU_DEFAULT_MASK, // bits 0..8
+        val menuOrder: List<Int> = (0 until UI_MENU_ITEM_COUNT).toList(),
+        val flags: Int = 0,              // bit0 = IDLE bottom hint (only when subprompt empty)
         val reserved: Int = 0
+    )
+
+    data class HistoryIndexEntry(
+        val chatId: Long,
+        val pinned: Boolean,
+        val title: String
+    )
+
+    data class ChatPinPayload(
+        val chatId: Long,
+        val pinned: Boolean
     )
 
     data class TelemetryPayload(
@@ -238,8 +265,11 @@ object ProtocolCodec {
         return out
     }
 
-    fun encodeStreamStart(answerId: Long): ByteArray {
-        return ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(answerId.toInt()).array()
+    fun encodeStreamStart(answerId: Long, chatId: Long = 0L): ByteArray {
+        return ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(answerId.toInt())
+            .putInt(chatId.toInt())
+            .array()
     }
 
     fun encodeStreamTextChunk(answerId: Long, utf8Bytes: ByteArray): ByteArray {
@@ -273,10 +303,12 @@ object ProtocolCodec {
         return buf.array()
     }
 
-    fun encodeStreamEnd(answerId: Long, ok: Boolean): ByteArray {
-        val buf = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN)
+    fun encodeStreamEnd(answerId: Long, ok: Boolean, title: String = ""): ByteArray {
+        val titleBytes = if (title.isNotEmpty()) trimUtf8(title, 32) else ByteArray(0)
+        val buf = ByteBuffer.allocate(5 + titleBytes.size).order(ByteOrder.LITTLE_ENDIAN)
         buf.putInt(answerId.toInt())
         buf.put(if (ok) 0 else 1)
+        if (titleBytes.isNotEmpty()) buf.put(titleBytes)
         return buf.array()
     }
 
@@ -287,7 +319,10 @@ object ProtocolCodec {
         val codec = buf.get().toInt() and 0xFF
         val block = buf.short.toInt() and 0xFFFF
         val sessionId = if (payload.size >= 11) (buf.int.toLong() and 0xFFFFFFFFL) else 0L
-        return AudioStartPayload(rate, codec, block, sessionId)
+        val flags = if (payload.size >= 12) (buf.get().toInt() and 0xFF) else 0
+        val chatId = if (payload.size >= 16) (buf.int.toLong() and 0xFFFFFFFFL) else 0L
+        val continueChat = (flags and AUDIO_FLAG_CONTINUE_CHAT) != 0
+        return AudioStartPayload(rate, codec, block, sessionId, continueChat, chatId)
     }
 
     fun decodeAudioStop(payload: ByteArray): AudioStopPayload? {
@@ -361,22 +396,22 @@ object ProtocolCodec {
         val ctx = if (cfg.showContextOnIdle != 0) 1 else 0
         val wClk = if (cfg.waitingMiniClock != 0) 1 else 0
         val boss = if (cfg.bossMode != 0) 1 else 0
-        val rawMask = cfg.menuVisibleMask and 0x3F
-        val mask = if (rawMask == 0) 0x3F else rawMask
+        val rawMask = cfg.menuVisibleMask and UI_MENU_DEFAULT_MASK
+        val mask = if (rawMask == 0) UI_MENU_DEFAULT_MASK else rawMask
 
-        val seen = BooleanArray(6)
-        val cleanOrder = ArrayList<Int>(6)
+        val seen = BooleanArray(UI_MENU_ITEM_COUNT)
+        val cleanOrder = ArrayList<Int>(UI_MENU_ITEM_COUNT)
         for (id in cfg.menuOrder) {
-            if (id in 0..5 && !seen[id]) {
+            if (id in 0 until UI_MENU_ITEM_COUNT && !seen[id]) {
                 seen[id] = true
                 cleanOrder.add(id)
             }
         }
-        for (id in 0..5) {
+        for (id in 0 until UI_MENU_ITEM_COUNT) {
             if (!seen[id]) cleanOrder.add(id)
         }
         return UiLayoutConfig(
-            version = 1,
+            version = 2,
             idleClockStyle = clk,
             signalStyle = sig,
             batteryStyle = bat,
@@ -392,7 +427,7 @@ object ProtocolCodec {
 
     fun encodeUiLayout(cfg: UiLayoutConfig): ByteArray {
         val c = sanitizeUiLayout(cfg)
-        val out = ByteArray(16)
+        val out = ByteArray(20)
         out[0] = c.version.toByte()
         out[1] = c.idleClockStyle.toByte()
         out[2] = c.signalStyle.toByte()
@@ -400,31 +435,184 @@ object ProtocolCodec {
         out[4] = c.showContextOnIdle.toByte()
         out[5] = c.waitingMiniClock.toByte()
         out[6] = c.bossMode.toByte()
-        out[7] = c.menuVisibleMask.toByte()
-        for (i in 0 until 6) out[8 + i] = c.menuOrder[i].toByte()
-        out[14] = c.flags.toByte()
-        out[15] = 0
+        out[7] = (c.menuVisibleMask and 0xFF).toByte()
+        out[8] = ((c.menuVisibleMask ushr 8) and 0xFF).toByte()
+        for (i in 0 until UI_MENU_ITEM_COUNT) out[9 + i] = c.menuOrder[i].toByte()
+        out[18] = c.flags.toByte()
+        out[19] = 0
         return out
     }
 
     fun decodeUiLayout(payload: ByteArray): UiLayoutConfig? {
         if (payload.size < 16) return null
-        val order = List(6) { i -> payload[8 + i].toInt() and 0xFF }
-        return sanitizeUiLayout(
-            UiLayoutConfig(
-                version = payload[0].toInt() and 0xFF,
-                idleClockStyle = payload[1].toInt() and 0xFF,
-                signalStyle = payload[2].toInt() and 0xFF,
-                batteryStyle = payload[3].toInt() and 0xFF,
-                showContextOnIdle = payload[4].toInt() and 0xFF,
-                waitingMiniClock = payload[5].toInt() and 0xFF,
-                bossMode = payload[6].toInt() and 0xFF,
-                menuVisibleMask = payload[7].toInt() and 0xFF,
-                menuOrder = order,
-                flags = payload[14].toInt() and 0xFF,
-                reserved = 0
+        val ver = payload[0].toInt() and 0xFF
+        val clk = payload[1].toInt() and 0xFF
+        val sig = payload[2].toInt() and 0xFF
+        val bat = payload[3].toInt() and 0xFF
+        val ctx = payload[4].toInt() and 0xFF
+        val wClk = payload[5].toInt() and 0xFF
+        val boss = payload[6].toInt() and 0xFF
+
+        return if (payload.size >= 20) {
+            val mask = (payload[7].toInt() and 0xFF) or ((payload[8].toInt() and 0xFF) shl 8)
+            val order = List(UI_MENU_ITEM_COUNT) { i -> payload[9 + i].toInt() and 0xFF }
+            sanitizeUiLayout(
+                UiLayoutConfig(
+                    version = ver,
+                    idleClockStyle = clk,
+                    signalStyle = sig,
+                    batteryStyle = bat,
+                    showContextOnIdle = ctx,
+                    waitingMiniClock = wClk,
+                    bossMode = boss,
+                    menuVisibleMask = mask,
+                    menuOrder = order,
+                    flags = payload[18].toInt() and 0xFF,
+                    reserved = 0
+                )
             )
-        )
+        } else {
+            // Backward compatibility with v1 16-byte payload (mirror of firmware/src/protocol.cpp)
+            val v1ToV2 = intArrayOf(0, 1, 5, 6, 7, 8)
+            val oldMask = payload[7].toInt() and 0x3F
+            var newMask = (1 shl 2) or (1 shl 3) or (1 shl 4)
+            for (oldId in 0 until 6) {
+                if ((oldMask and (1 shl oldId)) != 0) {
+                    newMask = newMask or (1 shl v1ToV2[oldId])
+                }
+            }
+            val newOrder = ArrayList<Int>(UI_MENU_ITEM_COUNT)
+            var insertedNew = false
+            for (i in 0 until 6) {
+                val oldId = payload[8 + i].toInt() and 0xFF
+                if (oldId >= 6) continue
+                val v2Id = v1ToV2[oldId]
+                newOrder.add(v2Id)
+                if (v2Id == 1 && !insertedNew) {
+                    newOrder.add(2)
+                    newOrder.add(3)
+                    newOrder.add(4)
+                    insertedNew = true
+                }
+            }
+            if (!insertedNew) {
+                newOrder.add(2)
+                newOrder.add(3)
+                newOrder.add(4)
+            }
+            sanitizeUiLayout(
+                UiLayoutConfig(
+                    version = 2,
+                    idleClockStyle = clk,
+                    signalStyle = sig,
+                    batteryStyle = bat,
+                    showContextOnIdle = ctx,
+                    waitingMiniClock = wClk,
+                    bossMode = boss,
+                    menuVisibleMask = newMask,
+                    menuOrder = newOrder,
+                    flags = payload[14].toInt() and 0xFF,
+                    reserved = 0
+                )
+            )
+        }
+    }
+
+    // ---- Stage 3.2 (v0.10): History, Pin, Cache Limit & Offline Notes ----
+
+    fun encodeHistoryIndexSync(items: List<HistoryIndexEntry>): ByteArray {
+        val maxItems = items.take(40)
+        val out = ByteArrayOutputStream()
+        out.write(0) // placeholder for actual count
+        var count = 0
+        for (entry in maxItems) {
+            val titleBytes = trimUtf8(entry.title, 22)
+            val entrySize = 4 + 1 + 1 + titleBytes.size
+            if (out.size() + entrySize > 1480) break
+            val id = entry.chatId.toInt()
+            out.write(id and 0xFF)
+            out.write((id ushr 8) and 0xFF)
+            out.write((id ushr 16) and 0xFF)
+            out.write((id ushr 24) and 0xFF)
+            out.write(if (entry.pinned) 1 else 0)
+            out.write(titleBytes.size)
+            if (titleBytes.isNotEmpty()) out.write(titleBytes)
+            count++
+        }
+        val arr = out.toByteArray()
+        arr[0] = count.toByte()
+        return arr
+    }
+
+    fun decodeHistoryLoadReq(payload: ByteArray): Long? {
+        if (payload.size < 4) return null
+        val buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+        return buf.int.toLong() and 0xFFFFFFFFL
+    }
+
+    fun encodeChatPinSet(chatId: Long, pinned: Boolean): ByteArray {
+        val buf = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(chatId.toInt())
+        buf.put(if (pinned) 1 else 0)
+        return buf.array()
+    }
+
+    fun decodeChatPinSet(payload: ByteArray): ChatPinPayload? {
+        if (payload.size < 5) return null
+        val buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+        val id = buf.int.toLong() and 0xFFFFFFFFL
+        val pinned = buf.get().toInt() != 0
+        return ChatPinPayload(id, pinned)
+    }
+
+    fun encodeCacheLimitSet(limitKb: Int): ByteArray {
+        val clamped = limitKb.coerceIn(CACHE_LIMIT_MIN_KB, CACHE_LIMIT_MAX_KB)
+        val buf = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putShort(clamped.toShort())
+        return buf.array()
+    }
+
+    fun encodeNoteUpsertChunks(noteId: Int, title: String, content: String): List<ByteArray> {
+        val titleBytes = trimUtf8(title, 32)
+        val contentBytes = content.toByteArray(Charsets.UTF_8)
+        val chunks = ArrayList<ByteArray>()
+
+        var offset = 0
+        var chunkIdx = 0
+        do {
+            val maxData = if (chunkIdx == 0) {
+                (1400 - 5 - titleBytes.size).coerceAtLeast(1)
+            } else {
+                1400 - 4
+            }
+            var end = (offset + maxData).coerceAtMost(contentBytes.size)
+            while (end < contentBytes.size && end > offset && (contentBytes[end].toInt() and 0xC0) == 0x80) {
+                end--
+            }
+            val dataLen = end - offset
+            val isLast = end >= contentBytes.size
+            val hdrSize = if (chunkIdx == 0) 5 + titleBytes.size else 4
+            val buf = ByteBuffer.allocate(hdrSize + dataLen).order(ByteOrder.LITTLE_ENDIAN)
+            buf.putShort((noteId and 0xFFFF).toShort())
+            buf.put((chunkIdx and 0xFF).toByte())
+            buf.put(if (isLast) 1 else 0)
+            if (chunkIdx == 0) {
+                buf.put(titleBytes.size.toByte())
+                if (titleBytes.isNotEmpty()) buf.put(titleBytes)
+            }
+            if (dataLen > 0) buf.put(contentBytes, offset, dataLen)
+            chunks.add(buf.array())
+            offset = end
+            chunkIdx++
+        } while (offset < contentBytes.size && chunkIdx < 256)
+
+        return chunks
+    }
+
+    fun encodeNoteDelete(noteId: Int): ByteArray {
+        val buf = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putShort((noteId and 0xFFFF).toShort())
+        return buf.array()
     }
 
     /**

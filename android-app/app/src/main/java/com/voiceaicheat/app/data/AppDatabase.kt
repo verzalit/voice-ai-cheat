@@ -85,9 +85,107 @@ interface ContextDao {
     suspend fun deleteSubprompt(subprompt: SubpromptEntity)
 }
 
-@Database(entities = [SubjectEntity::class, SubpromptEntity::class], version = 2, exportSchema = false)
+@Entity(tableName = "chat_sessions")
+data class ChatSessionEntity(
+    @PrimaryKey(autoGenerate = true) val id: Int = 0,
+    val title: String,
+    val subjectId: Int,
+    val subjectName: String,
+    val pinned: Boolean = false,
+    val createdAt: Long,
+    val updatedAt: Long
+)
+
+@Entity(
+    tableName = "chat_turns",
+    foreignKeys = [
+        ForeignKey(
+            entity = ChatSessionEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["chatId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index("chatId")]
+)
+data class ChatTurnEntity(
+    @PrimaryKey(autoGenerate = true) val id: Int = 0,
+    val chatId: Int,
+    val role: String, // "user" | "model"
+    val text: String,
+    val createdAt: Long
+)
+
+@Entity(tableName = "offline_notes")
+data class OfflineNoteEntity(
+    @PrimaryKey(autoGenerate = true) val id: Int = 0,
+    val title: String,
+    val content: String,
+    val updatedAt: Long
+)
+
+@Dao
+interface MemoryDao {
+    @Query("SELECT * FROM chat_sessions ORDER BY pinned DESC, updatedAt DESC")
+    fun observeChats(): Flow<List<ChatSessionEntity>>
+
+    @Query("SELECT * FROM chat_sessions ORDER BY pinned DESC, updatedAt DESC LIMIT :limit")
+    suspend fun getRecentChats(limit: Int = 40): List<ChatSessionEntity>
+
+    @Query("SELECT * FROM chat_sessions WHERE id = :id LIMIT 1")
+    suspend fun getChatById(id: Int): ChatSessionEntity?
+
+    @Insert
+    suspend fun insertChat(chat: ChatSessionEntity): Long
+
+    @Update
+    suspend fun updateChat(chat: ChatSessionEntity)
+
+    @Query("UPDATE chat_sessions SET pinned = :pinned WHERE id = :chatId")
+    suspend fun setChatPinned(chatId: Int, pinned: Boolean)
+
+    @Query("DELETE FROM chat_sessions WHERE id = :chatId")
+    suspend fun deleteChat(chatId: Int)
+
+    @Query("SELECT * FROM chat_turns WHERE chatId = :chatId ORDER BY id ASC")
+    fun observeTurns(chatId: Int): Flow<List<ChatTurnEntity>>
+
+    @Query("SELECT * FROM chat_turns WHERE chatId = :chatId ORDER BY id ASC")
+    suspend fun getTurns(chatId: Int): List<ChatTurnEntity>
+
+    @Insert
+    suspend fun insertTurn(turn: ChatTurnEntity): Long
+
+    @Query("SELECT * FROM offline_notes ORDER BY updatedAt DESC")
+    fun observeNotes(): Flow<List<OfflineNoteEntity>>
+
+    @Query("SELECT * FROM offline_notes ORDER BY updatedAt DESC")
+    suspend fun getAllNotes(): List<OfflineNoteEntity>
+
+    @Insert
+    suspend fun insertNote(note: OfflineNoteEntity): Long
+
+    @Update
+    suspend fun updateNote(note: OfflineNoteEntity)
+
+    @Delete
+    suspend fun deleteNote(note: OfflineNoteEntity)
+}
+
+@Database(
+    entities = [
+        SubjectEntity::class,
+        SubpromptEntity::class,
+        ChatSessionEntity::class,
+        ChatTurnEntity::class,
+        OfflineNoteEntity::class
+    ],
+    version = 3,
+    exportSchema = false
+)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun contextDao(): ContextDao
+    abstract fun memoryDao(): MemoryDao
 
     suspend fun seedDefaultsIfEmpty() {
         val dao = contextDao()
@@ -181,6 +279,47 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `chat_sessions` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `subjectId` INTEGER NOT NULL,
+                        `subjectName` TEXT NOT NULL,
+                        `pinned` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `chat_turns` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `chatId` INTEGER NOT NULL,
+                        `role` TEXT NOT NULL,
+                        `text` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        FOREIGN KEY(`chatId`) REFERENCES `chat_sessions`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_chat_turns_chatId` ON `chat_turns` (`chatId`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `offline_notes` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `content` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -191,7 +330,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "voice_ai_cheat.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build().also { INSTANCE = it }
             }
         }

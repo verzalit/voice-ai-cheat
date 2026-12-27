@@ -33,6 +33,9 @@ import com.voiceaicheat.app.audio.ImaAdpcmDecoder
 import com.voiceaicheat.app.audio.PhoneMicRecorder
 import com.voiceaicheat.app.data.AppDatabase
 import com.voiceaicheat.app.data.AppSettings
+import com.voiceaicheat.app.data.ChatSessionEntity
+import com.voiceaicheat.app.data.ChatTurnEntity
+import com.voiceaicheat.app.data.OfflineNoteEntity
 import com.voiceaicheat.app.data.SettingsStore
 import com.voiceaicheat.app.data.SubjectEntity
 import com.voiceaicheat.app.data.SubjectWithSubprompts
@@ -64,14 +67,20 @@ enum class BleConnectionState {
 }
 
 sealed class BleDeviceEvent {
-    data class AudioStarted(val sessionId: Long) : BleDeviceEvent()
+    data class AudioStarted(
+        val sessionId: Long,
+        val continueChat: Boolean = false,
+        val chatId: Long = 0L
+    ) : BleDeviceEvent()
     data class AudioRecorded(
         val sessionId: Long,
         val rawSamples: ShortArray,
         val sampleRate: Int,
         val codec: Int,
         val stats: ImaAdpcmDecoder.PcmStats,
-        val asSubpromptSubjectId: Int?
+        val asSubpromptSubjectId: Int?,
+        val continueChat: Boolean = false,
+        val chatId: Long = 0L
     ) : BleDeviceEvent()
     data object AudioCancelled : BleDeviceEvent()
     data class ContextSelected(val subjectId: Int, val subpromptId: Int) : BleDeviceEvent()
@@ -148,6 +157,15 @@ class BleForegroundService : Service() {
     private val _uiLayout = MutableStateFlow(ProtocolCodec.UiLayoutConfig())
     val uiLayout: StateFlow<ProtocolCodec.UiLayoutConfig> = _uiLayout.asStateFlow()
 
+    private val _chats = MutableStateFlow<List<ChatSessionEntity>>(emptyList())
+    val chats: StateFlow<List<ChatSessionEntity>> = _chats.asStateFlow()
+
+    private val _notes = MutableStateFlow<List<OfflineNoteEntity>>(emptyList())
+    val notes: StateFlow<List<OfflineNoteEntity>> = _notes.asStateFlow()
+
+    private val _activeChatId = MutableStateFlow<Int?>(null)
+    val activeChatId: StateFlow<Int?> = _activeChatId.asStateFlow()
+
     private val _events = MutableSharedFlow<BleDeviceEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<BleDeviceEvent> = _events.asSharedFlow()
 
@@ -161,6 +179,10 @@ class BleForegroundService : Service() {
     private var activeRecordingSessionId = 0L
     private var pendingPreviewSessionId = 0L
     private var pendingPreviewText: String? = null
+    private var pendingPreviewContinue = false
+    private var pendingPreviewChatId = 0L
+    private var currentContinueChat = false
+    private var currentTargetChatId = 0L
     private var answerSeq = 1L
 
     private var btAdapter: BluetoothAdapter? = null
@@ -433,6 +455,19 @@ class BleForegroundService : Service() {
             }
         }
         serviceScope.launch {
+            db.memoryDao().observeChats().collect { list ->
+                _chats.value = list
+                if (_uiState.value.connectionState == BleConnectionState.READY) {
+                    sendHistoryIndexSync(list)
+                }
+            }
+        }
+        serviceScope.launch {
+            db.memoryDao().observeNotes().collect { list ->
+                _notes.value = list
+            }
+        }
+        serviceScope.launch {
             _events.collect { ev -> handleDeviceEvent(ev) }
         }
     }
@@ -470,12 +505,115 @@ class BleForegroundService : Service() {
 
     fun confirmPendingQuery() {
         val txt = pendingPreviewText
+        val cont = pendingPreviewContinue
+        val cid = pendingPreviewChatId
         pendingPreviewSessionId = 0L
         pendingPreviewText = null
+        pendingPreviewContinue = false
+        pendingPreviewChatId = 0L
         _queryState.update { it.copy(awaitingConfirm = false) }
         if (!txt.isNullOrBlank()) {
             // Send verified text only (matches ESP32 OK button)
-            runStreamQuery(questionText = txt, wavBytes = null)
+            runStreamQuery(questionText = txt, wavBytes = null, continueChat = cont, targetChatId = cid)
+        }
+    }
+
+    fun observeChatTurns(chatId: Int): kotlinx.coroutines.flow.Flow<List<ChatTurnEntity>> {
+        return db.memoryDao().observeTurns(chatId)
+    }
+
+    fun openChatOnOled(chatId: Int) {
+        serviceScope.launch {
+            val chat = db.memoryDao().getChatById(chatId) ?: return@launch
+            val turns = db.memoryDao().getTurns(chatId)
+            val lastModel = turns.lastOrNull { it.role == "model" }?.text ?: return@launch
+            val lastUser = turns.lastOrNull { it.role == "user" }?.text.orEmpty()
+            _activeChatId.value = chatId
+
+            val ansId = answerSeq++
+            _queryState.update {
+                it.copy(
+                    lastQuestion = lastUser.ifBlank { chat.title },
+                    feedItems = emptyList(),
+                    awaitingConfirm = false,
+                    queryStatus = "Загружен чат: ${chat.title}"
+                )
+            }
+            sendStreamStart(ansId, chatId.toLong())
+
+            var bitmapIdx = 0
+            val dispatcher = HybridStreamDispatcher(
+                onText = { txt ->
+                    appendFeedText(txt)
+                    sendStreamTextChunk(ansId, txt)
+                },
+                onBitmap = { bmp, enc, label ->
+                    val idx = bitmapIdx++
+                    _queryState.update { st ->
+                        st.copy(feedItems = st.feedItems + HybridFeedItem.BitmapBlock(bmp, label, enc.rleBytes.size))
+                    }
+                    sendStreamBitmapRle(ansId, idx, enc.width, enc.height, enc.rleBytes)
+                }
+            )
+            dispatcher.feedDelta(lastModel)
+            dispatcher.finish()
+            sendStreamEnd(ansId, ok = true, title = chat.title)
+        }
+    }
+
+    fun togglePinChat(chatId: Int) {
+        serviceScope.launch {
+            val chat = db.memoryDao().getChatById(chatId) ?: return@launch
+            val nextPin = !chat.pinned
+            db.memoryDao().setChatPinned(chatId, nextPin)
+            sendChatPinSet(chatId.toLong(), nextPin)
+        }
+    }
+
+    fun deleteChat(chatId: Int) {
+        serviceScope.launch {
+            db.memoryDao().deleteChat(chatId)
+            if (_activeChatId.value == chatId) {
+                _activeChatId.value = null
+            }
+        }
+    }
+
+    fun setChatCacheLimitKb(kb: Int) {
+        val clamped = kb.coerceIn(ProtocolCodec.CACHE_LIMIT_MIN_KB, ProtocolCodec.CACHE_LIMIT_MAX_KB)
+        val updated = _settings.value.copy(chatCacheLimitKb = clamped)
+        _settings.value = updated
+        settingsStore.save(updated)
+        sendCacheLimitSet(clamped)
+        _queryState.update { it.copy(queryStatus = "Лимит кэша на плате: ${clamped} КБ") }
+    }
+
+    fun saveNote(note: OfflineNoteEntity) {
+        serviceScope.launch {
+            val savedId = if (note.id == 0) {
+                db.memoryDao().insertNote(note.copy(updatedAt = System.currentTimeMillis())).toInt()
+            } else {
+                db.memoryDao().updateNote(note.copy(updatedAt = System.currentTimeMillis()))
+                note.id
+            }
+            sendNoteUpsert(savedId, note.title, note.content)
+        }
+    }
+
+    fun deleteNote(note: OfflineNoteEntity) {
+        serviceScope.launch {
+            db.memoryDao().deleteNote(note)
+            sendNoteDelete(note.id)
+        }
+    }
+
+    fun syncAllNotesToEsp32() {
+        serviceScope.launch {
+            val all = db.memoryDao().getAllNotes()
+            for (n in all) {
+                sendNoteUpsert(n.id, n.title, n.content)
+            }
+            _queryState.update { it.copy(queryStatus = "Синхронизировано заметок: ${all.size}") }
         }
     }
 
@@ -595,6 +733,9 @@ class BleForegroundService : Service() {
                 syncContextToEsp32()
                 sendTimeSync()
                 sendUiLayoutGet()
+                sendCacheLimitSet(_settings.value.chatCacheLimitKb)
+                sendHistoryIndexSync(_chats.value)
+                syncAllNotesToEsp32()
             }
 
             is BleDeviceEvent.ConfigSynced -> {
@@ -650,11 +791,15 @@ class BleForegroundService : Service() {
 
             is BleDeviceEvent.PromptConfirmed -> {
                 val text = pendingPreviewText
+                val cont = pendingPreviewContinue
+                val cid = pendingPreviewChatId
                 pendingPreviewSessionId = 0L
                 pendingPreviewText = null
+                pendingPreviewContinue = false
+                pendingPreviewChatId = 0L
                 _queryState.update { it.copy(awaitingConfirm = false) }
                 if (ev.confirmed && !text.isNullOrBlank()) {
-                    runStreamQuery(questionText = text, wavBytes = null)
+                    runStreamQuery(questionText = text, wavBytes = null, continueChat = cont, targetChatId = cid)
                 } else {
                     _queryState.update { it.copy(queryStatus = "Отправка отменена") }
                 }
@@ -700,9 +845,18 @@ class BleForegroundService : Service() {
                     val st = _uiState.value
                     val modeNow = if (st.configSynced) st.config.queryMode else curSettings.queryMode
                     when (modeNow) {
-                        ProtocolCodec.QUERY_MODE_VERIFY -> runVerifyMode(ev.sessionId, normWav, autoSendSec = 0)
-                        ProtocolCodec.QUERY_MODE_VERIFY_AUTO_2S -> runVerifyMode(ev.sessionId, normWav, autoSendSec = 2)
-                        else -> runTurboVoiceQuery(ev.sessionId, normWav)
+                        ProtocolCodec.QUERY_MODE_VERIFY -> runVerifyMode(
+                            ev.sessionId, normWav, autoSendSec = 0,
+                            continueChat = ev.continueChat, targetChatId = ev.chatId
+                        )
+                        ProtocolCodec.QUERY_MODE_VERIFY_AUTO_2S -> runVerifyMode(
+                            ev.sessionId, normWav, autoSendSec = 2,
+                            continueChat = ev.continueChat, targetChatId = ev.chatId
+                        )
+                        else -> runTurboVoiceQuery(
+                            ev.sessionId, normWav,
+                            continueChat = ev.continueChat, targetChatId = ev.chatId
+                        )
                     }
                 }
             }
@@ -743,13 +897,18 @@ class BleForegroundService : Service() {
         )
     }
 
-    private fun runTurboVoiceQuery(sessionId: Long, wavBytes: ByteArray) {
+    private fun runTurboVoiceQuery(
+        sessionId: Long,
+        wavBytes: ByteArray,
+        continueChat: Boolean = false,
+        targetChatId: Long = 0L
+    ) {
         val s = _settings.value
         val useGroq = (s.sttEngine == SettingsStore.STT_ENGINE_GROQ_TURBO ||
             s.sttEngine == SettingsStore.STT_ENGINE_GROQ_V3) &&
             s.groqApiKey.isNotBlank()
         if (!useGroq) {
-            runStreamQuery(questionText = null, wavBytes = wavBytes)
+            runStreamQuery(questionText = null, wavBytes = wavBytes, continueChat = continueChat, targetChatId = targetChatId)
             return
         }
         activeQueryJob?.cancel()
@@ -768,16 +927,22 @@ class BleForegroundService : Service() {
                     return@onSuccess
                 }
                 _queryState.update { it.copy(lastQuestion = text) }
-                runStreamQuery(questionText = text, wavBytes = null)
+                runStreamQuery(questionText = text, wavBytes = null, continueChat = continueChat, targetChatId = targetChatId)
             }.onFailure { err ->
                 val shortErr = err.message ?: "Ошибка STT"
                 _queryState.update { it.copy(queryStatus = "$shortErr → аудио Gemini") }
-                runStreamQuery(questionText = null, wavBytes = wavBytes)
+                runStreamQuery(questionText = null, wavBytes = wavBytes, continueChat = continueChat, targetChatId = targetChatId)
             }
         }
     }
 
-    private fun runVerifyMode(sessionId: Long, wavBytes: ByteArray, autoSendSec: Int) {
+    private fun runVerifyMode(
+        sessionId: Long,
+        wavBytes: ByteArray,
+        autoSendSec: Int,
+        continueChat: Boolean = false,
+        targetChatId: Long = 0L
+    ) {
         activeQueryJob?.cancel()
         _queryState.update { it.copy(queryStatus = "Распознавание речи...") }
         activeQueryJob = serviceScope.launch {
@@ -793,6 +958,8 @@ class BleForegroundService : Service() {
                 }
                 pendingPreviewSessionId = sessionId
                 pendingPreviewText = text
+                pendingPreviewContinue = continueChat
+                pendingPreviewChatId = targetChatId
                 _queryState.update {
                     it.copy(
                         awaitingConfirm = true,
@@ -830,7 +997,12 @@ class BleForegroundService : Service() {
         }
     }
 
-    private fun runStreamQuery(questionText: String?, wavBytes: ByteArray?) {
+    private fun runStreamQuery(
+        questionText: String?,
+        wavBytes: ByteArray?,
+        continueChat: Boolean = false,
+        targetChatId: Long = 0L
+    ) {
         activeQueryJob?.cancel()
         val ctx = activeContextInfo()
         val s = _settings.value
@@ -843,27 +1015,66 @@ class BleForegroundService : Service() {
                 awaitingConfirm = false,
                 lastTtftMs = null,
                 lastModelUsed = "",
-                queryStatus = "Gemini думает..."
+                queryStatus = if (continueChat) "Продолжение диалога..." else "Gemini думает..."
             )
         }
-        sendStreamStart(ansId)
-
-        var bitmapIdx = 0
-        val dispatcher = HybridStreamDispatcher(
-            onText = { txt ->
-                appendFeedText(txt)
-                sendStreamTextChunk(ansId, txt)
-            },
-            onBitmap = { bmp, enc, label ->
-                val idx = bitmapIdx++
-                _queryState.update { st ->
-                    st.copy(feedItems = st.feedItems + HybridFeedItem.BitmapBlock(bmp, label, enc.rleBytes.size))
-                }
-                sendStreamBitmapRle(ansId, idx, enc.width, enc.height, enc.rleBytes)
-            }
-        )
 
         activeQueryJob = serviceScope.launch {
+            val nowMs = System.currentTimeMillis()
+            val requestedChatId = if (continueChat) {
+                when {
+                    targetChatId > 0L -> targetChatId.toInt()
+                    _activeChatId.value != null -> _activeChatId.value!!
+                    else -> 0
+                }
+            } else 0
+
+            val existingChat = if (requestedChatId > 0) db.memoryDao().getChatById(requestedChatId) else null
+            val chatId: Int
+            val chatTitle: String
+            val historyTurns: List<Pair<String, String>>
+
+            if (existingChat != null) {
+                chatId = existingChat.id
+                chatTitle = existingChat.title
+                historyTurns = db.memoryDao().getTurns(chatId).map { it.role to it.text }
+            } else {
+                chatTitle = if (!questionText.isNullOrBlank()) {
+                    questionText.trim().take(28)
+                } else {
+                    "Голосовой вопрос"
+                }
+                chatId = db.memoryDao().insertChat(
+                    ChatSessionEntity(
+                        title = chatTitle,
+                        subjectId = s.activeSubjectId,
+                        subjectName = ctx.subjectName.orEmpty(),
+                        pinned = false,
+                        createdAt = nowMs,
+                        updatedAt = nowMs
+                    )
+                ).toInt()
+                historyTurns = emptyList()
+            }
+            _activeChatId.value = chatId
+
+            sendStreamStart(ansId, chatId.toLong())
+
+            var bitmapIdx = 0
+            val dispatcher = HybridStreamDispatcher(
+                onText = { txt ->
+                    appendFeedText(txt)
+                    sendStreamTextChunk(ansId, txt)
+                },
+                onBitmap = { bmp, enc, label ->
+                    val idx = bitmapIdx++
+                    _queryState.update { st ->
+                        st.copy(feedItems = st.feedItems + HybridFeedItem.BitmapBlock(bmp, label, enc.rleBytes.size))
+                    }
+                    sendStreamBitmapRle(ansId, idx, enc.width, enc.height, enc.rleBytes)
+                }
+            )
+
             val res = gemini.streamAnswer(
                 apiKey = s.apiKey,
                 primaryModel = s.primaryModel,
@@ -875,6 +1086,7 @@ class BleForegroundService : Service() {
                 subpromptInstruction = ctx.subpromptInstruction,
                 questionText = questionText,
                 wavBytes = wavBytes,
+                historyTurns = historyTurns,
                 onStatus = { st -> _queryState.update { it.copy(queryStatus = st) } },
                 onTtft = { ms -> _queryState.update { it.copy(lastTtftMs = ms) } },
                 onChunk = { chunk -> dispatcher.feedDelta(chunk) }
@@ -891,8 +1103,25 @@ class BleForegroundService : Service() {
                     sendDisplayText("Не расслышал")
                 } else {
                     dispatcher.finish()
+                    val tNow = System.currentTimeMillis()
+                    val userText = questionText?.trim().orEmpty().ifBlank { "Голосовой вопрос" }
+                    db.memoryDao().insertTurn(
+                        ChatTurnEntity(chatId = chatId, role = "user", text = userText, createdAt = tNow)
+                    )
+                    db.memoryDao().insertTurn(
+                        ChatTurnEntity(chatId = chatId, role = "model", text = sr.fullText, createdAt = tNow)
+                    )
+                    val curChat = db.memoryDao().getChatById(chatId)
+                    val finalTitle = if (curChat != null && curChat.title == "Голосовой вопрос" && sr.fullText.isNotBlank()) {
+                        sr.fullText.lineSequence().firstOrNull { it.isNotBlank() }?.take(28) ?: curChat.title
+                    } else {
+                        curChat?.title ?: chatTitle
+                    }
+                    if (curChat != null) {
+                        db.memoryDao().updateChat(curChat.copy(title = finalTitle, updatedAt = tNow))
+                    }
                     _queryState.update { it.copy(lastModelUsed = sr.modelUsed, queryStatus = "Готово") }
-                    sendStreamEnd(ansId, ok = true)
+                    sendStreamEnd(ansId, ok = true, title = finalTitle)
                 }
             }.onFailure { err ->
                 if (ansId != answerSeq - 1L) return@onFailure
@@ -904,7 +1133,7 @@ class BleForegroundService : Service() {
                     )
                 }
                 val errId = answerSeq++
-                sendStreamStart(errId)
+                sendStreamStart(errId, 0L)
                 sendStreamTextChunk(errId, shortErr)
                 sendStreamEnd(errId, ok = false)
             }
@@ -1015,8 +1244,8 @@ class BleForegroundService : Service() {
         enqueueFrame(ProtocolCodec.TYPE_PROMPT_PREVIEW, ProtocolCodec.encodePromptPreview(autoSendSec, text), onSent)
     }
 
-    fun sendStreamStart(answerId: Long) {
-        enqueueFrame(ProtocolCodec.TYPE_STREAM_START, ProtocolCodec.encodeStreamStart(answerId))
+    fun sendStreamStart(answerId: Long, chatId: Long = 0L) {
+        enqueueFrame(ProtocolCodec.TYPE_STREAM_START, ProtocolCodec.encodeStreamStart(answerId, chatId))
     }
 
     fun sendStreamTextChunk(answerId: Long, text: String) {
@@ -1058,8 +1287,34 @@ class BleForegroundService : Service() {
         enqueueFrame(ProtocolCodec.TYPE_STREAM_BITMAP_RLE, payload, preferNoResponse = false)
     }
 
-    fun sendStreamEnd(answerId: Long, ok: Boolean) {
-        enqueueFrame(ProtocolCodec.TYPE_STREAM_END, ProtocolCodec.encodeStreamEnd(answerId, ok))
+    fun sendStreamEnd(answerId: Long, ok: Boolean, title: String = "") {
+        enqueueFrame(ProtocolCodec.TYPE_STREAM_END, ProtocolCodec.encodeStreamEnd(answerId, ok, title))
+    }
+
+    fun sendHistoryIndexSync(items: List<ChatSessionEntity> = _chats.value) {
+        val entries = items.take(40).map {
+            ProtocolCodec.HistoryIndexEntry(chatId = it.id.toLong(), pinned = it.pinned, title = it.title)
+        }
+        enqueueFrame(ProtocolCodec.TYPE_HISTORY_INDEX_SYNC, ProtocolCodec.encodeHistoryIndexSync(entries))
+    }
+
+    fun sendChatPinSet(chatId: Long, pinned: Boolean) {
+        enqueueFrame(ProtocolCodec.TYPE_CHAT_PIN_SET, ProtocolCodec.encodeChatPinSet(chatId, pinned))
+    }
+
+    fun sendCacheLimitSet(limitKb: Int) {
+        enqueueFrame(ProtocolCodec.TYPE_CACHE_LIMIT_SET, ProtocolCodec.encodeCacheLimitSet(limitKb))
+    }
+
+    fun sendNoteUpsert(noteId: Int, title: String, content: String) {
+        val chunks = ProtocolCodec.encodeNoteUpsertChunks(noteId, title, content)
+        for (c in chunks) {
+            enqueueFrame(ProtocolCodec.TYPE_NOTE_UPSERT, c, preferNoResponse = false)
+        }
+    }
+
+    fun sendNoteDelete(noteId: Int) {
+        enqueueFrame(ProtocolCodec.TYPE_NOTE_DELETE, ProtocolCodec.encodeNoteDelete(noteId))
     }
 
     fun sendDisplayText(text: String) {
@@ -1281,11 +1536,13 @@ class BleForegroundService : Service() {
                     localSessionSeq++
                     sid = if (start.sessionId > 0L) start.sessionId else localSessionSeq
                     currentSessionId = sid
+                    currentContinueChat = start.continueChat
+                    currentTargetChatId = start.chatId
                     currentChunks = 0
                     currentBytes = 0
                     recStartMs = System.currentTimeMillis()
                 }
-                Log.i(DIAG_TAG, "AUDIO_START sid=$sid rate=${start.sampleRate} codec=${start.codec} block=${start.blockSamples}")
+                Log.i(DIAG_TAG, "AUDIO_START sid=$sid rate=${start.sampleRate} codec=${start.codec} block=${start.blockSamples} cont=${start.continueChat} chat=${start.chatId}")
                 _uiState.update {
                     it.copy(
                         isRecording = true,
@@ -1297,7 +1554,7 @@ class BleForegroundService : Service() {
                         recCancelled = false
                     )
                 }
-                _events.tryEmit(BleDeviceEvent.AudioStarted(sid))
+                _events.tryEmit(BleDeviceEvent.AudioStarted(sid, start.continueChat, start.chatId))
             }
 
             ProtocolCodec.TYPE_AUDIO_CHUNK -> {
@@ -1391,7 +1648,11 @@ class BleForegroundService : Service() {
                 }
 
                 if (trimmedSamplesOut != null && !stop.cancelled) {
-                    _events.tryEmit(BleDeviceEvent.AudioRecorded(sid, trimmedSamplesOut, rate, codecNow, pcmStats, asSubprompt))
+                    val cont = synchronized(pcmSamples) { currentContinueChat }
+                    val cid = synchronized(pcmSamples) { currentTargetChatId }
+                    _events.tryEmit(
+                        BleDeviceEvent.AudioRecorded(sid, trimmedSamplesOut, rate, codecNow, pcmStats, asSubprompt, cont, cid)
+                    )
                 } else {
                     _events.tryEmit(BleDeviceEvent.AudioCancelled)
                 }
@@ -1437,6 +1698,22 @@ class BleForegroundService : Service() {
                         batMv = tel.batMv,
                         batPct = tel.batPct
                     )
+                }
+            }
+
+            ProtocolCodec.TYPE_HISTORY_LOAD_REQ -> {
+                val reqChatId = ProtocolCodec.decodeHistoryLoadReq(frame.payload) ?: return
+                Log.i(DIAG_TAG, "HISTORY_LOAD_REQ chatId=$reqChatId")
+                if (reqChatId > 0L) {
+                    openChatOnOled(reqChatId.toInt())
+                }
+            }
+
+            ProtocolCodec.TYPE_CHAT_PIN_SET -> {
+                val pin = ProtocolCodec.decodeChatPinSet(frame.payload) ?: return
+                Log.i(DIAG_TAG, "CHAT_PIN_SET chatId=${pin.chatId} pinned=${pin.pinned}")
+                serviceScope.launch {
+                    db.memoryDao().setChatPinned(pin.chatId.toInt(), pin.pinned)
                 }
             }
         }

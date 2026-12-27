@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.List
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.DateRange
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -29,10 +30,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
+import com.voiceaicheat.app.ble.BleConnectionState
 import com.voiceaicheat.app.ble.BleForegroundService
 import com.voiceaicheat.app.ble.BleUiState
 import com.voiceaicheat.app.ble.QueryUiState
 import com.voiceaicheat.app.data.AppSettings
+import com.voiceaicheat.app.data.ChatSessionEntity
+import com.voiceaicheat.app.data.OfflineNoteEntity
 import com.voiceaicheat.app.data.SubjectWithSubprompts
 import com.voiceaicheat.app.protocol.ProtocolCodec
 import com.voiceaicheat.app.render.RenderFonts
@@ -40,10 +44,12 @@ import com.voiceaicheat.app.ui.components.AmoledGlassBackdrop
 import com.voiceaicheat.app.ui.components.FloatingGlassNavBar
 import com.voiceaicheat.app.ui.components.GlassNavItem
 import com.voiceaicheat.app.ui.screens.HomeScreen
+import com.voiceaicheat.app.ui.screens.MemoryScreen
 import com.voiceaicheat.app.ui.screens.SettingsScreen
 import com.voiceaicheat.app.ui.screens.SubjectsScreen
 import com.voiceaicheat.app.ui.theme.VoiceAiGlassTheme
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 
 /**
  * Thin reactive UI layer bound to BleForegroundService (single source of truth).
@@ -59,6 +65,9 @@ class MainActivity : ComponentActivity() {
     private val fallbackSettings = MutableStateFlow(AppSettings())
     private val fallbackSubjects = MutableStateFlow<List<SubjectWithSubprompts>>(emptyList())
     private val fallbackUiLayout = MutableStateFlow(ProtocolCodec.UiLayoutConfig())
+    private val fallbackChats = MutableStateFlow<List<ChatSessionEntity>>(emptyList())
+    private val fallbackNotes = MutableStateFlow<List<OfflineNoteEntity>>(emptyList())
+    private val fallbackActiveChatId = MutableStateFlow<Int?>(null)
 
     private val permissionsGranted = mutableStateOf(false)
     private var currentTab by mutableIntStateOf(0)
@@ -99,6 +108,7 @@ class MainActivity : ComponentActivity() {
 
         val navItems = listOf(
             GlassNavItem("Главная", Icons.Rounded.Home),
+            GlassNavItem("Память", Icons.Rounded.DateRange),
             GlassNavItem("Предметы", Icons.AutoMirrored.Rounded.List),
             GlassNavItem("Настройки", Icons.Rounded.Settings)
         )
@@ -110,6 +120,9 @@ class MainActivity : ComponentActivity() {
             val appSettings by (svc?.settings ?: fallbackSettings).collectAsState()
             val subjects by (svc?.subjects ?: fallbackSubjects).collectAsState()
             val uiLayout by (svc?.uiLayout ?: fallbackUiLayout).collectAsState()
+            val chats by (svc?.chats ?: fallbackChats).collectAsState()
+            val notes by (svc?.notes ?: fallbackNotes).collectAsState()
+            val activeChatId by (svc?.activeChatId ?: fallbackActiveChatId).collectAsState()
 
             VoiceAiGlassTheme {
                 AmoledGlassBackdrop {
@@ -138,7 +151,25 @@ class MainActivity : ComponentActivity() {
                                 onSendTextQuestion = { q -> bleServiceState.value?.sendTextQuestion(q) }
                             )
 
-                            1 -> SubjectsScreen(
+                            1 -> MemoryScreen(
+                                chats = chats,
+                                notes = notes,
+                                activeChatId = activeChatId,
+                                cacheLimitKb = appSettings.chatCacheLimitKb,
+                                isBoardReady = bleState.connectionState == BleConnectionState.READY,
+                                observeChatTurns = { chatId ->
+                                    bleServiceState.value?.observeChatTurns(chatId) ?: emptyFlow()
+                                },
+                                onOpenChatOnOled = { chatId -> bleServiceState.value?.openChatOnOled(chatId) },
+                                onTogglePinChat = { chatId -> bleServiceState.value?.togglePinChat(chatId) },
+                                onDeleteChat = { chatId -> bleServiceState.value?.deleteChat(chatId) },
+                                onApplyCacheLimitKb = { kb -> bleServiceState.value?.setChatCacheLimitKb(kb) },
+                                onSaveNote = { note -> bleServiceState.value?.saveNote(note) },
+                                onDeleteNote = { note -> bleServiceState.value?.deleteNote(note) },
+                                onSyncAllNotes = { bleServiceState.value?.syncAllNotesToEsp32() }
+                            )
+
+                            2 -> SubjectsScreen(
                                 subjects = subjects,
                                 dictatingSubjectId = queryState.dictatingSubjectId,
                                 onSaveSubject = { entity -> bleServiceState.value?.saveSubject(entity) },

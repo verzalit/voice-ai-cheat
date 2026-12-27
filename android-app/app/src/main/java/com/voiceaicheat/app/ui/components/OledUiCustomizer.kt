@@ -53,6 +53,9 @@ import java.util.Locale
 private val MENU_ITEM_LABELS = listOf(
     "Предмет",
     "Подпромпт",
+    "История",
+    "Закрепить чат",
+    "Заметки",
     "+ Подпр. голосом",
     "Режим запроса",
     "Яркость OLED",
@@ -252,24 +255,31 @@ fun OledUiCustomizer(
                     0 -> { // IDLE
                         drawOledStatusBar(showCenterClock = draft.idleClockStyle == 2, miniClock = false)
                         if (draft.idleClockStyle == 1) {
-                            drawText(
-                                measurer,
-                                clockStr,
-                                Offset(26f * sx, 16f * sy),
-                                style = TextStyle(
-                                    color = Color.White,
-                                    fontSize = 30.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = FontFamily.Monospace
-                                )
+                            val clkStyle = TextStyle(
+                                color = Color.White,
+                                fontSize = 30.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace
                             )
+                            val clkSize = measurer.measure(clockStr, style = clkStyle).size
+                            val clkX = ((size.width - clkSize.width) / 2f).coerceAtLeast(0f)
+                            drawText(measurer, clockStr, Offset(clkX, 11f * sy), style = clkStyle)
                         }
                         if (draft.showContextOnIdle == 1) {
+                            val ctxStyle = TextStyle(color = Color.White, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                            val subjW = measurer.measure("Математика", style = ctxStyle).size.width
+                            val subpW = measurer.measure("Шаги", style = ctxStyle).size.width
                             drawText(
                                 measurer,
-                                "Математика · Шаги",
-                                Offset(16f * sx, 47f * sy),
-                                style = TextStyle(color = Color.White, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                                "Математика",
+                                Offset(((size.width - subjW) / 2f).coerceAtLeast(0f), 40f * sy),
+                                style = ctxStyle
+                            )
+                            drawText(
+                                measurer,
+                                "Шаги",
+                                Offset(((size.width - subpW) / 2f).coerceAtLeast(0f), 51f * sy),
+                                style = ctxStyle
                             )
                         }
                         drawHighlight(selectedZone, sx, sy, dash)
@@ -312,31 +322,28 @@ fun OledUiCustomizer(
                         }
                     }
 
-                    2 -> { // MENU preview with ✓ and 📌 icons
+                    2 -> { // MENU preview (v2: no checkmark in root menu, 📌 only on id == 3 "Закрепить чат")
                         val visibleIds = draft.menuOrder.filter { (draft.menuVisibleMask and (1 shl it)) != 0 }
                         visibleIds.take(5).forEachIndexed { row, id ->
                             val y = row * 12f * sy
                             val sel = row == 0
                             if (sel) drawRect(Color.White, Offset(0f, y), Size(size.width, 12f * sy))
+                            val iconColor = if (sel) Color.Black else Color.White
+                            val textX = if (id == 3) 10f * sx else 3f * sx
+                            if (id == 3) {
+                                drawRect(iconColor, Offset(3f * sx, y + 2f * sy), Size(4f * sx, 4f * sy))
+                                drawLine(iconColor, Offset(5f * sx, y + 6f * sy), Offset(5f * sx, y + 9f * sy), 1.5f)
+                            }
                             drawText(
                                 measurer,
                                 MENU_ITEM_LABELS[id],
-                                Offset(10f * sx, y + 1f * sy),
+                                Offset(textX, y + 1f * sy),
                                 style = TextStyle(
-                                    color = if (sel) Color.Black else Color.White,
+                                    color = iconColor,
                                     fontSize = 10.sp,
                                     fontFamily = FontFamily.Monospace
                                 )
                             )
-                            // Show tiny ✓ on row 0 and 📌 on row 1 to demonstrate Stage 3.1 sprites
-                            val iconColor = if (sel) Color.Black else Color.White
-                            if (row == 0) {
-                                drawLine(iconColor, Offset(2f * sx, y + 6f * sy), Offset(4f * sx, y + 8f * sy), 2f)
-                                drawLine(iconColor, Offset(4f * sx, y + 8f * sy), Offset(8f * sx, y + 3f * sy), 2f)
-                            } else if (row == 1) {
-                                drawRect(iconColor, Offset(3f * sx, y + 2f * sy), Size(4f * sx, 4f * sy))
-                                drawLine(iconColor, Offset(5f * sx, y + 6f * sy), Offset(5f * sx, y + 9f * sy), 1.5f)
-                            }
                         }
                     }
 
@@ -392,7 +399,7 @@ fun OledUiCustomizer(
                             accent = GlassColors.Cyan,
                             onClick = {
                                 val toggled = draft.menuVisibleMask xor (1 shl id)
-                                if ((toggled and 0x3F) != 0) {
+                                if ((toggled and ProtocolCodec.UI_MENU_DEFAULT_MASK) != 0) {
                                     draft = draft.copy(menuVisibleMask = toggled)
                                 }
                             },

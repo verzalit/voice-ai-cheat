@@ -22,7 +22,8 @@ data class AppSettings(
     val scrollLines: Int = 2,
     val wordWrapMode: Int = ProtocolCodec.WORD_WRAP_BY_WORD,
     val activeSubjectId: Int = 1,
-    val activeSubpromptId: Int = ProtocolCodec.ID_NONE
+    val activeSubpromptId: Int = ProtocolCodec.ID_NONE,
+    val chatCacheLimitKb: Int = ProtocolCodec.CACHE_LIMIT_DEFAULT_KB
 )
 
 /**
@@ -67,7 +68,9 @@ class SettingsStore(context: Context) {
             scrollLines = prefs.getInt(KEY_SCROLL_LINES, 2).coerceIn(1, 6),
             wordWrapMode = prefs.getInt(KEY_WORD_WRAP_MODE, ProtocolCodec.WORD_WRAP_BY_WORD).coerceIn(0, 1),
             activeSubjectId = prefs.getInt(KEY_ACTIVE_SUBJECT, 1),
-            activeSubpromptId = prefs.getInt(KEY_ACTIVE_SUBPROMPT, ProtocolCodec.ID_NONE)
+            activeSubpromptId = prefs.getInt(KEY_ACTIVE_SUBPROMPT, ProtocolCodec.ID_NONE),
+            chatCacheLimitKb = prefs.getInt(KEY_CACHE_LIMIT_KB, ProtocolCodec.CACHE_LIMIT_DEFAULT_KB)
+                .coerceIn(ProtocolCodec.CACHE_LIMIT_MIN_KB, ProtocolCodec.CACHE_LIMIT_MAX_KB)
         )
     }
 
@@ -89,14 +92,19 @@ class SettingsStore(context: Context) {
             .putInt(KEY_WORD_WRAP_MODE, settings.wordWrapMode.coerceIn(0, 1))
             .putInt(KEY_ACTIVE_SUBJECT, settings.activeSubjectId)
             .putInt(KEY_ACTIVE_SUBPROMPT, settings.activeSubpromptId)
+            .putInt(
+                KEY_CACHE_LIMIT_KB,
+                settings.chatCacheLimitKb.coerceIn(ProtocolCodec.CACHE_LIMIT_MIN_KB, ProtocolCodec.CACHE_LIMIT_MAX_KB)
+            )
             .apply()
     }
 
     fun loadUiLayout(): ProtocolCodec.UiLayoutConfig {
         val hex = prefs.getString(KEY_UI_LAYOUT_HEX, null) ?: return ProtocolCodec.UiLayoutConfig()
-        if (hex.length != 32) return ProtocolCodec.UiLayoutConfig()
+        if (hex.length != 40 && hex.length != 32) return ProtocolCodec.UiLayoutConfig()
         return try {
-            val bytes = ByteArray(16) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+            val byteCount = hex.length / 2
+            val bytes = ByteArray(byteCount) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
             ProtocolCodec.decodeUiLayout(bytes) ?: ProtocolCodec.UiLayoutConfig()
         } catch (_: Exception) {
             ProtocolCodec.UiLayoutConfig()
@@ -127,6 +135,7 @@ class SettingsStore(context: Context) {
         private const val KEY_UI_LAYOUT_HEX = "ui_layout_hex"
         private const val KEY_ACTIVE_SUBJECT = "active_subject_id"
         private const val KEY_ACTIVE_SUBPROMPT = "active_subprompt_id"
+        private const val KEY_CACHE_LIMIT_KB = "chat_cache_limit_kb"
 
         const val STT_ENGINE_GROQ_TURBO = "groq_turbo"
         const val STT_ENGINE_GROQ_V3 = "groq_v3"

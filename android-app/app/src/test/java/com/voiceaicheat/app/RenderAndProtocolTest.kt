@@ -515,6 +515,7 @@ class RenderAndProtocolTest {
             btnRow = ProtocolCodec.KB_BTN_UP,
             btnCol = ProtocolCodec.KB_BTN_OK,
             btnSelect = ProtocolCodec.KB_BTN_DOWN,
+            rowSize = ProtocolCodec.KB_ROW_SIZE_LARGE,
             mathSubjectIds = listOf(1, 3),
             textRows = listOf(
                 listOf("а", "б", "в"),
@@ -527,9 +528,10 @@ class RenderAndProtocolTest {
         )
         val enc = ProtocolCodec.encodeKeyboardConfig(customCfg)
         assertTrue(enc.size <= ProtocolCodec.KEYBOARD_CONFIG_MAX_BYTES)
-        assertEquals(3, enc[0].toInt() and 0xFF)
+        assertEquals(4, enc[0].toInt() and 0xFF)
+        assertEquals(ProtocolCodec.KB_ROW_SIZE_LARGE, enc[10].toInt() and 0xFF)
         val dec = ProtocolCodec.decodeKeyboardConfig(enc)!!
-        assertEquals(3, dec.version)
+        assertEquals(4, dec.version)
         assertEquals(110, dec.repeatMs)
         assertEquals(280, dec.holdDelayMs)
         assertEquals(ProtocolCodec.KB_NAV_ROWS, dec.navMode)
@@ -537,6 +539,7 @@ class RenderAndProtocolTest {
         assertEquals(ProtocolCodec.KB_BTN_UP, dec.btnRow)
         assertEquals(ProtocolCodec.KB_BTN_OK, dec.btnCol)
         assertEquals(ProtocolCodec.KB_BTN_DOWN, dec.btnSelect)
+        assertEquals(ProtocolCodec.KB_ROW_SIZE_LARGE, dec.rowSize)
         assertEquals(listOf(1, 3), dec.mathSubjectIds)
         assertEquals(customCfg.textRows, dec.textRows)
         assertEquals(customCfg.mathRows, dec.mathRows)
@@ -549,7 +552,22 @@ class RenderAndProtocolTest {
         assertEquals(ProtocolCodec.KB_BTN_DOWN, badBtns.btnCol)
         assertEquals(ProtocolCodec.KB_BTN_OK, badBtns.btnSelect)
 
-        // Backward compatibility: decode legacy v2 payload (no btn_row/btn_col/btn_select)
+        // Backward compatibility: decode legacy v3 payload (no row_size)
+        val v3Out = java.io.ByteArrayOutputStream()
+        v3Out.write(3) // version 3
+        v3Out.write(130); v3Out.write(0) // repeatMs
+        v3Out.write(64); v3Out.write(1)  // holdDelayMs = 320
+        v3Out.write(0); v3Out.write(0)   // navMode, longRowAction
+        v3Out.write(0); v3Out.write(1); v3Out.write(2) // btnRow=0, btnCol=1, btnSelect=2
+        v3Out.write(0) // mathSubjCount = 0
+        v3Out.write(1); v3Out.write(1); v3Out.write(1); v3Out.write('a'.code) // textRows
+        v3Out.write(1); v3Out.write(1); v3Out.write(1); v3Out.write('1'.code) // mathRows
+        val decV3 = ProtocolCodec.decodeKeyboardConfig(v3Out.toByteArray())!!
+        assertEquals(4, decV3.version)
+        assertEquals(ProtocolCodec.KB_BTN_OK, decV3.btnCol)
+        assertEquals(ProtocolCodec.KB_ROW_SIZE_COMPACT, decV3.rowSize)
+
+        // Backward compatibility: decode legacy v2 payload (no btn_row/btn_col/btn_select/row_size)
         val v2Out = java.io.ByteArrayOutputStream()
         v2Out.write(2) // version 2
         v2Out.write(130); v2Out.write(0) // repeatMs
@@ -560,10 +578,11 @@ class RenderAndProtocolTest {
         v2Out.write(1); v2Out.write(1); v2Out.write(1); v2Out.write('a'.code) // textRows
         v2Out.write(1); v2Out.write(1); v2Out.write(1); v2Out.write('1'.code) // mathRows
         val decV2 = ProtocolCodec.decodeKeyboardConfig(v2Out.toByteArray())!!
-        assertEquals(3, decV2.version)
+        assertEquals(4, decV2.version)
         assertEquals(ProtocolCodec.KB_BTN_UP, decV2.btnRow)
         assertEquals(ProtocolCodec.KB_BTN_DOWN, decV2.btnCol)
         assertEquals(ProtocolCodec.KB_BTN_OK, decV2.btnSelect)
+        assertEquals(ProtocolCodec.KB_ROW_SIZE_COMPACT, decV2.rowSize)
 
         // Legacy v1 must return null so defaults v3 kick in
         val v1Bytes = byteArrayOf(1, 130.toByte(), 0, 64, 1, 0, 1, 1, 'a'.code.toByte(), 1, 1, '1'.code.toByte())

@@ -164,6 +164,7 @@ fun SettingsScreen(
             }
             val bossLabel = if (uiLayout.bossMode == 1) "Маскировка" else "Чёрный экран"
             val navLabel = if (keyboardConfig.navMode == ProtocolCodec.KB_NAV_ROWS) "По рядам" else "Линейно"
+            val rowSizeLabel = if (keyboardConfig.rowSize == ProtocolCodec.KB_ROW_SIZE_LARGE) "Крупный" else "Мелкий"
             val btnName: (Int) -> String = {
                 when (it) {
                     ProtocolCodec.KB_BTN_UP -> "Вверх"
@@ -190,7 +191,7 @@ fun SettingsScreen(
             )
             SettingsHubRow(
                 title = "Клавиатура OLED",
-                subtitle = "$navLabel · Ввод: ${btnName(keyboardConfig.btnSelect)}",
+                subtitle = "$navLabel · $rowSizeLabel · Ввод: ${btnName(keyboardConfig.btnSelect)}",
                 accent = GlassColors.Emerald,
                 onClick = { section = SettingsSection.KEYBOARD }
             )

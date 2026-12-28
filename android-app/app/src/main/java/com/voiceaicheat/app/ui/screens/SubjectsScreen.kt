@@ -1,5 +1,6 @@
 package com.voiceaicheat.app.ui.screens
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -20,8 +21,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.voiceaicheat.app.data.SubjectEntity
@@ -43,6 +46,7 @@ fun SubjectsScreen(
 ) {
     var editingSubject by remember { mutableStateOf<SubjectEntity?>(null) }
     var editingSubprompt by remember { mutableStateOf<SubpromptEntity?>(null) }
+    var expandedSubjectId by remember { mutableStateOf<Int?>(null) }
 
     Column(
         modifier = Modifier
@@ -65,70 +69,102 @@ fun SubjectsScreen(
         subjects.forEach { entry ->
             val sub = entry.subject
             val isDictating = dictatingSubjectId == sub.id
+            val isExpanded = expandedSubjectId == sub.id
             GlassCard(accentGlow = GlassColors.Violet) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(sub.name, color = GlassColors.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { expandedSubjectId = if (isExpanded) null else sub.id }
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            sub.name,
+                            color = GlassColors.TextPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            "${entry.subprompts.size} подпр. ${if (isExpanded) "▴" else "▾"}",
+                            color = GlassColors.Cyan,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        sub.systemPrompt,
+                        color = GlassColors.TextSecondary,
+                        fontSize = 12.sp,
+                        maxLines = if (isExpanded) 6 else 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                if (isExpanded) {
+                    Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         GlassOutlineButton(
-                            text = "Изм.",
+                            text = "Изм. предмет",
                             accent = GlassColors.Cyan,
                             height = 32.dp,
+                            modifier = Modifier.weight(1f),
                             onClick = { editingSubject = sub }
                         )
                         GlassOutlineButton(
-                            text = "Удал.",
+                            text = "Удалить",
                             accent = GlassColors.Coral,
                             height = 32.dp,
-                            onClick = { onDeleteSubject(sub) }
+                            modifier = Modifier.weight(0.75f),
+                            onClick = {
+                                if (expandedSubjectId == sub.id) expandedSubjectId = null
+                                onDeleteSubject(sub)
+                            }
                         )
                     }
-                }
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    sub.systemPrompt,
-                    color = GlassColors.TextSecondary,
-                    fontSize = 12.sp,
-                    maxLines = 3
-                )
-                Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(8.dp))
 
-                entry.subprompts.forEach { sp ->
-                    GlassCard(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 3.dp)
-                    ) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(sp.name, color = GlassColors.Cyan, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                TextButton(onClick = { editingSubprompt = sp }) {
-                                    Text("Изм.", color = GlassColors.TextSecondary, fontSize = 12.sp)
-                                }
-                                TextButton(onClick = { onDeleteSubprompt(sp) }) {
-                                    Text("Удал.", color = GlassColors.Coral, fontSize = 12.sp)
+                    entry.subprompts.forEach { sp ->
+                        GlassCard(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 3.dp)
+                        ) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(sp.name, color = GlassColors.Cyan, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    TextButton(onClick = { editingSubprompt = sp }) {
+                                        Text("Изм.", color = GlassColors.TextSecondary, fontSize = 12.sp)
+                                    }
+                                    TextButton(onClick = { onDeleteSubprompt(sp) }) {
+                                        Text("Удал.", color = GlassColors.Coral, fontSize = 12.sp)
+                                    }
                                 }
                             }
+                            Text(sp.instruction, color = GlassColors.TextSecondary, fontSize = 12.sp)
                         }
-                        Text(sp.instruction, color = GlassColors.TextSecondary, fontSize = 12.sp)
                     }
-                }
 
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassOutlineButton(
-                        text = "+ Подпромпт",
-                        accent = GlassColors.Cyan,
-                        onClick = {
-                            editingSubprompt = SubpromptEntity(subjectId = sub.id, name = "", instruction = "")
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                    GlassOutlineButton(
-                        text = if (isDictating) "Стоп запись" else "Надиктовать",
-                        accent = if (isDictating) GlassColors.Coral else GlassColors.Emerald,
-                        onClick = { onToggleDictateSubprompt(sub.id, sub.name) },
-                        modifier = Modifier.weight(1f)
-                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GlassOutlineButton(
+                            text = "+ Подпромпт",
+                            accent = GlassColors.Cyan,
+                            onClick = {
+                                editingSubprompt = SubpromptEntity(subjectId = sub.id, name = "", instruction = "")
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        GlassOutlineButton(
+                            text = if (isDictating) "Стоп запись" else "Надиктовать",
+                            accent = if (isDictating) GlassColors.Coral else GlassColors.Emerald,
+                            onClick = { onToggleDictateSubprompt(sub.id, sub.name) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
         }

@@ -5,6 +5,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -40,12 +41,14 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -190,7 +193,7 @@ fun KeyboardEditorCard(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .onGloballyPositioned { containerOriginInRoot = it.boundsInRoot().topLeft }
+            .onGloballyPositioned { containerOriginInRoot = it.positionInRoot() }
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             // 1) Compact button remapper & navigation mode card
@@ -219,6 +222,23 @@ fun KeyboardEditorCard(
                         modifier = Modifier.weight(1f)
                     )
                 }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassChip(
+                        label = "Мелкий (4 ряда)",
+                        selected = draft.rowSize == ProtocolCodec.KB_ROW_SIZE_COMPACT,
+                        accent = GlassColors.Emerald,
+                        onClick = { draft = draft.copy(rowSize = ProtocolCodec.KB_ROW_SIZE_COMPACT) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    GlassChip(
+                        label = "Крупный (3 ряда)",
+                        selected = draft.rowSize == ProtocolCodec.KB_ROW_SIZE_LARGE,
+                        accent = GlassColors.Emerald,
+                        onClick = { draft = draft.copy(rowSize = ProtocolCodec.KB_ROW_SIZE_LARGE) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
                 Spacer(Modifier.height(10.dp))
 
                 val isRows = draft.navMode == ProtocolCodec.KB_NAV_ROWS
@@ -237,7 +257,7 @@ fun KeyboardEditorCard(
                 )
                 Spacer(Modifier.height(6.dp))
                 ButtonRoleRow(
-                    label = "Ввод / Отпр.",
+                    label = "Ввод",
                     selectedBtn = draft.btnSelect,
                     accent = GlassColors.Emerald,
                     onPick = { assignButtonRole("sel", it) }
@@ -276,13 +296,22 @@ fun KeyboardEditorCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "Скорость и автовыбор по предмету",
+                        "Скорость и предметы",
                         color = GlassColors.TextPrimary,
                         fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
                     TextButton(onClick = { speedExpanded = !speedExpanded }) {
-                        Text(if (speedExpanded) "Скрыть" else "Настроить", color = GlassColors.Cyan, fontSize = 12.sp)
+                        Text(
+                            if (speedExpanded) "Скрыть" else "Настроить",
+                            color = GlassColors.Cyan,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
                 if (speedExpanded) {
@@ -376,7 +405,12 @@ fun KeyboardEditorCard(
                                     color = if (isRowHover) GlassColors.Emerald else Color.Transparent,
                                     shape = RoundedCornerShape(6.dp)
                                 )
-                                .onGloballyPositioned { rowRects[rIdx] = it.boundsInRoot() }
+                                .onGloballyPositioned {
+                                    rowRects[rIdx] = Rect(
+                                        it.positionInRoot(),
+                                        Size(it.size.width.toFloat(), it.size.height.toFloat())
+                                    )
+                                }
                                 .horizontalScroll(rememberScrollState())
                                 .padding(vertical = 2.dp, horizontal = 2.dp),
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -396,7 +430,12 @@ fun KeyboardEditorCard(
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
-                                        .onGloballyPositioned { keyRects[rIdx to cIdx] = it.boundsInRoot() }
+                                        .onGloballyPositioned {
+                                            keyRects[rIdx to cIdx] = Rect(
+                                                it.positionInRoot(),
+                                                Size(it.size.width.toFloat(), it.size.height.toFloat())
+                                            )
+                                        }
                                         .alpha(if (isSrc) 0.25f else 1f)
                                         .widthIn(min = 28.dp)
                                         .height(30.dp)
@@ -482,7 +521,12 @@ fun KeyboardEditorCard(
                             .fillMaxWidth()
                             .padding(top = 8.dp)
                             .height(44.dp)
-                            .onGloballyPositioned { trashRect = it.boundsInRoot() }
+                            .onGloballyPositioned {
+                                trashRect = Rect(
+                                    it.positionInRoot(),
+                                    Size(it.size.width.toFloat(), it.size.height.toFloat())
+                                )
+                            }
                             .clip(RoundedCornerShape(10.dp))
                             .background(
                                 if (hoverTrash) GlassColors.Coral.copy(alpha = 0.35f)
@@ -676,24 +720,43 @@ private fun ButtonRoleRow(
             label,
             color = GlassColors.TextSecondary,
             fontSize = 12.sp,
-            modifier = Modifier.weight(0.9f)
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.weight(0.75f)
         )
         Row(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
-            modifier = Modifier.weight(1.7f)
+            modifier = Modifier.weight(1.85f)
         ) {
             listOf(
                 ProtocolCodec.KB_BTN_UP to "Вверх",
                 ProtocolCodec.KB_BTN_OK to "Центр",
                 ProtocolCodec.KB_BTN_DOWN to "Вниз"
             ).forEach { (id, btnLabel) ->
-                GlassChip(
-                    label = btnLabel,
-                    selected = selectedBtn == id,
-                    accent = accent,
-                    onClick = { onPick(id) },
-                    modifier = Modifier.weight(1f)
-                )
+                val selected = selectedBtn == id
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(50))
+                        .background(if (selected) accent.copy(alpha = 0.24f) else GlassColors.GlassSurface)
+                        .border(
+                            width = if (selected) 1.dp else 0.75.dp,
+                            color = if (selected) accent.copy(alpha = 0.85f) else GlassColors.HighlightMid,
+                            shape = RoundedCornerShape(50)
+                        )
+                        .clickable { onPick(id) }
+                        .padding(horizontal = 4.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = btnLabel,
+                        color = if (selected) Color.White else GlassColors.TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
             }
         }
     }

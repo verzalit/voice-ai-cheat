@@ -83,6 +83,9 @@ object ProtocolCodec {
     const val KB_BTN_OK: Int = 1
     const val KB_BTN_DOWN: Int = 2
 
+    const val KB_ROW_SIZE_COMPACT: Int = 0
+    const val KB_ROW_SIZE_LARGE: Int = 1
+
     val DEFAULT_TEXT_ROWS: List<List<String>> = listOf(
         listOf("а", "б", "в", "г", "д", "е", "ё", "ж", "з", "и", "й"),
         listOf("к", "л", "м", "н", "о", "п", "р", "с", "т", "у", "ф"),
@@ -183,7 +186,7 @@ object ProtocolCodec {
     )
 
     data class KeyboardConfig(
-        val version: Int = 3,
+        val version: Int = 4,
         val repeatMs: Int = 130,
         val holdDelayMs: Int = 320,
         val navMode: Int = KB_NAV_ROWS,
@@ -191,6 +194,7 @@ object ProtocolCodec {
         val btnRow: Int = KB_BTN_UP,
         val btnCol: Int = KB_BTN_DOWN,
         val btnSelect: Int = KB_BTN_OK,
+        val rowSize: Int = KB_ROW_SIZE_COMPACT,
         val mathSubjectIds: List<Int> = emptyList(),
         val textRows: List<List<String>> = DEFAULT_TEXT_ROWS,
         val mathRows: List<List<String>> = DEFAULT_MATH_ROWS
@@ -666,7 +670,7 @@ object ProtocolCodec {
             .take(12)
 
         return KeyboardConfig(
-            version = 3,
+            version = 4,
             repeatMs = cfg.repeatMs.coerceIn(60, 400),
             holdDelayMs = cfg.holdDelayMs.coerceIn(180, 600),
             navMode = if (cfg.navMode == KB_NAV_LINEAR) KB_NAV_LINEAR else KB_NAV_ROWS,
@@ -674,6 +678,7 @@ object ProtocolCodec {
             btnRow = bRow,
             btnCol = bCol,
             btnSelect = bSel,
+            rowSize = if (cfg.rowSize == KB_ROW_SIZE_LARGE) KB_ROW_SIZE_LARGE else KB_ROW_SIZE_COMPACT,
             mathSubjectIds = cleanMathSubjs,
             textRows = sanitizeKeyboardRows(cfg.textRows, DEFAULT_TEXT_ROWS),
             mathRows = sanitizeKeyboardRows(cfg.mathRows, DEFAULT_MATH_ROWS)
@@ -683,7 +688,7 @@ object ProtocolCodec {
     fun encodeKeyboardConfig(cfg: KeyboardConfig): ByteArray {
         val c = sanitizeKeyboardConfig(cfg)
         val out = ByteArrayOutputStream()
-        out.write(3) // version 3
+        out.write(4) // version 4
         out.write(c.repeatMs and 0xFF)
         out.write((c.repeatMs ushr 8) and 0xFF)
         out.write(c.holdDelayMs and 0xFF)
@@ -693,6 +698,7 @@ object ProtocolCodec {
         out.write(c.btnRow)
         out.write(c.btnCol)
         out.write(c.btnSelect)
+        out.write(c.rowSize)
         out.write(c.mathSubjectIds.size)
         for (id in c.mathSubjectIds) {
             out.write(id and 0xFF)
@@ -724,7 +730,7 @@ object ProtocolCodec {
         if (payload.size < 10) return null
         var pos = 0
         val ver = payload[pos++].toInt() and 0xFF
-        if (ver != 2 && ver != 3) return null // Reject legacy v1 so v3 4-row defaults take over cleanly
+        if (ver != 2 && ver != 3 && ver != 4) return null // Reject legacy v1 so v4 defaults take over cleanly
 
         val rep = ((payload[pos].toInt() and 0xFF) or ((payload[pos + 1].toInt() and 0xFF) shl 8))
         pos += 2
@@ -736,11 +742,16 @@ object ProtocolCodec {
         var bRow = KB_BTN_UP
         var bCol = KB_BTN_DOWN
         var bSel = KB_BTN_OK
-        if (ver == 3) {
+        var rSize = KB_ROW_SIZE_COMPACT
+        if (ver >= 3) {
             if (pos + 4 > payload.size) return null
             bRow = payload[pos++].toInt() and 0xFF
             bCol = payload[pos++].toInt() and 0xFF
             bSel = payload[pos++].toInt() and 0xFF
+        }
+        if (ver >= 4) {
+            if (pos + 2 > payload.size) return null
+            rSize = payload[pos++].toInt() and 0xFF
         }
 
         if (pos >= payload.size) return null
@@ -780,7 +791,7 @@ object ProtocolCodec {
 
         return sanitizeKeyboardConfig(
             KeyboardConfig(
-                version = 3,
+                version = 4,
                 repeatMs = rep,
                 holdDelayMs = hld,
                 navMode = nav,
@@ -788,6 +799,7 @@ object ProtocolCodec {
                 btnRow = bRow,
                 btnCol = bCol,
                 btnSelect = bSel,
+                rowSize = rSize,
                 mathSubjectIds = mSubjs,
                 textRows = tRows,
                 mathRows = mRows

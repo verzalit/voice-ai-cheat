@@ -14,14 +14,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -39,7 +36,6 @@ import androidx.compose.ui.unit.sp
 import com.voiceaicheat.app.data.ChatSessionEntity
 import com.voiceaicheat.app.data.ChatTurnEntity
 import com.voiceaicheat.app.data.OfflineNoteEntity
-import com.voiceaicheat.app.protocol.ProtocolCodec
 import com.voiceaicheat.app.ui.components.GlassCard
 import com.voiceaicheat.app.ui.components.GlassChip
 import com.voiceaicheat.app.ui.components.GlassOutlineButton
@@ -49,20 +45,17 @@ import kotlinx.coroutines.flow.emptyFlow
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.math.roundToInt
 
 @Composable
 fun MemoryScreen(
     chats: List<ChatSessionEntity>,
     notes: List<OfflineNoteEntity>,
     activeChatId: Int?,
-    cacheLimitKb: Int,
     isBoardReady: Boolean,
     observeChatTurns: (Int) -> Flow<List<ChatTurnEntity>>,
     onOpenChatOnOled: (Int) -> Unit,
     onTogglePinChat: (Int) -> Unit,
     onDeleteChat: (Int) -> Unit,
-    onApplyCacheLimitKb: (Int) -> Unit,
     onSaveNote: (OfflineNoteEntity) -> Unit,
     onDeleteNote: (OfflineNoteEntity) -> Unit,
     onSyncAllNotes: () -> Unit
@@ -70,7 +63,6 @@ fun MemoryScreen(
     var subTab by remember { mutableIntStateOf(0) } // 0 = History, 1 = Notes
     var searchQuery by remember { mutableStateOf("") }
     var expandedChatId by remember { mutableStateOf<Int?>(null) }
-    var sliderLimitKb by remember(cacheLimitKb) { mutableFloatStateOf(cacheLimitKb.toFloat()) }
     var editingNote by remember { mutableStateOf<OfflineNoteEntity?>(null) }
     val dateFmt = remember { SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()) }
 
@@ -101,38 +93,6 @@ fun MemoryScreen(
         }
 
         if (subTab == 0) {
-            // Cache limit card
-            val snappedKb = ((sliderLimitKb / 64f).roundToInt() * 64)
-                .coerceIn(ProtocolCodec.CACHE_LIMIT_MIN_KB, ProtocolCodec.CACHE_LIMIT_MAX_KB)
-
-            GlassCard(accentGlow = GlassColors.Cyan) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Кэш чатов на плате", color = GlassColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                    Text("$snappedKb КБ", color = GlassColors.Cyan, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                }
-                Slider(
-                    value = sliderLimitKb,
-                    onValueChange = { sliderLimitKb = it },
-                    valueRange = 64f..2048f,
-                    steps = 30,
-                    colors = SliderDefaults.colors(
-                        thumbColor = GlassColors.Cyan,
-                        activeTrackColor = GlassColors.Cyan
-                    )
-                )
-                GlassOutlineButton(
-                    text = "Применить лимит",
-                    accent = GlassColors.Cyan,
-                    enabled = isBoardReady || snappedKb != cacheLimitKb,
-                    height = 36.dp,
-                    onClick = { onApplyCacheLimitKb(snappedKb) }
-                )
-            }
-
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },

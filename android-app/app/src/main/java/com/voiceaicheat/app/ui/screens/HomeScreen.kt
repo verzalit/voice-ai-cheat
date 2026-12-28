@@ -5,6 +5,7 @@ import android.media.MediaPlayer
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -79,6 +80,7 @@ fun HomeScreen(
 ) {
     var quickQuestion by remember { mutableStateOf("") }
     var isPlaying by remember { mutableStateOf(false) }
+    var showBleDetails by remember { mutableStateOf(false) }
     var player by remember { mutableStateOf<MediaPlayer?>(null) }
 
     DisposableEffect(Unit) {
@@ -122,30 +124,33 @@ fun HomeScreen(
             }
         }
 
-        // 1) Compact BLE status glass card
+        // 1) Minimalist BLE status glass card (technical telemetry collapsed under Details)
         GlassCard(accentGlow = if (isConnected) GlassColors.Emerald else GlassColors.Cyan) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            val batBadge = when {
+                !isConnected -> ""
+                bleState.batPct == 255 || bleState.batMv == 0 -> "USB"
+                else -> "${bleState.batPct}%"
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
                 Text(
                     if (isConnected) "● Подключено" else bleState.statusText,
                     color = if (isConnected) GlassColors.Emerald else GlassColors.TextPrimary,
                     fontWeight = FontWeight.SemiBold,
-                    fontSize = 15.sp
+                    fontSize = 15.sp,
+                    modifier = Modifier.weight(1f)
                 )
-                Text(
-                    "MTU ${bleState.mtu} · ${bleState.txPhy}M",
-                    color = GlassColors.TextSecondary,
-                    fontSize = 12.sp
-                )
+                if (batBadge.isNotEmpty()) {
+                    Text(
+                        batBadge,
+                        color = GlassColors.Cyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
-            Spacer(Modifier.height(6.dp))
-            val batInfo = if (!isConnected) ""
-                else if (bleState.batPct == 255 || bleState.batMv == 0) "   ·   АКБ: USB"
-                else "   ·   АКБ: ${"%.2f".format(bleState.batMv / 1000f)}V (${bleState.batPct}%)"
-            Text(
-                "RSSI: ${bleState.rssiDbm?.let { "$it дБм" } ?: "—"}   ·   Пакеты: ${bleState.rxPackets}   ·   SEQ: ${bleState.seqGaps} (dup:${bleState.seqDupes})   ·   CRC: ${bleState.crcErrors}$batInfo",
-                color = GlassColors.TextSecondary,
-                fontSize = 12.sp
-            )
             if (queryStatus.isNotBlank()) {
                 Spacer(Modifier.height(6.dp))
                 Text(queryStatus, color = GlassColors.Cyan, fontSize = 12.sp, fontWeight = FontWeight.Medium)
@@ -160,8 +165,28 @@ fun HomeScreen(
                     modifier = Modifier.weight(1f)
                 )
                 GlassOutlineButton(
-                    text = "Сброс",
+                    text = if (showBleDetails) "Скрыть ▴" else "Детали ▾",
                     accent = GlassColors.Cyan,
+                    onClick = { showBleDetails = !showBleDetails }
+                )
+            }
+            if (showBleDetails) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "MTU ${bleState.mtu} · ${bleState.txPhy}M · RSSI: ${bleState.rssiDbm?.let { "$it дБм" } ?: "—"}",
+                    color = GlassColors.TextSecondary,
+                    fontSize = 11.sp
+                )
+                Text(
+                    "Пакеты: ${bleState.rxPackets} · SEQ: ${bleState.seqGaps} (dup:${bleState.seqDupes}) · CRC: ${bleState.crcErrors}",
+                    color = GlassColors.TextSecondary,
+                    fontSize = 11.sp
+                )
+                Spacer(Modifier.height(6.dp))
+                GlassOutlineButton(
+                    text = "Сброс счётчиков",
+                    accent = GlassColors.Cyan,
+                    height = 32.dp,
                     onClick = onResetCounters
                 )
             }

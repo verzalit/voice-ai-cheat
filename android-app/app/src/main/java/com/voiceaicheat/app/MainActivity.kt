@@ -157,7 +157,6 @@ class MainActivity : ComponentActivity() {
                                 chats = chats,
                                 notes = notes,
                                 activeChatId = activeChatId,
-                                cacheLimitKb = appSettings.chatCacheLimitKb,
                                 isBoardReady = bleState.connectionState == BleConnectionState.READY,
                                 observeChatTurns = { chatId ->
                                     bleServiceState.value?.observeChatTurns(chatId) ?: emptyFlow()
@@ -165,7 +164,6 @@ class MainActivity : ComponentActivity() {
                                 onOpenChatOnOled = { chatId -> bleServiceState.value?.openChatOnOled(chatId) },
                                 onTogglePinChat = { chatId -> bleServiceState.value?.togglePinChat(chatId) },
                                 onDeleteChat = { chatId -> bleServiceState.value?.deleteChat(chatId) },
-                                onApplyCacheLimitKb = { kb -> bleServiceState.value?.setChatCacheLimitKb(kb) },
                                 onSaveNote = { note -> bleServiceState.value?.saveNote(note) },
                                 onDeleteNote = { note -> bleServiceState.value?.deleteNote(note) },
                                 onSyncAllNotes = { bleServiceState.value?.syncAllNotesToEsp32() }

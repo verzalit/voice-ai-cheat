@@ -92,7 +92,7 @@ fun SettingsScreen(
     var audioTxMode by remember { mutableIntStateOf(settings.audioTxMode) }
     var scrollLines by remember { mutableFloatStateOf(settings.scrollLines.toFloat().coerceIn(1f, 6f)) }
     var wordWrapMode by remember { mutableIntStateOf(settings.wordWrapMode) }
-    var releaseDebounce by remember { mutableFloatStateOf(bleState.config.releaseDebounceMs.toFloat().coerceIn(40f, 200f)) }
+    var releaseDebounce by remember { mutableFloatStateOf(bleState.config.releaseDebounceMs.toFloat().coerceIn(10f, 150f)) }
     var contrast by remember { mutableFloatStateOf(bleState.config.oledContrast.toFloat().coerceIn(10f, 255f)) }
     var cacheLimitSlider by remember(settings.chatCacheLimitKb) { mutableFloatStateOf(settings.chatCacheLimitKb.toFloat()) }
 
@@ -104,7 +104,7 @@ fun SettingsScreen(
             audioTxMode = bleState.config.audioTxMode
             scrollLines = bleState.config.scrollLines.toFloat().coerceIn(1f, 6f)
             wordWrapMode = bleState.config.wordWrapMode
-            releaseDebounce = bleState.config.releaseDebounceMs.toFloat().coerceIn(40f, 200f)
+            releaseDebounce = bleState.config.releaseDebounceMs.toFloat().coerceIn(10f, 150f)
             contrast = bleState.config.oledContrast.toFloat().coerceIn(10f, 255f)
             queryMode = bleState.config.queryMode
         }
@@ -470,7 +470,7 @@ fun SettingsScreen(
                         Slider(
                             value = releaseDebounce,
                             onValueChange = { releaseDebounce = it },
-                            valueRange = 40f..200f,
+                            valueRange = 10f..150f,
                             colors = SliderDefaults.colors(thumbColor = GlassColors.Cyan, activeTrackColor = GlassColors.Cyan)
                         )
                         Text("Яркость OLED: ${contrast.roundToInt()}", color = GlassColors.TextSecondary, fontSize = 12.sp)

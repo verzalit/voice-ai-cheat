@@ -58,6 +58,8 @@ object MathCanvasRenderer {
 
     private val LATEX_CMD_RE = Regex("""\\[a-zA-Z]+""")
     private val PRESERVED_CMDS = setOf("\\frac", "\\sqrt", "\\begin", "\\end")
+    private val WRAPPER_ENV_RE = Regex("""\\(?:begin|end)\{(?:aligned|align\*?|gather\*?|equation\*?|split|multline\*?|eqnarray\*?|displaymath)\}""")
+    private val UNKNOWN_ENV_RE = Regex("""\\(?:begin|end)\{(?!cases\}|bmatrix\})[^}]*\}""")
     private val TEXT_WRAP_CMDS = listOf(
         "\\text{", "\\mathrm{", "\\textbf{", "\\textit{",
         "\\textrm{", "\\mathbf{", "\\mathcal{", "\\operatorname{"
@@ -98,12 +100,21 @@ object MathCanvasRenderer {
             .removeSurrounding("$$", "$$")
             .removeSurrounding("\\[", "\\]")
             .removeSurrounding("$", "$")
+        s = WRAPPER_ENV_RE.replace(s, "")
+        s = UNKNOWN_ENV_RE.replace(s, "")
+        s = s
+            .replace("\\left.", "")
+            .replace("\\right.", "")
             .replace("\\{", ESC_LBRACE.toString())
             .replace("\\}", ESC_RBRACE.toString())
             .replace("\\|", "|")
             .replace("\\%", "%")
             .replace("\\,", " ")
             .replace("\\;", " ")
+            .replace("\\:", " ")
+            .replace("\\ ", " ")
+            .replace("\\!", "")
+            .replace("\\qquad", "  ")
             .replace("\\quad", "  ")
             .replace("\\not=", "≠")
             .replace("\\not\\in", "∉")
@@ -114,6 +125,9 @@ object MathCanvasRenderer {
             .replace("\\mathbb{C}", "C")
             .replace("\\infty", "∞")
             .replace(Regex("""(?i)\binfinity\b"""), "∞")
+        if (!s.contains("\\begin{cases}") && !s.contains("\\begin{bmatrix}")) {
+            s = s.replace("&", " ").replace(Regex(""" {2,}"""), " ")
+        }
 
         for (wrap in TEXT_WRAP_CMDS) {
             s = s.replace(wrap, "{")
@@ -401,23 +415,25 @@ object MathCanvasRenderer {
         override fun layout(paint: Paint, fontSize: Float): LayoutBox {
             val bb = body.layout(paint, fontSize)
             val ib = index?.layout(paint, (fontSize * 0.65f).coerceAtLeast(7f))
-            val radW = 6 + (ib?.width?.let { max(0, it - 2) } ?: 0)
+            val idxPad = ib?.let { it.width + 1 } ?: 0
+            val radW = idxPad + 6
             val w = radW + bb.width + 2
-            val h = bb.height + 3
-            val base = bb.baseline + 3
+            val h = max(bb.height + 3, (ib?.height ?: 0) + 5)
+            val base = bb.baseline + (h - bb.height)
             return LayoutBox(w, h, base) { canvas, ox, oy, p ->
                 val topY = oy + 1
                 val botY = oy + h - 2
-                val tickX = ox + (ib?.width?.let { max(0, it - 2) } ?: 0)
+                val tickX = ox + idxPad
                 if (ib != null) {
                     ib.draw(canvas, ox, oy, p)
                 }
-                // Crisp 1px pure-white radical glyph (isAntiAlias = false!)
+                val midY = max(oy + h / 2, oy + (ib?.height ?: 0) - 2)
+                // Crisp 1px pure-white radical glyph (isAntiAlias = false!) with clean gap after index
                 val lp = linePaint
-                canvas.drawLine(tickX.toFloat(), (oy + h / 2).toFloat(), (tickX + 2).toFloat(), botY.toFloat(), lp)
+                canvas.drawLine(tickX.toFloat(), midY.toFloat(), (tickX + 2).toFloat(), botY.toFloat(), lp)
                 canvas.drawLine((tickX + 2).toFloat(), botY.toFloat(), (tickX + 5).toFloat(), topY.toFloat(), lp)
                 canvas.drawLine((tickX + 5).toFloat(), topY.toFloat(), (ox + w - 1).toFloat(), topY.toFloat(), lp)
-                bb.draw(canvas, ox + radW, oy + 3, p)
+                bb.draw(canvas, ox + radW, oy + (h - bb.height), p)
             }
         }
     }

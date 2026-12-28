@@ -705,4 +705,38 @@ class RenderAndProtocolTest {
         assertEquals(3950, t13.batMv)
         assertEquals(82, t13.batPct)
     }
+
+    @Test
+    fun alignedWrappersAreStrippedInDispatcherAndMathRenderer() {
+        val emitted = mutableListOf<String>()
+        val dispatcher = HybridStreamDispatcher(
+            onText = { emitted.add(it) },
+            onBitmap = { _, _, _ -> }
+        )
+        dispatcher.feedDelta("\\begin{aligned}\n\\end{aligned}\n")
+        assertTrue("Standalone aligned wrappers must not emit plain text: $emitted", emitted.isEmpty())
+
+        val cleaned = MathCanvasRenderer.preprocessLatex("\\begin{aligned}125^{\\frac{1}{3}} &= \\sqrt[3]{125}\\end{aligned}")
+        assertFalse("Must not contain 'begin': $cleaned", cleaned.contains("begin", ignoreCase = true))
+        assertFalse("Must not contain 'end': $cleaned", cleaned.contains("end", ignoreCase = true))
+        assertFalse("Must not contain 'aligned': $cleaned", cleaned.contains("aligned", ignoreCase = true))
+        assertFalse("Must not contain '&': $cleaned", cleaned.contains('&'))
+    }
+
+    @Test
+    fun systemIntervalsSupportsLatexFracAndRegistryIntercepts() {
+        val registry = BlockRendererRegistry()
+        val line = "SYSTEM_INTERVALS: ОДЗ: (-\\infty; 1.5) | Реш: [\\frac{40}{27}; +\\infty)"
+        assertTrue(registry.findRenderer(line)?.javaClass?.simpleName == "SystemIntervalsBlockRenderer")
+        val spec = PlotAndTableRenderer.parseSystemIntervals(line)
+        assertTrue("Expected non-null SystemIntervalsSpec", spec != null)
+        assertEquals(2, spec!!.sortedPoints.size)
+        assertTrue("40/27 should be before 1.5: ${spec.sortedPoints}", spec.sortedPoints[0].second.contains("40/27"))
+        assertTrue("1.5 should be second: ${spec.sortedPoints}", spec.sortedPoints[1].second.contains("1.5"))
+    }
+
+    @Test
+    fun evalExpressionSupportsLatexFrac() {
+        assertEquals(40.0 / 27.0, PlotAndTableRenderer.evalExpression("\\frac{40}{27}", 0.0), 1e-6)
+    }
 }

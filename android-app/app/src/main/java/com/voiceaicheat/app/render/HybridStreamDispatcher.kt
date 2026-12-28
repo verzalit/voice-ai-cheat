@@ -124,10 +124,24 @@ class HybridStreamDispatcher(
         lineStreamedAny = false
         lineBufferingSpecial = false
 
-        val trimmed = rawLine.trim()
+        var trimmed = rawLine.trim()
         if (trimmed.isEmpty()) {
             if (inLatexEnv) envBuf.append('\n') else onText("\n")
             return
+        }
+
+        // Completely ignore standalone LaTeX alignment/display wrapper lines (never emit text or bitmap!)
+        if (STANDALONE_WRAPPER_RE.matches(trimmed)) {
+            return
+        }
+
+        // Strip wrapper tags from line edges (and trailing '\\' outside cases/bmatrix)
+        if (!inLatexEnv && !trimmed.contains("\\begin{cases}") && !trimmed.contains("\\begin{bmatrix}")) {
+            trimmed = INLINE_WRAPPER_RE.replace(trimmed, "").trim()
+            if (trimmed.endsWith("\\\\")) {
+                trimmed = trimmed.removeSuffix("\\\\").trim()
+            }
+            if (trimmed.isEmpty()) return
         }
 
         // Multi-line LaTeX environment accumulation
@@ -167,7 +181,7 @@ class HybridStreamDispatcher(
             return
         }
 
-        // Extensible directive block renderers (PLOT:, INTERVALS:, future diagrams)
+        // Extensible directive block renderers (PLOT:, INTERVALS:, SYSTEM_INTERVALS:, future diagrams)
         if (registry.findRenderer(trimmed) != null) {
             val rendered = registry.renderLine(trimmed)
             if (rendered != null) {
@@ -178,6 +192,16 @@ class HybridStreamDispatcher(
                 onBitmap(BitmapXbmRleEncoder.xbmToMonochromeBitmap(enc), enc, rendered.label)
                 return
             }
+            // Do NOT fall through to MathCanvasRenderer (avoids ugly subscripted "SYSTEM_INTERVALS")
+            val fallbackText = DIRECTIVE_PREFIX_RE.replace(trimmed, "")
+                .replace(Regex("""\\d?frac\{([^}]*)\}\{([^}]*)\}"""), "$1/$2")
+                .replace("\\infty", "∞")
+                .replace("$", "")
+                .trim()
+            if (fallbackText.isNotEmpty()) {
+                emitPlainText(stripMarkdown(fallbackText) + "\n")
+            }
+            return
         }
 
         // Multi-line LaTeX environment start
@@ -228,6 +252,13 @@ class HybridStreamDispatcher(
 
     companion object {
         private val INLINE_MATH_RE = Regex("""\$([^$]+)\$""")
+        private val STANDALONE_WRAPPER_RE = Regex(
+            """^(?:\\\[|\\\]|\$\$|\\(?:begin|end)\{(?:aligned|align\*?|gather\*?|equation\*?|split|multline\*?|eqnarray\*?|displaymath)\})$"""
+        )
+        private val INLINE_WRAPPER_RE = Regex(
+            """\\(?:begin|end)\{(?:aligned|align\*?|gather\*?|equation\*?|split|multline\*?|eqnarray\*?|displaymath)\}|\\\[|\\\]"""
+        )
+        private val DIRECTIVE_PREFIX_RE = Regex("""^(?:\d+\.\s*)?(?:SYSTEM_INTERVALS|INTERVALS|PLOT)\s*:\s*""", RegexOption.IGNORE_CASE)
         private val HAS_MATH_SYNTAX_RE = Regex("""(\\[a-zA-Z]+|\^|_|\{|\})""")
         private val LEADING_HASH_RE = Regex("""^#{1,6}\s+""")
         private val LEADING_STAR_BULLET_RE = Regex("""^\*\s+""")

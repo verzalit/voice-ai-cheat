@@ -147,9 +147,9 @@ object ProtocolCodec {
 
     data class DeviceConfig(
         val recordMode: Int = RECORD_MODE_TOGGLE,
-        val pressDebounceMs: Int = 25,
-        val releaseDebounceMs: Int = 90,
-        val longPressMs: Int = 550,
+        val pressDebounceMs: Int = 15,
+        val releaseDebounceMs: Int = 25,
+        val longPressMs: Int = 500,
         val oledContrast: Int = 180,
         val queryMode: Int = QUERY_MODE_TURBO,
         val micSensitivity: Int = MIC_SENS_WHISPER,

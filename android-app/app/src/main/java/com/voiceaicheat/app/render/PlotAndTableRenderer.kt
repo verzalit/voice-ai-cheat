@@ -42,8 +42,87 @@ object PlotAndTableRenderer {
         style = Paint.Style.STROKE
     }
 
+    private fun readBracedArg(s: String, startPos: Int): Pair<String, Int>? {
+        var i = startPos
+        while (i < s.length && s[i] == ' ') i++
+        if (i >= s.length || s[i] != '{') return null
+        val contentStart = ++i
+        var depth = 0
+        while (i < s.length) {
+            if (s[i] == '{') depth++
+            else if (s[i] == '}') {
+                if (depth == 0) return s.substring(contentStart, i) to (i + 1)
+                depth--
+            }
+            i++
+        }
+        return null
+    }
+
+    /**
+     * Convert LaTeX fragment (e.g. `\frac{40}{27}`, `\sqrt{2}`, `1,5`) into:
+     *   first  = expression safe for evalExpression() (e.g. `((40)/(27))`, `sqrt(2)`, `1.5`)
+     *   second = compact readable axis label (e.g. `40/27`, `√2`, `1.5`)
+     */
+    fun latexToMathAndLabel(raw: String): Pair<String, String> {
+        var base = raw.trim()
+            .replace("$", "")
+            .replace("\\left", "")
+            .replace("\\right", "")
+            .replace('−', '-')
+            .replace("\\pi", "pi")
+            .replace("π", "pi")
+            .replace("\\cdot", "*")
+            .replace("·", "*")
+            .replace("×", "*")
+            .replace(Regex("""(\d),(\d)"""), "$1.$2")
+            .trim()
+
+        fun replaceFrac(input: String, forEval: Boolean): String {
+            var cur = input
+            var guard = 0
+            val fracRe = Regex("""\\[dt]?frac\s*\{""")
+            while (guard++ < 12) {
+                val m = fracRe.find(cur) ?: break
+                val braceStart = m.range.last
+                val numArg = readBracedArg(cur, braceStart) ?: break
+                val denArg = readBracedArg(cur, numArg.second) ?: break
+                val num = replaceFrac(numArg.first.trim(), forEval)
+                val den = replaceFrac(denArg.first.trim(), forEval)
+                val repl = if (forEval) "(($num)/($den))" else "$num/$den"
+                cur = cur.substring(0, m.range.first) + repl + cur.substring(denArg.second)
+            }
+            return cur
+        }
+
+        fun replaceSqrt(input: String, forEval: Boolean): String {
+            var cur = input
+            var guard = 0
+            val sqrtRe = Regex("""\\sqrt\s*\{""")
+            while (guard++ < 12) {
+                val m = sqrtRe.find(cur) ?: break
+                val arg = readBracedArg(cur, m.range.last) ?: break
+                val inner = replaceSqrt(arg.first.trim(), forEval)
+                val repl = if (forEval) "sqrt($inner)" else {
+                    if (inner.length == 1 || inner.all { it.isDigit() }) "√$inner" else "√($inner)"
+                }
+                cur = cur.substring(0, m.range.first) + repl + cur.substring(arg.second)
+            }
+            return cur
+        }
+
+        val evalExpr = replaceSqrt(replaceFrac(base, forEval = true), forEval = true)
+            .replace("√", "sqrt")
+            .replace(" ", "")
+        val label = replaceSqrt(replaceFrac(base, forEval = false), forEval = false)
+            .replace("pi", "π")
+            .trim()
+        return evalExpr to label
+    }
+
     fun evalExpression(expr: String, xValue: Double): Double {
-        val cleaned = expr.lowercase()
+        val (normalized, _) = latexToMathAndLabel(expr)
+        val cleaned = normalized.lowercase()
             .replace("−", "-")
             .replace("·", "*")
             .replace("×", "*")
@@ -471,11 +550,15 @@ object PlotAndTableRenderer {
             if (startsBracket && endsBracket && tok.length >= 2) {
                 val isFilled = tok.startsWith('[') && tok.endsWith(']')
                 tok.substring(1, tok.length - 1).split(',', ';')
-                    .map { it.trim().replace('−', '-') }
+                    .map { it.trim() }
                     .filter { it.isNotEmpty() }
-                    .forEach { points.add(IntervalPoint(it, filled = isFilled)) }
+                    .forEach {
+                        val (_, lbl) = latexToMathAndLabel(it)
+                        points.add(IntervalPoint(lbl.ifEmpty { it.replace('−', '-') }, filled = isFilled))
+                    }
             } else {
-                points.add(IntervalPoint(tok.replace('−', '-'), filled = true))
+                val (_, lbl) = latexToMathAndLabel(tok)
+                points.add(IntervalPoint(lbl.ifEmpty { tok.replace('−', '-') }, filled = true))
             }
         }
         if (points.isEmpty() || points.size > 6) return null
@@ -630,20 +713,21 @@ object PlotAndTableRenderer {
     data class SystemIntervalsSpec(val rows: List<SystemAxisRow>, val sortedPoints: List<Pair<Double, String>>)
 
     private fun parseBoundToken(raw: String): Pair<Double, String?>? {
-        val clean = raw.trim()
+        val pre = raw.trim()
             .replace('−', '-')
             .replace("\\infty", "inf", ignoreCase = true)
             .replace("∞", "inf")
             .replace("infinity", "inf", ignoreCase = true)
-        if (clean.isEmpty()) return null
-        val low = clean.lowercase()
+        if (pre.isEmpty()) return null
+        val low = pre.lowercase()
         return when {
             low == "-inf" -> Double.NEGATIVE_INFINITY to null
             low == "+inf" || low == "inf" -> Double.POSITIVE_INFINITY to null
             else -> {
-                val v = evalExpression(clean, 0.0)
+                val (evalExpr, compactLabel) = latexToMathAndLabel(pre)
+                val v = evalExpression(evalExpr, 0.0)
                 if (!v.isFinite()) return null
-                v to raw.trim().replace('−', '-')
+                v to compactLabel.ifEmpty { pre }
             }
         }
     }
@@ -651,11 +735,13 @@ object PlotAndTableRenderer {
     /**
      * Pure-JVM parser for parallel axes directives:
      *   `SYSTEM_INTERVALS: ОДЗ: (-8; +inf) | Реш: (17; +inf)`
+     *   `SYSTEM_INTERVALS: ОДЗ: (-\infty; 1.5) | Реш: [\frac{40}{27}; +\infty)`
      *   `5. SYSTEM_INTERVALS: 1: (-∞; -2] U [3; +∞) | 2: (-5; 4)`
      */
     fun parseSystemIntervals(directive: String): SystemIntervalsSpec? {
         val body = directive
             .replace("`", "")
+            .replace("\\cup", "U")
             .replace(Regex("""^.*SYSTEM_INTERVALS\s*:""", RegexOption.IGNORE_CASE), "")
             .trim()
         if (body.isEmpty()) return null

@@ -116,9 +116,9 @@ constexpr uint8_t WORD_WRAP_COMPACT_BREAK = 1; // Compact: fill row tightly with
 
 struct DeviceConfig {
     uint8_t recordMode = static_cast<uint8_t>(RecordMode::TOGGLE);
-    uint16_t pressDebounceMs = 25;
-    uint16_t releaseDebounceMs = 90;
-    uint16_t longPressMs = 550;
+    uint16_t pressDebounceMs = 15;
+    uint16_t releaseDebounceMs = 25;
+    uint16_t longPressMs = 500;
     uint8_t oledContrast = 180;
     uint8_t queryMode = static_cast<uint8_t>(QueryMode::TURBO);
     uint8_t micSensitivity = static_cast<uint8_t>(MicSensitivity::WHISPER);

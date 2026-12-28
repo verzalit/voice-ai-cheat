@@ -22,9 +22,10 @@ constexpr size_t MAX_SUBPROMPTS    = 12;
 constexpr size_t MAX_NAME_LEN      = 24;
 constexpr size_t MAX_REMOTE_HIST   = 40;
 constexpr size_t MAX_MENU_ITEMS    = StorageManager::MAX_LOCAL_CHATS;
-constexpr uint32_t TOGGLE_DOUBLE_OK_MS = 260;
-constexpr uint32_t HOLD_SHORT_TAP_MS   = 240;
-constexpr uint32_t HOLD_DOUBLE_OK_MS   = 320;
+constexpr uint32_t TOGGLE_DOUBLE_OK_MS   = 320;
+constexpr uint32_t HOLD_SHORT_TAP_MS     = 260;
+constexpr uint32_t HOLD_DOUBLE_OK_MS     = 380;
+constexpr uint32_t HOLD_CLARIFY_ARMED_MS = 4000;
 
 struct SubpromptItem {
     uint16_t id = proto::ID_NONE;
@@ -103,6 +104,9 @@ uint32_t toggleOkFirstClickMs = 0;
 bool holdDoubleWaitActive = false;
 uint32_t holdShortReleaseMs = 0;
 uint32_t holdRecPressStartMs = 0;
+bool holdRecFromDoubleTap = false;
+bool holdClarifyArmed = false;
+uint32_t holdClarifyArmedMs = 0;
 
 RemoteHistoryItem remoteHistory[MAX_REMOTE_HIST];
 uint8_t remoteHistoryCount = 0;
@@ -1050,6 +1054,8 @@ void handleButtonEvents() {
                 voiceSubpromptPending = false;
                 continueChatPending = false;
                 holdDoubleWaitActive = false;
+                holdRecFromDoubleTap = false;
+                holdClarifyArmed = false;
                 screenMode = feed.hasContent() ? UiScreenMode::FEED : UiScreenMode::IDLE;
                 continue;
             }
@@ -1059,23 +1065,40 @@ void handleButtonEvents() {
                     const uint32_t heldMs = (ev.timestampMs >= holdRecPressStartMs)
                         ? (ev.timestampMs - holdRecPressStartMs)
                         : audio.getRecordingDurationMs();
-                    if (!continueChatPending && !voiceSubpromptPending &&
-                        activeChatId != 0 && heldMs < HOLD_SHORT_TAP_MS) {
-                        // Short tap in Hold mode: cancel locally (no BLE TX) & open 320ms continuation window
-                        audio.stopRecording(true);
-                        holdDoubleWaitActive = true;
-                        holdShortReleaseMs = millis();
-                        screenMode = feed.hasContent() ? UiScreenMode::FEED : UiScreenMode::IDLE;
-                        Serial.printf("[UI] Hold short tap (%lums) -> waiting %lums for continue\n",
-                                      static_cast<unsigned long>(heldMs),
-                                      static_cast<unsigned long>(HOLD_DOUBLE_OK_MS));
-                        continue;
+                    if (activeChatId != 0 && !voiceSubpromptPending && heldMs < HOLD_SHORT_TAP_MS) {
+                        if (holdRecFromDoubleTap) {
+                            // Classic double-tap in Hold mode: arm clarification for 4s (awaiting press+hold OK)
+                            audio.stopRecording(true);
+                            holdRecFromDoubleTap = false;
+                            holdDoubleWaitActive = false;
+                            continueChatPending = false;
+                            holdClarifyArmed = true;
+                            holdClarifyArmedMs = millis();
+                            screenMode = feed.hasContent() ? UiScreenMode::FEED : UiScreenMode::IDLE;
+                            Serial.printf("[UI] Hold double-tap (%lums) -> CLARIFY ARMED (%lums)\n",
+                                          static_cast<unsigned long>(heldMs),
+                                          static_cast<unsigned long>(HOLD_CLARIFY_ARMED_MS));
+                            continue;
+                        }
+                        if (!continueChatPending) {
+                            // 1st short tap in Hold mode: cancel locally (no BLE TX) & open 380ms window
+                            audio.stopRecording(true);
+                            holdDoubleWaitActive = true;
+                            holdShortReleaseMs = millis();
+                            screenMode = feed.hasContent() ? UiScreenMode::FEED : UiScreenMode::IDLE;
+                            Serial.printf("[UI] Hold short tap (%lums) -> waiting %lums for continue\n",
+                                          static_cast<unsigned long>(heldMs),
+                                          static_cast<unsigned long>(HOLD_DOUBLE_OK_MS));
+                            continue;
+                        }
                     }
                     const bool wasSubprompt = voiceSubpromptPending;
                     audio.stopRecording(false);
                     voiceSubpromptPending = false;
                     continueChatPending = false;
                     holdDoubleWaitActive = false;
+                    holdRecFromDoubleTap = false;
+                    holdClarifyArmed = false;
                     previewAccepted = false;
                     if (wasSubprompt || deviceCfg.queryMode != static_cast<uint8_t>(proto::QueryMode::TURBO)) {
                         enterWaiting("Распознаю");
@@ -1210,6 +1233,7 @@ void handleButtonEvents() {
         if (ev.button == ButtonId::UP && ev.type == ButtonEventType::LONG_PRESS) {
             toggleOkWaitActive = false;
             holdDoubleWaitActive = false;
+            holdClarifyArmed = false;
             modeBeforeBoss = screenMode;
             screenMode = UiScreenMode::BOSS_BLANK;
             oled.setPowerSave(uiLayout.bossMode == 0);
@@ -1221,6 +1245,7 @@ void handleButtonEvents() {
         if (ev.button == ButtonId::DOWN && ev.type == ButtonEventType::LONG_PRESS) {
             toggleOkWaitActive = false;
             holdDoubleWaitActive = false;
+            holdClarifyArmed = false;
             menuLevel = 0;
             menuIndex = 0;
             screenMode = UiScreenMode::MENU;
@@ -1240,6 +1265,23 @@ void handleButtonEvents() {
         if (screenMode == UiScreenMode::IDLE &&
             ev.button == ButtonId::UP && ev.type == ButtonEventType::SHORT_CLICK) {
             openKeyboard("", false, false, 0);
+            continue;
+        }
+
+        // Hold clarify-armed overlay: DOWN cancels, OK press+hold records clarification
+        if (holdClarifyArmed) {
+            if (ev.button == ButtonId::DOWN && ev.type == ButtonEventType::PRESSED) {
+                holdClarifyArmed = false;
+                oledDirty = true;
+                continue;
+            }
+            if (ev.button == ButtonId::OK && ev.type == ButtonEventType::PRESSED) {
+                holdClarifyArmed = false;
+                holdRecFromDoubleTap = false;
+                holdRecPressStartMs = ev.timestampMs;
+                startVoiceRecording(false, true, activeChatId);
+                continue;
+            }
             continue;
         }
 
@@ -1266,9 +1308,11 @@ void handleButtonEvents() {
                 if (holdDoubleWaitActive && activeChatId != 0 &&
                     (pressNow - holdShortReleaseMs) <= HOLD_DOUBLE_OK_MS) {
                     holdDoubleWaitActive = false;
+                    holdRecFromDoubleTap = true;
                     startVoiceRecording(false, true, activeChatId);
                 } else {
                     holdDoubleWaitActive = false;
+                    holdRecFromDoubleTap = false;
                     startVoiceRecording(false, false, 0);
                 }
             } else if (!holdMode && ev.type == ButtonEventType::SHORT_CLICK) {
@@ -1319,7 +1363,7 @@ void setup() {
     transport.onFrameReceived(handleIncomingFrame);
     const bool bleOk = transport.begin();
 
-    Serial.println("=== Voice AI Cheat: Stage 3.4c.1 Firmware ===");
+    Serial.println("=== Voice AI Cheat: Stage 3.5a Firmware ===");
     Serial.printf("I2C:%s I2S:%s BLE:%s FEED:%s(%s) FS:%s(%lu/%uKB) KBD:OK(v4,nav=%u,sz=%u,btn=%u/%u/%u,UiV%u) PSRAM_FREE:%luKB\n",
                   i2cOk ? "OK" : "ER",
                   i2sOk ? "OK" : "ER",
@@ -1354,9 +1398,14 @@ void loop() {
             startVoiceRecording(false, false, 0);
         }
     }
-    // Expire Hold double-tap continuation window after 320ms
+    // Expire Hold double-tap continuation window after 380ms
     if (holdDoubleWaitActive && (millis() - holdShortReleaseMs) > HOLD_DOUBLE_OK_MS) {
         holdDoubleWaitActive = false;
+    }
+    // Expire Hold clarify-armed state after 4000ms
+    if (holdClarifyArmed && (millis() - holdClarifyArmedMs) >= HOLD_CLARIFY_ARMED_MS) {
+        holdClarifyArmed = false;
+        oledDirty = true;
     }
 
     // Sync initial state on subscribe
@@ -1453,6 +1502,7 @@ void loop() {
         snap.contrast = deviceCfg.oledContrast;
         snap.voiceSubprompt = voiceSubpromptPending;
         snap.continueChat = continueChatPending;
+        snap.clarifyArmed = holdClarifyArmed;
         snap.uiLayout = uiLayout;
         getLocalTime(snap.hour, snap.minute, snap.timeSynced);
         snap.batMv = currentBatMv;

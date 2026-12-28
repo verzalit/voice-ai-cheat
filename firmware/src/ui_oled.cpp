@@ -167,7 +167,21 @@ void UiOled::render(const UiSnapshot& snap, FeedViewer& feed, const OledKeyboard
             renderPreview(snap);
             break;
         case UiScreenMode::FEED:
-            feed.render(u8g2);
+            if (snap.clarifyArmed) {
+                u8g2.setDrawColor(1);
+                u8g2.setFont(u8g2_font_6x13B_t_cyrillic);
+                const char* t = "+ УТОЧНЕНИЕ";
+                const int tw = u8g2.getUTF8Width(t);
+                u8g2.drawUTF8((128 - tw) / 2, 26, t);
+                u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+                const char* sub = "Зажмите OK";
+                const int sw = u8g2.getUTF8Width(sub);
+                u8g2.drawUTF8((128 - sw) / 2, 42, sub);
+                u8g2.setFont(u8g2_font_5x8_t_cyrillic);
+                u8g2.drawUTF8(2, 62, "DN:Отмена");
+            } else {
+                feed.render(u8g2);
+            }
             break;
         case UiScreenMode::MENU:
             renderMenu(snap);

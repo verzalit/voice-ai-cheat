@@ -27,11 +27,11 @@ struct ButtonEvent {
 };
 
 struct ButtonConfig {
-    uint32_t pollIntervalMs = 10;         // Fixed sampling period
-    uint32_t pressDebounceMs = 25;        // Stable LOW required to confirm press
-    uint32_t releaseDebounceMs = 90;      // Stable HIGH required to confirm release
-    uint32_t postReleaseCooldownMs = 80;  // Ignore repeat press right after release
-    uint32_t longPressMs = 550;           // Hold threshold for LONG_PRESS
+    uint32_t pollIntervalMs = 5;          // Fixed sampling period (fast response)
+    uint32_t pressDebounceMs = 15;        // Stable LOW required to confirm press
+    uint32_t releaseDebounceMs = 25;      // Stable HIGH required to confirm release
+    uint32_t postReleaseCooldownMs = 20;  // Ignore repeat press right after release
+    uint32_t longPressMs = 500;           // Hold threshold for LONG_PRESS
 };
 
 const char* buttonIdName(ButtonId id);

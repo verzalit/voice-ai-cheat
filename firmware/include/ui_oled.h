@@ -28,6 +28,7 @@ struct UiSnapshot {
     uint8_t contrast = 180;
     bool voiceSubprompt = false;
     bool continueChat = false;
+    bool clarifyArmed = false;
 
     // Stage 3.1 / 3.2: Customizable OLED layout, clock, battery, LittleFS
     proto::UiLayoutConfig uiLayout;

@@ -16,6 +16,8 @@ constexpr const char* kKeyScrollLn  = "scroll_ln";
 constexpr const char* kKeyWordWrap  = "word_wrap";
 constexpr const char* kKeyUiLayout  = "ui_layout";
 constexpr const char* kKeyCacheKb   = "cache_kb";
+constexpr const char* kKeyCfgVer    = "cfg_ver";
+constexpr uint8_t kCurrentCfgVer    = 2;
 
 uint16_t clampU16(uint16_t val, uint16_t lo, uint16_t hi) {
     if (val < lo) return lo;
@@ -73,8 +75,11 @@ void ButtonManager::begin() {
 
 proto::DeviceConfig ButtonManager::loadDeviceConfig() {
     proto::DeviceConfig cfg;
+    uint8_t cfgVer = 0;
+    bool needMigration = false;
     Preferences prefs;
     if (prefs.begin(kNvsNamespace, true)) {
+        cfgVer = prefs.getUChar(kKeyCfgVer, 0);
         cfg.recordMode = prefs.getUChar(kKeyRecMode, cfg.recordMode);
         cfg.pressDebounceMs = prefs.getUShort(kKeyPressDb, cfg.pressDebounceMs);
         cfg.releaseDebounceMs = prefs.getUShort(kKeyRelDb, cfg.releaseDebounceMs);
@@ -88,14 +93,28 @@ proto::DeviceConfig ButtonManager::loadDeviceConfig() {
         cfg.wordWrapMode = prefs.getUChar(kKeyWordWrap, cfg.wordWrapMode);
         prefs.end();
     }
+    if (cfgVer < kCurrentCfgVer) {
+        needMigration = true;
+        cfg.pressDebounceMs = 15;
+        cfg.releaseDebounceMs = 25;
+        cfg.longPressMs = 500;
+        Preferences wPrefs;
+        if (wPrefs.begin(kNvsNamespace, false)) {
+            wPrefs.putUShort(kKeyPressDb, cfg.pressDebounceMs);
+            wPrefs.putUShort(kKeyRelDb, cfg.releaseDebounceMs);
+            wPrefs.putUShort(kKeyLongMs, cfg.longPressMs);
+            wPrefs.putUChar(kKeyCfgVer, kCurrentCfgVer);
+            wPrefs.end();
+        }
+    }
     cfg.recordMode = (cfg.recordMode == static_cast<uint8_t>(proto::RecordMode::HOLD))
         ? static_cast<uint8_t>(proto::RecordMode::HOLD)
         : static_cast<uint8_t>(proto::RecordMode::TOGGLE);
     if (cfg.queryMode > static_cast<uint8_t>(proto::QueryMode::VERIFY_AUTO_2S)) {
         cfg.queryMode = static_cast<uint8_t>(proto::QueryMode::TURBO);
     }
-    cfg.pressDebounceMs = clampU16(cfg.pressDebounceMs, 10, 100);
-    cfg.releaseDebounceMs = clampU16(cfg.releaseDebounceMs, 20, 300);
+    cfg.pressDebounceMs = clampU16(cfg.pressDebounceMs, 5, 100);
+    cfg.releaseDebounceMs = clampU16(cfg.releaseDebounceMs, 10, 200);
     cfg.longPressMs = clampU16(cfg.longPressMs, 250, 2000);
     cfg.micSensitivity = (cfg.micSensitivity == static_cast<uint8_t>(proto::MicSensitivity::NORMAL))
         ? static_cast<uint8_t>(proto::MicSensitivity::NORMAL)
@@ -112,6 +131,12 @@ proto::DeviceConfig ButtonManager::loadDeviceConfig() {
         ? proto::WORD_WRAP_COMPACT_BREAK
         : proto::WORD_WRAP_BY_WORD;
     applyDeviceConfig(cfg);
+    Serial.printf("[BTN] Debounce: press=%ums release=%ums long=%ums poll=%lums%s\n",
+                  static_cast<unsigned>(cfg.pressDebounceMs),
+                  static_cast<unsigned>(cfg.releaseDebounceMs),
+                  static_cast<unsigned>(cfg.longPressMs),
+                  static_cast<unsigned long>(config_.pollIntervalMs),
+                  needMigration ? " (migrated v2)" : "");
     return cfg;
 }
 
@@ -120,14 +145,15 @@ bool ButtonManager::saveDeviceConfig(const proto::DeviceConfig& cfg) {
     clean.recordMode = (clean.recordMode == static_cast<uint8_t>(proto::RecordMode::HOLD))
         ? static_cast<uint8_t>(proto::RecordMode::HOLD)
         : static_cast<uint8_t>(proto::RecordMode::TOGGLE);
-    clean.pressDebounceMs = clampU16(clean.pressDebounceMs, 10, 100);
-    clean.releaseDebounceMs = clampU16(clean.releaseDebounceMs, 20, 300);
+    clean.pressDebounceMs = clampU16(clean.pressDebounceMs, 5, 100);
+    clean.releaseDebounceMs = clampU16(clean.releaseDebounceMs, 10, 200);
     clean.longPressMs = clampU16(clean.longPressMs, 250, 2000);
 
     Preferences prefs;
     if (!prefs.begin(kNvsNamespace, false)) {
         return false;
     }
+    prefs.putUChar(kKeyCfgVer, kCurrentCfgVer);
     prefs.putUChar(kKeyRecMode, clean.recordMode);
     prefs.putUShort(kKeyPressDb, clean.pressDebounceMs);
     prefs.putUShort(kKeyRelDb, clean.releaseDebounceMs);

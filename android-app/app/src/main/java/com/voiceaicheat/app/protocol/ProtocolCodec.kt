@@ -6,7 +6,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Mirror of firmware/include/protocol.h (v0.11).
+ * Mirror of firmware/include/protocol.h (v0.12 / KeyboardConfig v3).
  * Frame: [MAGIC: 0xAA 0x55][TYPE: 1B][SEQ: 2B LE][LEN: 2B LE][PAYLOAD: LEN B][CRC16-CCITT: 2B LE]
  */
 object ProtocolCodec {
@@ -66,20 +66,35 @@ object ProtocolCodec {
     const val KB_TOK_BS: String = "\b"
     const val KB_TOK_SWITCH: String = "\u000F"
     const val KB_TOK_CANCEL: String = "\u001B"
+    const val KB_TOK_LEFT: String = "\u0011"
+    const val KB_TOK_RIGHT: String = "\u0012"
+    const val KB_TOK_FRAC: String = "\u0013"
 
-    val DEFAULT_TEXT_KEYS: List<String> = listOf(
-        "а", "б", "в", "г", "д", "е", "ё", "ж", "з", "и", "й",
-        "к", "л", "м", "н", "о", "п", "р", "с", "т", "у", "ф",
-        "х", "ц", "ч", "ш", "щ", "ъ", "ы", "ь", "э", "ю", "я",
-        KB_TOK_SPACE, KB_TOK_BS, KB_TOK_SWITCH, KB_TOK_CANCEL
+    // KeyboardConfig v3 navigation & button constants
+    const val KB_NAV_ROWS: Int = 0
+    const val KB_NAV_LINEAR: Int = 1
+
+    const val KB_LONG_PREV_ROW: Int = 0
+    const val KB_LONG_BS: Int = 1
+    const val KB_LONG_SWITCH: Int = 2
+    const val KB_LONG_CANCEL: Int = 3
+
+    const val KB_BTN_UP: Int = 0
+    const val KB_BTN_OK: Int = 1
+    const val KB_BTN_DOWN: Int = 2
+
+    val DEFAULT_TEXT_ROWS: List<List<String>> = listOf(
+        listOf("а", "б", "в", "г", "д", "е", "ё", "ж", "з", "и", "й"),
+        listOf("к", "л", "м", "н", "о", "п", "р", "с", "т", "у", "ф"),
+        listOf("х", "ц", "ч", "ш", "щ", "ъ", "ы", "ь", "э", "ю", "я"),
+        listOf(KB_TOK_SPACE, KB_TOK_LEFT, KB_TOK_RIGHT, KB_TOK_BS, KB_TOK_SWITCH, KB_TOK_CANCEL, "?", ",", ".")
     )
 
-    val DEFAULT_MATH_KEYS: List<String> = listOf(
-        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
-        "x", "y", "a", "b", "n", "t",
-        "+", "-", "*", "/", "=", "^", "(", ")", "<", ">", "<=", ">=", ".", ",",
-        "sqrt(", "log(", "sin(", "cos(", "pi",
-        KB_TOK_SPACE, KB_TOK_BS, KB_TOK_SWITCH, KB_TOK_CANCEL
+    val DEFAULT_MATH_ROWS: List<List<String>> = listOf(
+        listOf("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ".", ","),
+        listOf("+", "-", "*", "/", "=", "^", "(", ")", "<", ">", "<=", ">=", "sqrt(", "x", "y"),
+        listOf(KB_TOK_FRAC, "sin(", "cos(", "tg(", "log(", "ln(", "pi"),
+        listOf(KB_TOK_LEFT, KB_TOK_RIGHT, KB_TOK_BS, KB_TOK_SPACE, KB_TOK_SWITCH, KB_TOK_CANCEL)
     )
 
     const val UI_MENU_ITEM_COUNT: Int = 10
@@ -168,12 +183,17 @@ object ProtocolCodec {
     )
 
     data class KeyboardConfig(
-        val version: Int = 1,
+        val version: Int = 3,
         val repeatMs: Int = 130,
         val holdDelayMs: Int = 320,
+        val navMode: Int = KB_NAV_ROWS,
+        val longRowAction: Int = KB_LONG_PREV_ROW,
+        val btnRow: Int = KB_BTN_UP,
+        val btnCol: Int = KB_BTN_DOWN,
+        val btnSelect: Int = KB_BTN_OK,
         val mathSubjectIds: List<Int> = emptyList(),
-        val textKeys: List<String> = DEFAULT_TEXT_KEYS,
-        val mathKeys: List<String> = DEFAULT_MATH_KEYS
+        val textRows: List<List<String>> = DEFAULT_TEXT_ROWS,
+        val mathRows: List<List<String>> = DEFAULT_MATH_ROWS
     )
 
     data class HistoryIndexEntry(
@@ -622,60 +642,77 @@ object ProtocolCodec {
         )
     }
 
+    private fun sanitizeKeyboardRows(rows: List<List<String>>, fallback: List<List<String>>): List<List<String>> {
+        val cleaned = rows.mapNotNull { row ->
+            val keys = row.mapNotNull { tok ->
+                val trimmed = trimUtf8(tok, 8)
+                if (trimmed.isNotEmpty()) String(trimmed, Charsets.UTF_8) else null
+            }.take(20)
+            if (keys.isNotEmpty()) keys else null
+        }.take(6)
+        return cleaned.ifEmpty { fallback }
+    }
+
     fun sanitizeKeyboardConfig(cfg: KeyboardConfig): KeyboardConfig {
-        val cleanText = cfg.textKeys
-            .mapNotNull { tok ->
-                val trimmed = trimUtf8(tok, 8)
-                if (trimmed.isNotEmpty()) String(trimmed, Charsets.UTF_8) else null
-            }
-            .take(64)
-            .ifEmpty { DEFAULT_TEXT_KEYS }
-        val cleanMath = cfg.mathKeys
-            .mapNotNull { tok ->
-                val trimmed = trimUtf8(tok, 8)
-                if (trimmed.isNotEmpty()) String(trimmed, Charsets.UTF_8) else null
-            }
-            .take(64)
-            .ifEmpty { DEFAULT_MATH_KEYS }
+        val validPerm = cfg.btnRow in 0..2 && cfg.btnCol in 0..2 && cfg.btnSelect in 0..2 &&
+            cfg.btnRow != cfg.btnCol && cfg.btnRow != cfg.btnSelect && cfg.btnCol != cfg.btnSelect
+        val bRow = if (validPerm) cfg.btnRow else KB_BTN_UP
+        val bCol = if (validPerm) cfg.btnCol else KB_BTN_DOWN
+        val bSel = if (validPerm) cfg.btnSelect else KB_BTN_OK
+
         val cleanMathSubjs = cfg.mathSubjectIds
             .map { it and 0xFFFF }
             .distinct()
             .take(12)
+
         return KeyboardConfig(
-            version = 1,
+            version = 3,
             repeatMs = cfg.repeatMs.coerceIn(60, 400),
             holdDelayMs = cfg.holdDelayMs.coerceIn(180, 600),
+            navMode = if (cfg.navMode == KB_NAV_LINEAR) KB_NAV_LINEAR else KB_NAV_ROWS,
+            longRowAction = cfg.longRowAction.coerceIn(0, 3),
+            btnRow = bRow,
+            btnCol = bCol,
+            btnSelect = bSel,
             mathSubjectIds = cleanMathSubjs,
-            textKeys = cleanText,
-            mathKeys = cleanMath
+            textRows = sanitizeKeyboardRows(cfg.textRows, DEFAULT_TEXT_ROWS),
+            mathRows = sanitizeKeyboardRows(cfg.mathRows, DEFAULT_MATH_ROWS)
         )
     }
 
     fun encodeKeyboardConfig(cfg: KeyboardConfig): ByteArray {
         val c = sanitizeKeyboardConfig(cfg)
         val out = ByteArrayOutputStream()
-        out.write(1) // version
+        out.write(3) // version 3
         out.write(c.repeatMs and 0xFF)
         out.write((c.repeatMs ushr 8) and 0xFF)
         out.write(c.holdDelayMs and 0xFF)
         out.write((c.holdDelayMs ushr 8) and 0xFF)
+        out.write(c.navMode)
+        out.write(c.longRowAction)
+        out.write(c.btnRow)
+        out.write(c.btnCol)
+        out.write(c.btnSelect)
         out.write(c.mathSubjectIds.size)
         for (id in c.mathSubjectIds) {
             out.write(id and 0xFF)
             out.write((id ushr 8) and 0xFF)
         }
-        out.write(c.textKeys.size)
-        for (k in c.textKeys) {
-            val kb = trimUtf8(k, 8)
-            out.write(kb.size)
-            out.write(kb)
+
+        fun writeGrid(rows: List<List<String>>) {
+            out.write(rows.size)
+            for (row in rows) {
+                out.write(row.size)
+                for (k in row) {
+                    val kb = trimUtf8(k, 8)
+                    out.write(kb.size)
+                    out.write(kb)
+                }
+            }
         }
-        out.write(c.mathKeys.size)
-        for (k in c.mathKeys) {
-            val kb = trimUtf8(k, 8)
-            out.write(kb.size)
-            out.write(kb)
-        }
+        writeGrid(c.textRows)
+        writeGrid(c.mathRows)
+
         val bytes = out.toByteArray()
         require(bytes.size <= KEYBOARD_CONFIG_MAX_BYTES) {
             "KeyboardConfig exceeds $KEYBOARD_CONFIG_MAX_BYTES bytes (${bytes.size})"
@@ -684,15 +721,29 @@ object ProtocolCodec {
     }
 
     fun decodeKeyboardConfig(payload: ByteArray): KeyboardConfig? {
-        if (payload.size < 8) return null
+        if (payload.size < 10) return null
         var pos = 0
         val ver = payload[pos++].toInt() and 0xFF
-        if (ver != 1) return null
+        if (ver != 2 && ver != 3) return null // Reject legacy v1 so v3 4-row defaults take over cleanly
+
         val rep = ((payload[pos].toInt() and 0xFF) or ((payload[pos + 1].toInt() and 0xFF) shl 8))
         pos += 2
         val hld = ((payload[pos].toInt() and 0xFF) or ((payload[pos + 1].toInt() and 0xFF) shl 8))
         pos += 2
+        val nav = payload[pos++].toInt() and 0xFF
+        val longRow = payload[pos++].toInt() and 0xFF
 
+        var bRow = KB_BTN_UP
+        var bCol = KB_BTN_DOWN
+        var bSel = KB_BTN_OK
+        if (ver == 3) {
+            if (pos + 4 > payload.size) return null
+            bRow = payload[pos++].toInt() and 0xFF
+            bCol = payload[pos++].toInt() and 0xFF
+            bSel = payload[pos++].toInt() and 0xFF
+        }
+
+        if (pos >= payload.size) return null
         val mSubjCnt = payload[pos++].toInt() and 0xFF
         if (mSubjCnt > 12 || pos + mSubjCnt * 2 > payload.size) return null
         val mSubjs = ArrayList<Int>(mSubjCnt)
@@ -702,38 +753,44 @@ object ProtocolCodec {
             mSubjs.add(id)
         }
 
-        if (pos >= payload.size) return null
-        val tCnt = payload[pos++].toInt() and 0xFF
-        if (tCnt == 0 || tCnt > 64) return null
-        val tKeys = ArrayList<String>(tCnt)
-        for (i in 0 until tCnt) {
+        fun readGrid(): List<List<String>>? {
             if (pos >= payload.size) return null
-            val kLen = payload[pos++].toInt() and 0xFF
-            if (kLen == 0 || kLen > 8 || pos + kLen > payload.size) return null
-            tKeys.add(String(payload, pos, kLen, Charsets.UTF_8))
-            pos += kLen
+            val rCnt = payload[pos++].toInt() and 0xFF
+            if (rCnt == 0 || rCnt > 6) return null
+            val rows = ArrayList<List<String>>(rCnt)
+            for (r in 0 until rCnt) {
+                if (pos >= payload.size) return null
+                val kCnt = payload[pos++].toInt() and 0xFF
+                if (kCnt == 0 || kCnt > 20) return null
+                val row = ArrayList<String>(kCnt)
+                for (c in 0 until kCnt) {
+                    if (pos >= payload.size) return null
+                    val kLen = payload[pos++].toInt() and 0xFF
+                    if (kLen == 0 || kLen > 8 || pos + kLen > payload.size) return null
+                    row.add(String(payload, pos, kLen, Charsets.UTF_8))
+                    pos += kLen
+                }
+                rows.add(row)
+            }
+            return rows
         }
 
-        if (pos >= payload.size) return null
-        val mCnt = payload[pos++].toInt() and 0xFF
-        if (mCnt == 0 || mCnt > 64) return null
-        val mKeys = ArrayList<String>(mCnt)
-        for (i in 0 until mCnt) {
-            if (pos >= payload.size) return null
-            val kLen = payload[pos++].toInt() and 0xFF
-            if (kLen == 0 || kLen > 8 || pos + kLen > payload.size) return null
-            mKeys.add(String(payload, pos, kLen, Charsets.UTF_8))
-            pos += kLen
-        }
+        val tRows = readGrid() ?: return null
+        val mRows = readGrid() ?: return null
 
         return sanitizeKeyboardConfig(
             KeyboardConfig(
-                version = 1,
+                version = 3,
                 repeatMs = rep,
                 holdDelayMs = hld,
+                navMode = nav,
+                longRowAction = longRow,
+                btnRow = bRow,
+                btnCol = bCol,
+                btnSelect = bSel,
                 mathSubjectIds = mSubjs,
-                textKeys = tKeys,
-                mathKeys = mKeys
+                textRows = tRows,
+                mathRows = mRows
             )
         )
     }

@@ -200,7 +200,8 @@ class MainActivity : ComponentActivity() {
                                 onSaveSettings = { updated -> bleServiceState.value?.saveSettings(updated) },
                                 onApplyBoardConfig = { cfg -> bleServiceState.value?.applyBoardConfig(cfg) },
                                 onApplyUiLayout = { lay -> bleServiceState.value?.applyUiLayout(lay) },
-                                onApplyKeyboardConfig = { cfg -> bleServiceState.value?.applyKeyboardConfig(cfg) }
+                                onApplyKeyboardConfig = { cfg -> bleServiceState.value?.applyKeyboardConfig(cfg) },
+                                onApplyCacheLimitKb = { kb -> bleServiceState.value?.setChatCacheLimitKb(kb) }
                             )
                         }
 

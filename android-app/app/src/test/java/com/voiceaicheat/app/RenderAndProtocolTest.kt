@@ -510,23 +510,70 @@ class RenderAndProtocolTest {
         val customCfg = ProtocolCodec.KeyboardConfig(
             repeatMs = 110,
             holdDelayMs = 280,
+            navMode = ProtocolCodec.KB_NAV_ROWS,
+            longRowAction = ProtocolCodec.KB_LONG_BS,
+            btnRow = ProtocolCodec.KB_BTN_UP,
+            btnCol = ProtocolCodec.KB_BTN_OK,
+            btnSelect = ProtocolCodec.KB_BTN_DOWN,
             mathSubjectIds = listOf(1, 3),
-            textKeys = listOf("а", "б", "?", ProtocolCodec.KB_TOK_SPACE, ProtocolCodec.KB_TOK_BS, ProtocolCodec.KB_TOK_SWITCH, ProtocolCodec.KB_TOK_CANCEL),
-            mathKeys = listOf("1", "x", "tg(", "^2", ProtocolCodec.KB_TOK_SPACE, ProtocolCodec.KB_TOK_BS, ProtocolCodec.KB_TOK_SWITCH, ProtocolCodec.KB_TOK_CANCEL)
+            textRows = listOf(
+                listOf("а", "б", "в"),
+                listOf(ProtocolCodec.KB_TOK_SPACE, ProtocolCodec.KB_TOK_LEFT, ProtocolCodec.KB_TOK_RIGHT, ProtocolCodec.KB_TOK_BS, ProtocolCodec.KB_TOK_SWITCH, ProtocolCodec.KB_TOK_CANCEL)
+            ),
+            mathRows = listOf(
+                listOf("1", "2", "x", ProtocolCodec.KB_TOK_FRAC),
+                listOf(ProtocolCodec.KB_TOK_SWITCH, ProtocolCodec.KB_TOK_CANCEL)
+            )
         )
         val enc = ProtocolCodec.encodeKeyboardConfig(customCfg)
         assertTrue(enc.size <= ProtocolCodec.KEYBOARD_CONFIG_MAX_BYTES)
+        assertEquals(3, enc[0].toInt() and 0xFF)
         val dec = ProtocolCodec.decodeKeyboardConfig(enc)!!
-        assertEquals(1, dec.version)
+        assertEquals(3, dec.version)
         assertEquals(110, dec.repeatMs)
         assertEquals(280, dec.holdDelayMs)
+        assertEquals(ProtocolCodec.KB_NAV_ROWS, dec.navMode)
+        assertEquals(ProtocolCodec.KB_LONG_BS, dec.longRowAction)
+        assertEquals(ProtocolCodec.KB_BTN_UP, dec.btnRow)
+        assertEquals(ProtocolCodec.KB_BTN_OK, dec.btnCol)
+        assertEquals(ProtocolCodec.KB_BTN_DOWN, dec.btnSelect)
         assertEquals(listOf(1, 3), dec.mathSubjectIds)
-        assertEquals(customCfg.textKeys, dec.textKeys)
-        assertEquals(customCfg.mathKeys, dec.mathKeys)
+        assertEquals(customCfg.textRows, dec.textRows)
+        assertEquals(customCfg.mathRows, dec.mathRows)
 
-        // Default layout sizes match firmware/src/oled_keyboard.cpp (37 text, 39 math)
-        assertEquals(37, ProtocolCodec.DEFAULT_TEXT_KEYS.size)
-        assertEquals(39, ProtocolCodec.DEFAULT_MATH_KEYS.size)
+        // Duplicate button roles must sanitize back to {0, 2, 1}
+        val badBtns = ProtocolCodec.sanitizeKeyboardConfig(
+            customCfg.copy(btnRow = 1, btnCol = 1, btnSelect = 2)
+        )
+        assertEquals(ProtocolCodec.KB_BTN_UP, badBtns.btnRow)
+        assertEquals(ProtocolCodec.KB_BTN_DOWN, badBtns.btnCol)
+        assertEquals(ProtocolCodec.KB_BTN_OK, badBtns.btnSelect)
+
+        // Backward compatibility: decode legacy v2 payload (no btn_row/btn_col/btn_select)
+        val v2Out = java.io.ByteArrayOutputStream()
+        v2Out.write(2) // version 2
+        v2Out.write(130); v2Out.write(0) // repeatMs
+        v2Out.write(64); v2Out.write(1)  // holdDelayMs = 320
+        v2Out.write(0) // navMode = ROWS
+        v2Out.write(0) // longRowAction = PREV_ROW
+        v2Out.write(0) // mathSubjCount = 0
+        v2Out.write(1); v2Out.write(1); v2Out.write(1); v2Out.write('a'.code) // textRows
+        v2Out.write(1); v2Out.write(1); v2Out.write(1); v2Out.write('1'.code) // mathRows
+        val decV2 = ProtocolCodec.decodeKeyboardConfig(v2Out.toByteArray())!!
+        assertEquals(3, decV2.version)
+        assertEquals(ProtocolCodec.KB_BTN_UP, decV2.btnRow)
+        assertEquals(ProtocolCodec.KB_BTN_DOWN, decV2.btnCol)
+        assertEquals(ProtocolCodec.KB_BTN_OK, decV2.btnSelect)
+
+        // Legacy v1 must return null so defaults v3 kick in
+        val v1Bytes = byteArrayOf(1, 130.toByte(), 0, 64, 1, 0, 1, 1, 'a'.code.toByte(), 1, 1, '1'.code.toByte())
+        assertTrue("Legacy v1 KeyboardConfig must return null", ProtocolCodec.decodeKeyboardConfig(v1Bytes) == null)
+
+        // Default 4-row grid dimensions match firmware/src/oled_keyboard.cpp
+        assertEquals(4, ProtocolCodec.DEFAULT_TEXT_ROWS.size)
+        assertEquals(listOf(11, 11, 11, 9), ProtocolCodec.DEFAULT_TEXT_ROWS.map { it.size })
+        assertEquals(4, ProtocolCodec.DEFAULT_MATH_ROWS.size)
+        assertEquals(listOf(12, 15, 7, 6), ProtocolCodec.DEFAULT_MATH_ROWS.map { it.size })
     }
 
     @Test

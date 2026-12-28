@@ -1,22 +1,20 @@
 #include "oled_keyboard.h"
 #include "protocol.h"
+#include "ui_sprites.h"
 #include <string.h>
 
 namespace {
-const char* const kDefaultTextKeys[] = {
-    "а", "б", "в", "г", "д", "е", "ё", "ж", "з", "и", "й",
-    "к", "л", "м", "н", "о", "п", "р", "с", "т", "у", "ф",
-    "х", "ц", "ч", "ш", "щ", "ъ", "ы", "ь", "э", "ю", "я",
-    " ", "\b", "\x0F", "\x1B"
-};
+// Default 4-row Text layout (Russian A-Ya + compact control row)
+const char* const kTextRow0[] = { "а", "б", "в", "г", "д", "е", "ё", "ж", "з", "и", "й" };
+const char* const kTextRow1[] = { "к", "л", "м", "н", "о", "п", "р", "с", "т", "у", "ф" };
+const char* const kTextRow2[] = { "х", "ц", "ч", "ш", "щ", "ъ", "ы", "ь", "э", "ю", "я" };
+const char* const kTextRow3[] = { " ", "\x11", "\x12", "\b", "\x0F", "\x1B", "?", ",", "." };
 
-const char* const kDefaultMathKeys[] = {
-    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
-    "x", "y", "a", "b", "n", "t",
-    "+", "-", "*", "/", "=", "^", "(", ")", "<", ">", "<=", ">=", ".", ",",
-    "sqrt(", "log(", "sin(", "cos(", "pi",
-    " ", "\b", "\x0F", "\x1B"
-};
+// Default 4-row Math layout (Photomath-inspired, zero up/down arrows)
+const char* const kMathRow0[] = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "," };
+const char* const kMathRow1[] = { "+", "-", "*", "/", "=", "^", "(", ")", "<", ">", "<=", ">=", "sqrt(", "x", "y" };
+const char* const kMathRow2[] = { "\x13", "sin(", "cos(", "tg(", "log(", "ln(", "pi" };
+const char* const kMathRow3[] = { "\x11", "\x12", "\b", " ", "\x0F", "\x1B" };
 
 void copyUtf8Safe(char* dst, size_t dstCap, const char* src, size_t srcLen) {
     if (!dst || dstCap == 0) return;
@@ -45,32 +43,42 @@ uint16_t clampU16(uint16_t v, uint16_t lo, uint16_t hi) {
     if (v > hi) return hi;
     return v;
 }
+
+bool matchTokenStr(const char* tok, const char* target) {
+    return (tok && strcmp(tok, target) == 0);
+}
 } // namespace
 
 OledKeyboard::OledKeyboard() {
     resetToDefaults();
 }
 
+void OledKeyboard::initRowFromArray(KeyRow& row, const char* const* arr, size_t count) {
+    row.count = 0;
+    for (size_t i = 0; i < count && row.count < MAX_COLS; ++i) {
+        copyUtf8Safe(row.keys[row.count].utf8, MAX_KEY_BYTES + 1, arr[i], strlen(arr[i]));
+        row.count++;
+    }
+}
+
 void OledKeyboard::resetToDefaults() {
     repeatMs_ = 130;
     holdDelayMs_ = 320;
+    navMode_ = NAV_MODE_ROWS;
+    longUpAction_ = LONG_UP_PREV_ROW;
     mathSubjectCount_ = 0;
 
-    textKeyCount_ = 0;
-    const size_t tCnt = sizeof(kDefaultTextKeys) / sizeof(kDefaultTextKeys[0]);
-    for (size_t i = 0; i < tCnt && textKeyCount_ < MAX_KEYS; ++i) {
-        copyUtf8Safe(textKeys_[textKeyCount_].utf8, MAX_KEY_BYTES + 1,
-                     kDefaultTextKeys[i], strlen(kDefaultTextKeys[i]));
-        textKeyCount_++;
-    }
+    textGrid_.rowCount = 4;
+    initRowFromArray(textGrid_.rows[0], kTextRow0, sizeof(kTextRow0) / sizeof(kTextRow0[0]));
+    initRowFromArray(textGrid_.rows[1], kTextRow1, sizeof(kTextRow1) / sizeof(kTextRow1[0]));
+    initRowFromArray(textGrid_.rows[2], kTextRow2, sizeof(kTextRow2) / sizeof(kTextRow2[0]));
+    initRowFromArray(textGrid_.rows[3], kTextRow3, sizeof(kTextRow3) / sizeof(kTextRow3[0]));
 
-    mathKeyCount_ = 0;
-    const size_t mCnt = sizeof(kDefaultMathKeys) / sizeof(kDefaultMathKeys[0]);
-    for (size_t i = 0; i < mCnt && mathKeyCount_ < MAX_KEYS; ++i) {
-        copyUtf8Safe(mathKeys_[mathKeyCount_].utf8, MAX_KEY_BYTES + 1,
-                     kDefaultMathKeys[i], strlen(kDefaultMathKeys[i]));
-        mathKeyCount_++;
-    }
+    mathGrid_.rowCount = 4;
+    initRowFromArray(mathGrid_.rows[0], kMathRow0, sizeof(kMathRow0) / sizeof(kMathRow0[0]));
+    initRowFromArray(mathGrid_.rows[1], kMathRow1, sizeof(kMathRow1) / sizeof(kMathRow1[0]));
+    initRowFromArray(mathGrid_.rows[2], kMathRow2, sizeof(kMathRow2) / sizeof(kMathRow2[0]));
+    initRowFromArray(mathGrid_.rows[3], kMathRow3, sizeof(kMathRow3) / sizeof(kMathRow3[0]));
 }
 
 void OledKeyboard::open(const char* initialText, bool mathDefault, bool fromPreview,
@@ -81,8 +89,10 @@ void OledKeyboard::open(const char* initialText, bool mathDefault, bool fromPrev
         copyUtf8Safe(textBuf_, sizeof(textBuf_), initialText, strlen(initialText));
         textLen_ = strlen(textBuf_);
     }
+    cursorBytePos_ = textLen_;
     layout_ = mathDefault ? 1 : 0;
-    cursor_ = 0;
+    curRow_ = 0;
+    curCol_ = 0;
     fromPreview_ = fromPreview;
     continueChat_ = continueChat && (chatId != 0);
     chatId_ = continueChat_ ? chatId : 0;
@@ -97,16 +107,86 @@ bool OledKeyboard::isMathSubject(uint16_t subjectId) const {
     return false;
 }
 
-void OledKeyboard::stepCursor(int delta) {
-    const int count = (layout_ == 1) ? mathKeyCount_ : textKeyCount_;
-    if (count <= 0) return;
-    int next = (static_cast<int>(cursor_) + delta) % count;
-    if (next < 0) next += count;
-    cursor_ = static_cast<int16_t>(next);
+void OledKeyboard::clampCursorPosition() {
+    const LayoutGrid& g = activeGrid();
+    if (g.rowCount == 0) {
+        curRow_ = 0;
+        curCol_ = 0;
+        return;
+    }
+    if (curRow_ >= g.rowCount) curRow_ = g.rowCount - 1;
+    const uint8_t cols = g.rows[curRow_].count;
+    if (cols == 0) {
+        curCol_ = 0;
+    } else if (curCol_ >= cols) {
+        curCol_ = cols - 1;
+    }
+}
+
+void OledKeyboard::stepCol(int delta) {
+    const LayoutGrid& g = activeGrid();
+    if (g.rowCount == 0) return;
+    clampCursorPosition();
+    const int cols = g.rows[curRow_].count;
+    if (cols <= 0) return;
+    int next = (static_cast<int>(curCol_) + delta) % cols;
+    if (next < 0) next += cols;
+    curCol_ = static_cast<uint8_t>(next);
+}
+
+void OledKeyboard::stepLinear(int delta) {
+    const LayoutGrid& g = activeGrid();
+    int total = 0;
+    int flat = 0;
+    for (uint8_t r = 0; r < g.rowCount; ++r) {
+        if (r == curRow_) flat = total + curCol_;
+        total += g.rows[r].count;
+    }
+    if (total <= 0) return;
+    int next = (flat + delta) % total;
+    if (next < 0) next += total;
+    int acc = 0;
+    for (uint8_t r = 0; r < g.rowCount; ++r) {
+        if (next < acc + g.rows[r].count) {
+            curRow_ = r;
+            curCol_ = static_cast<uint8_t>(next - acc);
+            return;
+        }
+        acc += g.rows[r].count;
+    }
+}
+
+void OledKeyboard::onUpShortClick() {
+    const LayoutGrid& g = activeGrid();
+    if (g.rowCount == 0) return;
+    curRow_ = static_cast<uint8_t>((curRow_ + 1) % g.rowCount);
+    curCol_ = 0;
+}
+
+KbAction OledKeyboard::onUpLongPress() {
+    const LayoutGrid& g = activeGrid();
+    switch (longUpAction_) {
+        case LONG_UP_BACKSPACE:
+            backspaceAtCursor();
+            return KbAction::NONE;
+        case LONG_UP_SWITCH_LAYOUT:
+            switchLayout();
+            return KbAction::NONE;
+        case LONG_UP_CANCEL:
+            return KbAction::CANCELLED;
+        case LONG_UP_PREV_ROW:
+        default:
+            if (g.rowCount > 0) {
+                curRow_ = static_cast<uint8_t>((curRow_ + g.rowCount - 1) % g.rowCount);
+                curCol_ = 0;
+            }
+            return KbAction::NONE;
+    }
 }
 
 void OledKeyboard::onUpPressed(uint32_t nowMs) {
-    stepCursor(-1);
+    // Called only in LINEAR mode
+    stepLinear(-1);
     holdTracking_ = true;
     holdDir_ = -1;
     holdStartMs_ = nowMs;
@@ -114,7 +194,11 @@ void OledKeyboard::onUpPressed(uint32_t nowMs) {
 }
 
 void OledKeyboard::onDownPressed(uint32_t nowMs) {
-    stepCursor(+1);
+    if (navMode_ == NAV_MODE_ROWS) {
+        stepCol(+1);
+    } else {
+        stepLinear(+1);
+    }
     holdTracking_ = true;
     holdDir_ = +1;
     holdStartMs_ = nowMs;
@@ -122,6 +206,29 @@ void OledKeyboard::onDownPressed(uint32_t nowMs) {
 }
 
 bool OledKeyboard::tick(uint32_t nowMs, bool upHeld, bool dnHeld) {
+    if (navMode_ == NAV_MODE_ROWS) {
+        // In ROWS mode, only DOWN auto-repeats columns inside the current row
+        if (!dnHeld) {
+            holdTracking_ = false;
+            holdDir_ = 0;
+            return false;
+        }
+        if (!holdTracking_ || holdDir_ != +1) {
+            holdTracking_ = true;
+            holdDir_ = +1;
+            holdStartMs_ = nowMs;
+            lastRepeatMs_ = nowMs;
+            return false;
+        }
+        if ((nowMs - holdStartMs_) >= holdDelayMs_ && (nowMs - lastRepeatMs_) >= repeatMs_) {
+            stepCol(+1);
+            lastRepeatMs_ = nowMs;
+            return true;
+        }
+        return false;
+    }
+
+    // LINEAR mode: both UP and DOWN auto-repeat across all keys
     if (!upHeld && !dnHeld) {
         holdTracking_ = false;
         holdDir_ = 0;
@@ -141,57 +248,101 @@ bool OledKeyboard::tick(uint32_t nowMs, bool upHeld, bool dnHeld) {
         return false;
     }
     if ((nowMs - holdStartMs_) >= holdDelayMs_ && (nowMs - lastRepeatMs_) >= repeatMs_) {
-        stepCursor(holdDir_);
+        stepLinear(holdDir_);
         lastRepeatMs_ = nowMs;
         return true;
     }
     return false;
 }
 
-void OledKeyboard::backspaceUtf8() {
-    if (textLen_ == 0) return;
-    size_t pos = textLen_ - 1;
+void OledKeyboard::moveCursorLeft() {
+    if (cursorBytePos_ == 0) return;
+    size_t pos = cursorBytePos_ - 1;
     while (pos > 0 && ((static_cast<uint8_t>(textBuf_[pos]) & 0xC0) == 0x80)) {
         pos--;
     }
-    textLen_ = pos;
+    cursorBytePos_ = pos;
+}
+
+void OledKeyboard::moveCursorRight() {
+    if (cursorBytePos_ >= textLen_) return;
+    const size_t clen = utf8CharLen(&textBuf_[cursorBytePos_]);
+    cursorBytePos_ += (clen > 0 && cursorBytePos_ + clen <= textLen_) ? clen : 1;
+}
+
+void OledKeyboard::backspaceAtCursor() {
+    if (cursorBytePos_ == 0 || textLen_ == 0) return;
+    size_t delStart = cursorBytePos_ - 1;
+    while (delStart > 0 && ((static_cast<uint8_t>(textBuf_[delStart]) & 0xC0) == 0x80)) {
+        delStart--;
+    }
+    const size_t tailLen = textLen_ - cursorBytePos_;
+    if (tailLen > 0) {
+        memmove(&textBuf_[delStart], &textBuf_[cursorBytePos_], tailLen);
+    }
+    textLen_ -= (cursorBytePos_ - delStart);
+    cursorBytePos_ = delStart;
     textBuf_[textLen_] = '\0';
 }
 
-void OledKeyboard::appendToken(const char* token) {
+void OledKeyboard::insertAtCursor(const char* token, size_t cursorAdvance) {
     if (!token || token[0] == '\0') return;
     const size_t tlen = strlen(token);
     if (textLen_ + tlen > MAX_TEXT_BYTES) return;
-    memcpy(&textBuf_[textLen_], token, tlen);
+    const size_t tailLen = textLen_ - cursorBytePos_;
+    if (tailLen > 0) {
+        memmove(&textBuf_[cursorBytePos_ + tlen], &textBuf_[cursorBytePos_], tailLen);
+    }
+    memcpy(&textBuf_[cursorBytePos_], token, tlen);
     textLen_ += tlen;
+    cursorBytePos_ += (cursorAdvance <= tlen) ? cursorAdvance : tlen;
     textBuf_[textLen_] = '\0';
 }
 
+void OledKeyboard::switchLayout() {
+    layout_ = (layout_ == 0) ? 1 : 0;
+    clampCursorPosition();
+}
+
 KbAction OledKeyboard::onOkShortClick() {
-    const uint8_t count = (layout_ == 1) ? mathKeyCount_ : textKeyCount_;
-    if (count == 0) return KbAction::NONE;
-    const KeyToken& tok = (layout_ == 1) ? mathKeys_[cursor_ % count] : textKeys_[cursor_ % count];
+    const LayoutGrid& g = activeGrid();
+    if (g.rowCount == 0) return KbAction::NONE;
+    clampCursorPosition();
+    const KeyToken& tok = g.rows[curRow_].keys[curCol_];
     const uint8_t b0 = static_cast<uint8_t>(tok.utf8[0]);
 
     if (tok.utf8[1] == '\0') {
         if (b0 == TOK_SPACE) {
-            appendToken(" ");
+            insertAtCursor(" ", 1);
             return KbAction::NONE;
         }
         if (b0 == TOK_BS) {
-            backspaceUtf8();
+            backspaceAtCursor();
             return KbAction::NONE;
         }
         if (b0 == TOK_SWITCH) {
-            layout_ = (layout_ == 0) ? 1 : 0;
-            cursor_ = 0;
+            switchLayout();
             return KbAction::NONE;
         }
         if (b0 == TOK_CANCEL) {
             return KbAction::CANCELLED;
         }
+        if (b0 == TOK_LEFT) {
+            moveCursorLeft();
+            return KbAction::NONE;
+        }
+        if (b0 == TOK_RIGHT) {
+            moveCursorRight();
+            return KbAction::NONE;
+        }
+        if (b0 == TOK_FRAC) {
+            // Insert "()/()" and put cursor inside the numerator
+            insertAtCursor("()/()", 1);
+            return KbAction::NONE;
+        }
     }
-    appendToken(tok.utf8);
+    insertAtCursor(tok.utf8, strlen(tok.utf8));
+    // Never reset curRow_ / curCol_ after inserting a character!
     return KbAction::NONE;
 }
 
@@ -199,207 +350,289 @@ KbAction OledKeyboard::onOkLongPress() {
     return (textLen_ > 0) ? KbAction::SUBMITTED : KbAction::CANCELLED;
 }
 
-void OledKeyboard::sanitizeForOled(const char* src, char* dst, size_t dstCap) {
+void OledKeyboard::sanitizeForOled(const char* src, size_t srcLen, char* dst, size_t dstCap) {
     if (!dst || dstCap == 0) return;
     size_t di = 0;
-    const char* p = src ? src : "";
+    size_t si = 0;
     auto pushStr = [&](const char* s) {
         while (*s && di < dstCap - 1) dst[di++] = *s++;
     };
-    while (*p && di < dstCap - 1) {
-        const uint8_t c0 = static_cast<uint8_t>(p[0]);
-        const uint8_t c1 = static_cast<uint8_t>(p[1]);
-        const uint8_t c2 = static_cast<uint8_t>(p[2]);
-        // π = CF 80
-        if (c0 == 0xCF && c1 == 0x80) {
+    while (si < srcLen && src[si] != '\0' && di < dstCap - 1) {
+        const uint8_t c0 = static_cast<uint8_t>(src[si]);
+        const uint8_t c1 = (si + 1 < srcLen) ? static_cast<uint8_t>(src[si + 1]) : 0;
+        const uint8_t c2 = (si + 2 < srcLen) ? static_cast<uint8_t>(src[si + 2]) : 0;
+        if (c0 == 0xCF && c1 == 0x80) { // π
             pushStr("pi");
-            p += 2;
+            si += 2;
         } else if (c0 == 0xE2 && c1 == 0x88 && c2 == 0x9A) { // √
             pushStr("sqrt");
-            p += 3;
+            si += 3;
         } else if (c0 == 0xE2 && c1 == 0x89 && c2 == 0xA4) { // ≤
             pushStr("<=");
-            p += 3;
+            si += 3;
         } else if (c0 == 0xE2 && c1 == 0x89 && c2 == 0xA5) { // ≥
             pushStr(">=");
-            p += 3;
+            si += 3;
         } else if (c0 == 0xE2 && c1 == 0x89 && c2 == 0xA0) { // ≠
             pushStr("!=");
-            p += 3;
+            si += 3;
         } else if (c0 == 0xE2 && c1 == 0x88 && c2 == 0x92) { // −
             pushStr("-");
-            p += 3;
+            si += 3;
         } else {
-            const size_t clen = utf8CharLen(p);
-            if (di + clen >= dstCap) break;
-            for (size_t k = 0; k < clen; ++k) dst[di++] = p[k];
-            p += clen;
+            const size_t clen = utf8CharLen(&src[si]);
+            const size_t step = (si + clen <= srcLen) ? clen : (srcLen - si);
+            if (di + step >= dstCap) break;
+            for (size_t k = 0; k < step; ++k) dst[di++] = src[si + k];
+            si += step;
         }
     }
     dst[di] = '\0';
 }
 
-void OledKeyboard::formatDisplayToken(const char* token, char* out, size_t outCap) const {
-    if (!token || token[0] == '\0') {
-        out[0] = '\0';
-        return;
-    }
+int OledKeyboard::measureKeyWidth(U8G2& u8g2, const char* token, uint8_t layoutId) const {
+    if (!token || token[0] == '\0') return 5;
     const uint8_t b0 = static_cast<uint8_t>(token[0]);
     if (token[1] == '\0') {
-        if (b0 == TOK_SPACE) { snprintf(out, outCap, "SPC"); return; }
-        if (b0 == TOK_BS) { snprintf(out, outCap, "<-"); return; }
-        if (b0 == TOK_SWITCH) { snprintf(out, outCap, (layout_ == 0) ? "123" : "АБВ"); return; }
-        if (b0 == TOK_CANCEL) { snprintf(out, outCap, "ESC"); return; }
+        if (b0 == TOK_BS) return ui_sprites::KB_BS_W;
+        if (b0 == TOK_SPACE) return ui_sprites::KB_SPACE_W;
+        if (b0 == TOK_LEFT || b0 == TOK_RIGHT || b0 == TOK_CANCEL || b0 == TOK_FRAC) {
+            return ui_sprites::KB_ICON_W;
+        }
+        if (b0 == TOK_SWITCH) {
+            const char* lbl = (layoutId == 0) ? "123" : "АБВ";
+            return u8g2.getUTF8Width(lbl);
+        }
     }
-    sanitizeForOled(token, out, outCap);
+    if (matchTokenStr(token, "sqrt(") || matchTokenStr(token, "√") ||
+        matchTokenStr(token, "<=") || matchTokenStr(token, "≤") ||
+        matchTokenStr(token, ">=") || matchTokenStr(token, "≥") ||
+        matchTokenStr(token, "pi") || matchTokenStr(token, "π")) {
+        return ui_sprites::KB_ICON_W;
+    }
+    char disp[24];
+    sanitizeForOled(token, strlen(token), disp, sizeof(disp));
+    return u8g2.getUTF8Width(disp);
+}
+
+void OledKeyboard::drawKeyGlyph(U8G2& u8g2, const char* token, uint8_t layoutId, int x, int rowY) const {
+    if (!token || token[0] == '\0') return;
+    const uint8_t b0 = static_cast<uint8_t>(token[0]);
+    const int iconY = rowY + 1;
+    const int textY = rowY + 7;
+
+    if (token[1] == '\0') {
+        if (b0 == TOK_BS) {
+            u8g2.drawXBM(x, iconY, ui_sprites::KB_BS_W, ui_sprites::KB_BS_H, ui_sprites::SPRITE_KB_BS);
+            return;
+        }
+        if (b0 == TOK_SPACE) {
+            u8g2.drawXBM(x, iconY, ui_sprites::KB_SPACE_W, ui_sprites::KB_SPACE_H, ui_sprites::SPRITE_KB_SPACE);
+            return;
+        }
+        if (b0 == TOK_LEFT) {
+            u8g2.drawXBM(x, iconY, ui_sprites::KB_ICON_W, ui_sprites::KB_ICON_H, ui_sprites::SPRITE_KB_LEFT);
+            return;
+        }
+        if (b0 == TOK_RIGHT) {
+            u8g2.drawXBM(x, iconY, ui_sprites::KB_ICON_W, ui_sprites::KB_ICON_H, ui_sprites::SPRITE_KB_RIGHT);
+            return;
+        }
+        if (b0 == TOK_CANCEL) {
+            u8g2.drawXBM(x, iconY, ui_sprites::KB_ICON_W, ui_sprites::KB_ICON_H, ui_sprites::SPRITE_KB_CANCEL);
+            return;
+        }
+        if (b0 == TOK_FRAC) {
+            u8g2.drawXBM(x, iconY, ui_sprites::KB_ICON_W, ui_sprites::KB_ICON_H, ui_sprites::SPRITE_KB_FRAC);
+            return;
+        }
+        if (b0 == TOK_SWITCH) {
+            u8g2.drawUTF8(x, textY, (layoutId == 0) ? "123" : "АБВ");
+            return;
+        }
+    }
+    if (matchTokenStr(token, "sqrt(") || matchTokenStr(token, "√")) {
+        u8g2.drawXBM(x, iconY, ui_sprites::KB_ICON_W, ui_sprites::KB_ICON_H, ui_sprites::SPRITE_KB_SQRT);
+        return;
+    }
+    if (matchTokenStr(token, "<=") || matchTokenStr(token, "≤")) {
+        u8g2.drawXBM(x, iconY, ui_sprites::KB_ICON_W, ui_sprites::KB_ICON_H, ui_sprites::SPRITE_KB_LE);
+        return;
+    }
+    if (matchTokenStr(token, ">=") || matchTokenStr(token, "≥")) {
+        u8g2.drawXBM(x, iconY, ui_sprites::KB_ICON_W, ui_sprites::KB_ICON_H, ui_sprites::SPRITE_KB_GE);
+        return;
+    }
+    if (matchTokenStr(token, "pi") || matchTokenStr(token, "π")) {
+        u8g2.drawXBM(x, iconY, ui_sprites::KB_ICON_W, ui_sprites::KB_ICON_H, ui_sprites::SPRITE_KB_PI);
+        return;
+    }
+
+    char disp[24];
+    sanitizeForOled(token, strlen(token), disp, sizeof(disp));
+    u8g2.drawUTF8(x, textY, disp);
 }
 
 void OledKeyboard::render(U8G2& u8g2) const {
     u8g2.setDrawColor(1);
 
-    // ---- Top input field (y = 0..27, 2 lines of 6x12 auto-scrolled to tail + '_') ----
+    // ---- 1) Input field (y = 0..23, 2-line window tracking movable cursor '|') ----
     u8g2.setFont(u8g2_font_6x12_t_cyrillic);
-    char displayText[MAX_TEXT_BYTES + 48];
-    sanitizeForOled(textBuf_, displayText, sizeof(displayText));
-    const size_t dlen = strlen(displayText);
-    if (dlen + 1 < sizeof(displayText)) {
-        displayText[dlen] = '_';
-        displayText[dlen + 1] = '\0';
-    }
+    char prefixDisp[MAX_TEXT_BYTES + 48];
+    char suffixDisp[MAX_TEXT_BYTES + 48];
+    sanitizeForOled(textBuf_, cursorBytePos_, prefixDisp, sizeof(prefixDisp));
+    const size_t suffixLen = (cursorBytePos_ < textLen_) ? (textLen_ - cursorBytePos_) : 0;
+    sanitizeForOled(&textBuf_[cursorBytePos_], suffixLen, suffixDisp, sizeof(suffixDisp));
 
-    // Wrap lines greedily into a small tail ring of lines (keep last 2 visible)
-    char lines[2][64];
-    lines[0][0] = '\0';
-    lines[1][0] = '\0';
+    const size_t displayCursorPos = strlen(prefixDisp);
+    char fullDisp[MAX_TEXT_BYTES + 96];
+    snprintf(fullDisp, sizeof(fullDisp), "%s%s", prefixDisp, suffixDisp);
+    const size_t fullLen = strlen(fullDisp);
+
+    // Wrap into lines <= 124 px, tracking byte range of each line to locate cursorLine & cursorX
+    static constexpr int MAX_DISP_LINES = 16;
+    char lines[MAX_DISP_LINES][64];
     int lineCount = 0;
+    int cursorLine = 0;
+    int cursorX = 2;
 
-    char cur[64];
-    size_t curLen = 0;
-    cur[0] = '\0';
-    const char* p = displayText;
-    while (*p) {
-        const size_t clen = utf8CharLen(p);
-        if (curLen + clen >= sizeof(cur) - 1) {
-            if (lineCount < 2) {
-                memcpy(lines[lineCount], cur, curLen + 1);
-            } else {
-                memcpy(lines[0], lines[1], sizeof(lines[0]));
-                memcpy(lines[1], cur, curLen + 1);
+    size_t si = 0;
+    bool cursorPlaced = false;
+    while (si <= fullLen && lineCount < MAX_DISP_LINES) {
+        size_t curLen = 0;
+        const size_t lineStart = si;
+        lines[lineCount][0] = '\0';
+
+        while (si < fullLen) {
+            const size_t clen = utf8CharLen(&fullDisp[si]);
+            if (curLen + clen >= sizeof(lines[0]) - 1) break;
+            memcpy(&lines[lineCount][curLen], &fullDisp[si], clen);
+            lines[lineCount][curLen + clen] = '\0';
+            if (u8g2.getUTF8Width(lines[lineCount]) > 122 && curLen > 0) {
+                lines[lineCount][curLen] = '\0';
+                break;
             }
-            lineCount++;
-            curLen = 0;
-            cur[0] = '\0';
+            curLen += clen;
+            si += clen;
         }
-        memcpy(&cur[curLen], p, clen);
-        cur[curLen + clen] = '\0';
-        if (u8g2.getUTF8Width(cur) > 124 && curLen > 0) {
-            cur[curLen] = '\0';
-            if (lineCount < 2) {
-                memcpy(lines[lineCount], cur, curLen + 1);
-            } else {
-                memcpy(lines[0], lines[1], sizeof(lines[0]));
-                memcpy(lines[1], cur, curLen + 1);
-            }
-            lineCount++;
-            curLen = 0;
-            memcpy(&cur[curLen], p, clen);
-            cur[curLen + clen] = '\0';
+
+        if (!cursorPlaced && displayCursorPos >= lineStart && displayCursorPos <= si) {
+            char before[64];
+            const size_t partLen = displayCursorPos - lineStart;
+            const size_t safePart = (partLen < sizeof(before) - 1) ? partLen : (sizeof(before) - 1);
+            memcpy(before, &fullDisp[lineStart], safePart);
+            before[safePart] = '\0';
+            cursorLine = lineCount;
+            cursorX = 2 + u8g2.getUTF8Width(before);
+            cursorPlaced = true;
         }
-        curLen += clen;
-        p += clen;
-    }
-    if (curLen > 0) {
-        if (lineCount < 2) {
-            memcpy(lines[lineCount], cur, curLen + 1);
-        } else {
-            memcpy(lines[0], lines[1], sizeof(lines[0]));
-            memcpy(lines[1], cur, curLen + 1);
-        }
+
         lineCount++;
+        if (si >= fullLen) break;
     }
 
-    if (lineCount >= 1) u8g2.drawUTF8(2, 11, lines[0]);
-    if (lineCount >= 2) u8g2.drawUTF8(2, 24, lines[1]);
-    u8g2.drawHLine(0, 28, 128);
+    if (lineCount == 0) {
+        lines[0][0] = '\0';
+        lineCount = 1;
+        cursorLine = 0;
+        cursorX = 2;
+    }
 
-    // ---- Layout badge & send hint (y = 30..37) ----
+    // Choose 2-line viewport that always includes cursorLine
+    int firstVisible = 0;
+    if (lineCount > 2) {
+        firstVisible = (cursorLine > 0) ? (cursorLine - 1) : 0;
+        if (firstVisible + 2 > lineCount) firstVisible = lineCount - 2;
+    }
+
+    for (int r = 0; r < 2 && (firstVisible + r) < lineCount; ++r) {
+        const int baseline = (r == 0) ? 10 : 22;
+        u8g2.drawUTF8(2, baseline, lines[firstVisible + r]);
+        if ((firstVisible + r) == cursorLine) {
+            const int cx = (cursorX > 126) ? 126 : cursorX;
+            u8g2.drawVLine(cx, baseline - 9, 10);
+        }
+    }
+    u8g2.drawHLine(0, 24, 128);
+
+    // ---- 2) Clean 4-row key grid (y = 26, 35, 44, 53; rowH = 9 px; zero hints/counters) ----
+    const LayoutGrid& g = activeGrid();
+    if (g.rowCount == 0) return;
+
     u8g2.setFont(u8g2_font_5x8_t_cyrillic);
-    const char* badge = continueChat_
-        ? ((layout_ == 1) ? "+ПРОД МАТ" : "+ПРОД АБВ")
-        : ((layout_ == 1) ? "МАТ" : "АБВ");
-    u8g2.drawUTF8(2, 36, badge);
-    const char* sendHint = "HLD-OK:Отпр";
-    const int shw = u8g2.getUTF8Width(sendHint);
-    u8g2.drawUTF8(126 - shw, 36, sendHint);
+    const int visibleRows = 4;
+    int startRow = 0;
+    if (g.rowCount > visibleRows) {
+        startRow = static_cast<int>(curRow_) - 1;
+        if (startRow < 0) startRow = 0;
+        if (startRow + visibleRows > g.rowCount) startRow = g.rowCount - visibleRows;
+    }
 
-    // ---- Key carousel centered on cursor_ (y = 39..55) ----
-    const uint8_t count = (layout_ == 1) ? mathKeyCount_ : textKeyCount_;
-    const KeyToken* keys = (layout_ == 1) ? mathKeys_ : textKeys_;
-    if (count > 0) {
-        u8g2.setFont(u8g2_font_6x12_t_cyrillic);
-        const int idx = cursor_ % count;
-        char lbl[24];
-        formatDisplayToken(keys[idx].utf8, lbl, sizeof(lbl));
-        const int activeW = u8g2.getUTF8Width(lbl) + 6;
-        const int activeX = (128 - activeW) / 2;
-        const int boxY = 39;
-        const int boxH = 15;
-        const int textY = boxY + 11;
+    constexpr int kAreaX = 4;
+    constexpr int kAreaW = 122;
+    constexpr int kGapX = 4;
 
-        u8g2.setDrawColor(1);
-        u8g2.drawBox(activeX, boxY, activeW, boxH);
-        u8g2.setDrawColor(0);
-        u8g2.drawUTF8(activeX + 3, textY, lbl);
-        u8g2.setDrawColor(1);
+    for (int vr = 0; vr < visibleRows && (startRow + vr) < g.rowCount; ++vr) {
+        const uint8_t rIdx = static_cast<uint8_t>(startRow + vr);
+        const KeyRow& row = g.rows[rIdx];
+        const int rowY = 26 + vr * 9;
+        const bool isActiveRow = (rIdx == curRow_);
 
-        // Draw circular neighbors to the left
-        int lx = activeX - 4;
-        for (int step = 1; step <= 8 && lx > 0; ++step) {
-            int ni = (idx - step) % count;
-            if (ni < 0) ni += count;
-            formatDisplayToken(keys[ni].utf8, lbl, sizeof(lbl));
-            const int nw = u8g2.getUTF8Width(lbl);
-            lx -= nw;
-            if (lx >= -nw) {
-                u8g2.setClipWindow(0, boxY, activeX - 1, boxY + boxH);
-                u8g2.drawUTF8(lx, textY, lbl);
-                u8g2.setMaxClipWindow();
+        // Active row indicator on far left (x = 0..1)
+        if (isActiveRow) {
+            u8g2.setDrawColor(1);
+            u8g2.drawBox(0, rowY + 1, 2, 7);
+        }
+
+        // Measure all keys in this row to compute horizontal scroll offset if wider than 122 px
+        int keyWidths[MAX_COLS];
+        int keyOffsets[MAX_COLS];
+        int totalW = 0;
+        for (uint8_t c = 0; c < row.count; ++c) {
+            keyOffsets[c] = totalW;
+            keyWidths[c] = measureKeyWidth(u8g2, row.keys[c].utf8, layout_);
+            totalW += keyWidths[c] + kGapX;
+        }
+        if (row.count > 0) totalW -= kGapX;
+
+        int scrollX = 0;
+        if (isActiveRow && totalW > kAreaW && curCol_ < row.count) {
+            const int activeCenter = keyOffsets[curCol_] + (keyWidths[curCol_] / 2);
+            scrollX = activeCenter - (kAreaW / 2);
+            if (scrollX < 0) scrollX = 0;
+            if (scrollX > totalW - kAreaW) scrollX = totalW - kAreaW;
+        }
+
+        u8g2.setClipWindow(kAreaX, rowY, 128, rowY + 9);
+        for (uint8_t c = 0; c < row.count; ++c) {
+            const int kx = kAreaX + 1 + keyOffsets[c] - scrollX;
+            const int kw = keyWidths[c];
+            if (kx + kw < kAreaX - 2 || kx > 128) continue;
+
+            const bool isActiveKey = isActiveRow && (c == curCol_);
+            if (isActiveKey) {
+                u8g2.setDrawColor(1);
+                u8g2.drawBox(kx - 1, rowY, kw + 2, 9);
+                u8g2.setDrawColor(0);
+                drawKeyGlyph(u8g2, row.keys[c].utf8, layout_, kx, rowY);
+                u8g2.setDrawColor(1);
+            } else {
+                u8g2.setDrawColor(1);
+                drawKeyGlyph(u8g2, row.keys[c].utf8, layout_, kx, rowY);
             }
-            lx -= 6;
         }
-
-        // Draw circular neighbors to the right
-        int rx = activeX + activeW + 4;
-        for (int step = 1; step <= 8 && rx < 128; ++step) {
-            const int ni = (idx + step) % count;
-            formatDisplayToken(keys[ni].utf8, lbl, sizeof(lbl));
-            const int nw = u8g2.getUTF8Width(lbl);
-            u8g2.setClipWindow(activeX + activeW + 1, boxY, 128, boxY + boxH);
-            u8g2.drawUTF8(rx, textY, lbl);
-            u8g2.setMaxClipWindow();
-            rx += nw + 6;
-        }
-    }
-
-    // ---- Footer (y = 57..63) ----
-    u8g2.setFont(u8g2_font_5x8_t_cyrillic);
-    u8g2.drawUTF8(2, 63, "UP/DN:Выб  OK:Ввод");
-    if (count > 0) {
-        char posStr[12];
-        snprintf(posStr, sizeof(posStr), "%u/%u",
-                 static_cast<unsigned>((cursor_ % count) + 1),
-                 static_cast<unsigned>(count));
-        const int pw = u8g2.getStrWidth(posStr);
-        u8g2.drawStr(126 - pw, 63, posStr);
+        u8g2.setMaxClipWindow();
     }
 }
 
 size_t OledKeyboard::serializeConfig(uint8_t* outBuf, size_t outCap) const {
-    if (!outBuf || outCap < 8) return 0;
+    if (!outBuf || outCap < 10) return 0;
     size_t pos = 0;
-    outBuf[pos++] = 1; // version
+    outBuf[pos++] = 2; // version 2
     proto::writeU16LE(&outBuf[pos], repeatMs_); pos += 2;
     proto::writeU16LE(&outBuf[pos], holdDelayMs_); pos += 2;
+    outBuf[pos++] = navMode_;
+    outBuf[pos++] = longUpAction_;
     outBuf[pos++] = mathSubjectCount_;
     for (uint8_t i = 0; i < mathSubjectCount_; ++i) {
         if (pos + 2 > outCap) return 0;
@@ -407,83 +640,85 @@ size_t OledKeyboard::serializeConfig(uint8_t* outBuf, size_t outCap) const {
         pos += 2;
     }
 
-    if (pos + 1 > outCap) return 0;
-    outBuf[pos++] = textKeyCount_;
-    for (uint8_t i = 0; i < textKeyCount_; ++i) {
-        const uint8_t len = static_cast<uint8_t>(strlen(textKeys_[i].utf8));
-        if (pos + 1 + len > outCap) return 0;
-        outBuf[pos++] = len;
-        if (len > 0) {
-            memcpy(&outBuf[pos], textKeys_[i].utf8, len);
-            pos += len;
+    auto writeGrid = [&](const LayoutGrid& grid) -> bool {
+        if (pos + 1 > outCap) return false;
+        outBuf[pos++] = grid.rowCount;
+        for (uint8_t r = 0; r < grid.rowCount; ++r) {
+            if (pos + 1 > outCap) return false;
+            outBuf[pos++] = grid.rows[r].count;
+            for (uint8_t c = 0; c < grid.rows[r].count; ++c) {
+                const uint8_t klen = static_cast<uint8_t>(strlen(grid.rows[r].keys[c].utf8));
+                if (pos + 1 + klen > outCap) return false;
+                outBuf[pos++] = klen;
+                if (klen > 0) {
+                    memcpy(&outBuf[pos], grid.rows[r].keys[c].utf8, klen);
+                    pos += klen;
+                }
+            }
         }
-    }
+        return true;
+    };
 
-    if (pos + 1 > outCap) return 0;
-    outBuf[pos++] = mathKeyCount_;
-    for (uint8_t i = 0; i < mathKeyCount_; ++i) {
-        const uint8_t len = static_cast<uint8_t>(strlen(mathKeys_[i].utf8));
-        if (pos + 1 + len > outCap) return 0;
-        outBuf[pos++] = len;
-        if (len > 0) {
-            memcpy(&outBuf[pos], mathKeys_[i].utf8, len);
-            pos += len;
-        }
-    }
+    if (!writeGrid(textGrid_)) return 0;
+    if (!writeGrid(mathGrid_)) return 0;
     return pos;
 }
 
 bool OledKeyboard::deserializeConfig(const uint8_t* data, size_t len) {
-    if (!data || len < 8) return false;
+    if (!data || len < 10) return false;
     size_t pos = 0;
     const uint8_t ver = data[pos++];
-    if (ver != 1) return false;
+    if (ver != 2) return false; // Reject legacy v1 so v2 4-row defaults take over cleanly
 
     const uint16_t rep = clampU16(proto::readU16LE(&data[pos]), 60, 400); pos += 2;
     const uint16_t hld = clampU16(proto::readU16LE(&data[pos]), 180, 600); pos += 2;
+    const uint8_t nav = (data[pos++] == NAV_MODE_LINEAR) ? NAV_MODE_LINEAR : NAV_MODE_ROWS;
+    uint8_t longUp = data[pos++];
+    if (longUp > LONG_UP_CANCEL) longUp = LONG_UP_PREV_ROW;
+
     const uint8_t mSubjCnt = data[pos++];
     if (mSubjCnt > MAX_MATH_SUBJECTS || pos + mSubjCnt * 2U > len) return false;
-
     uint16_t mSubjs[MAX_MATH_SUBJECTS] = {};
     for (uint8_t i = 0; i < mSubjCnt; ++i) {
         mSubjs[i] = proto::readU16LE(&data[pos]);
         pos += 2;
     }
 
-    if (pos + 1 > len) return false;
-    const uint8_t tCnt = data[pos++];
-    if (tCnt == 0 || tCnt > MAX_KEYS) return false;
-    KeyToken newText[MAX_KEYS];
-    for (uint8_t i = 0; i < tCnt; ++i) {
+    auto readGrid = [&](LayoutGrid& grid) -> bool {
         if (pos + 1 > len) return false;
-        const uint8_t klen = data[pos++];
-        if (klen == 0 || klen > MAX_KEY_BYTES || pos + klen > len) return false;
-        memcpy(newText[i].utf8, &data[pos], klen);
-        newText[i].utf8[klen] = '\0';
-        pos += klen;
-    }
+        const uint8_t rCnt = data[pos++];
+        if (rCnt == 0 || rCnt > MAX_ROWS) return false;
+        grid.rowCount = rCnt;
+        for (uint8_t r = 0; r < rCnt; ++r) {
+            if (pos + 1 > len) return false;
+            const uint8_t kCnt = data[pos++];
+            if (kCnt == 0 || kCnt > MAX_COLS) return false;
+            grid.rows[r].count = kCnt;
+            for (uint8_t c = 0; c < kCnt; ++c) {
+                if (pos + 1 > len) return false;
+                const uint8_t klen = data[pos++];
+                if (klen == 0 || klen > MAX_KEY_BYTES || pos + klen > len) return false;
+                memcpy(grid.rows[r].keys[c].utf8, &data[pos], klen);
+                grid.rows[r].keys[c].utf8[klen] = '\0';
+                pos += klen;
+            }
+        }
+        return true;
+    };
 
-    if (pos + 1 > len) return false;
-    const uint8_t mCnt = data[pos++];
-    if (mCnt == 0 || mCnt > MAX_KEYS) return false;
-    KeyToken newMath[MAX_KEYS];
-    for (uint8_t i = 0; i < mCnt; ++i) {
-        if (pos + 1 > len) return false;
-        const uint8_t klen = data[pos++];
-        if (klen == 0 || klen > MAX_KEY_BYTES || pos + klen > len) return false;
-        memcpy(newMath[i].utf8, &data[pos], klen);
-        newMath[i].utf8[klen] = '\0';
-        pos += klen;
-    }
+    LayoutGrid newText;
+    LayoutGrid newMath;
+    if (!readGrid(newText)) return false;
+    if (!readGrid(newMath)) return false;
 
     repeatMs_ = rep;
     holdDelayMs_ = hld;
+    navMode_ = nav;
+    longUpAction_ = longUp;
     mathSubjectCount_ = mSubjCnt;
     for (uint8_t i = 0; i < mSubjCnt; ++i) mathSubjectIds_[i] = mSubjs[i];
-    textKeyCount_ = tCnt;
-    for (uint8_t i = 0; i < tCnt; ++i) textKeys_[i] = newText[i];
-    mathKeyCount_ = mCnt;
-    for (uint8_t i = 0; i < mCnt; ++i) mathKeys_[i] = newMath[i];
-    if (cursor_ >= ((layout_ == 1) ? mathKeyCount_ : textKeyCount_)) cursor_ = 0;
+    textGrid_ = newText;
+    mathGrid_ = newMath;
+    clampCursorPosition();
     return true;
 }

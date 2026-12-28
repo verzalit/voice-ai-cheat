@@ -112,7 +112,7 @@ static const uint8_t SPRITE_CHECK[7] = {
     0x00, // .......
 };
 
-// ---- Pushpin sprite (7x8 px, 1 byte/row) — ready for Stage 3.2 pinned cache ----
+// ---- Pushpin sprite (7x8 px, 1 byte/row) ----
 constexpr uint8_t PIN_W = 7;
 constexpr uint8_t PIN_H = 8;
 
@@ -125,6 +125,124 @@ static const uint8_t SPRITE_PIN[8] = {
     0x08, // ...#...
     0x08, // ...#...
     0x08, // ...#...
+};
+
+// ---- Keyboard 1-bit XBM sprites (Stage 3.4, height = 7 px, LSB-first) ----
+
+// Backspace (9x7, 2 bytes/row): pentagon pointing left with 'x' inside
+constexpr uint8_t KB_BS_W = 9;
+constexpr uint8_t KB_BS_H = 7;
+static const uint8_t SPRITE_KB_BS[14] = {
+    0xFC, 0x01, // ..#######
+    0x02, 0x01, // .#......#
+    0x29, 0x01, // #..#.#..#
+    0x11, 0x01, // #...#...#
+    0x29, 0x01, // #..#.#..#
+    0x02, 0x01, // .#......#
+    0xFC, 0x01, // ..#######
+};
+
+// Left arrow (7x7)
+constexpr uint8_t KB_ICON_W = 7;
+constexpr uint8_t KB_ICON_H = 7;
+static const uint8_t SPRITE_KB_LEFT[7] = {
+    0x08, // ...#...
+    0x04, // ..#....
+    0x02, // .#.....
+    0x7F, // #######
+    0x02, // .#.....
+    0x04, // ..#....
+    0x08, // ...#...
+};
+
+// Right arrow (7x7)
+static const uint8_t SPRITE_KB_RIGHT[7] = {
+    0x08, // ...#...
+    0x10, // ....#..
+    0x20, // .....#.
+    0x7F, // #######
+    0x20, // .....#.
+    0x10, // ....#..
+    0x08, // ...#...
+};
+
+// Space bar bracket (9x7, 2 bytes/row): |_______|
+constexpr uint8_t KB_SPACE_W = 9;
+constexpr uint8_t KB_SPACE_H = 7;
+static const uint8_t SPRITE_KB_SPACE[14] = {
+    0x00, 0x00, // .........
+    0x00, 0x00, // .........
+    0x00, 0x00, // .........
+    0x01, 0x01, // #.......#
+    0x01, 0x01, // #.......#
+    0xFF, 0x01, // #########
+    0x00, 0x00, // .........
+};
+
+// Cancel 'X' (7x7)
+static const uint8_t SPRITE_KB_CANCEL[7] = {
+    0x00, // .......
+    0x22, // .#...#.
+    0x14, // ..#.#..
+    0x08, // ...#...
+    0x14, // ..#.#..
+    0x22, // .#...#.
+    0x00, // .......
+};
+
+// Fraction template (7x7): box over bar over box
+static const uint8_t SPRITE_KB_FRAC[7] = {
+    0x1C, // ..###..
+    0x1C, // ..###..
+    0x00, // .......
+    0x7F, // #######
+    0x00, // .......
+    0x1C, // ..###..
+    0x1C, // ..###..
+};
+
+// Square root radical (7x7)
+static const uint8_t SPRITE_KB_SQRT[7] = {
+    0x78, // ...####
+    0x08, // ...#...
+    0x04, // ..#....
+    0x05, // #.#....
+    0x06, // .##....
+    0x04, // ..#....
+    0x00, // .......
+};
+
+// Less-or-equal <= (7x7)
+static const uint8_t SPRITE_KB_LE[7] = {
+    0x30, // ....##.
+    0x0C, // ..##...
+    0x03, // ##.....
+    0x0C, // ..##...
+    0x30, // ....##.
+    0x00, // .......
+    0x3F, // ######.
+};
+
+// Greater-or-equal >= (7x7)
+static const uint8_t SPRITE_KB_GE[7] = {
+    0x03, // ##.....
+    0x0C, // ..##...
+    0x30, // ....##.
+    0x0C, // ..##...
+    0x03, // ##.....
+    0x00, // .......
+    0x3F, // ######.
+};
+
+// Pi symbol (7x7)
+static const uint8_t SPRITE_KB_PI[7] = {
+    0x00, // .......
+    0x7F, // #######
+    0x14, // ..#.#..
+    0x14, // ..#.#..
+    0x14, // ..#.#..
+    0x14, // ..#.#..
+    0x22, // .#...#.
 };
 
 } // namespace ui_sprites

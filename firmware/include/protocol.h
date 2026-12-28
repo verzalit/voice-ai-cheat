@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Unified binary protocol v0.11 (shared/protocol.md)
+// Unified binary protocol v0.12 (shared/protocol.md)
 // Frame layout (Little-Endian):
 //   [MAGIC: 2B = 0xAA 0x55][TYPE: 1B][SEQ: 2B LE][LEN: 2B LE][PAYLOAD: LEN B][CRC16-CCITT: 2B LE]
 

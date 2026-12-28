@@ -23,6 +23,10 @@ public:
     static constexpr uint8_t NAV_MODE_ROWS   = 0; // Default: UP=row, DOWN=col (hold repeats col)
     static constexpr uint8_t NAV_MODE_LINEAR = 1; // Classic: UP/DOWN walk all keys across rows
 
+    // Row display sizes (KeyboardConfig v4)
+    static constexpr uint8_t ROW_SIZE_COMPACT = 0; // Default: 4 rows of 5x8 (9px each)
+    static constexpr uint8_t ROW_SIZE_LARGE   = 1; // 3 rows: active row 6x12 (14px) + 2 neighbors 5x8 (10px)
+
     // Long-press UP actions in ROWS mode
     static constexpr uint8_t LONG_UP_PREV_ROW      = 0;
     static constexpr uint8_t LONG_UP_BACKSPACE     = 1;
@@ -70,9 +74,10 @@ public:
     uint8_t getBtnRow() const { return btnRow_; }
     uint8_t getBtnCol() const { return btnCol_; }
     uint8_t getBtnSelect() const { return btnSelect_; }
+    uint8_t getRowSize() const { return rowSize_; }
     bool isMathSubject(uint16_t subjectId) const;
 
-    // Binary config persistence v3 (backward compatible with v2; KEYBOARD_CONFIG_SET/STATE & /kb_cfg.bin)
+    // Binary config persistence v4 (backward compatible with v2/v3; KEYBOARD_CONFIG_SET/STATE & /kb_cfg.bin)
     size_t serializeConfig(uint8_t* outBuf, size_t outCap) const;
     bool deserializeConfig(const uint8_t* data, size_t len);
 
@@ -103,7 +108,7 @@ private:
     void initRowFromArray(KeyRow& row, const char* const* arr, size_t count);
 
     int measureKeyWidth(U8G2& u8g2, const char* token, uint8_t layoutId) const;
-    void drawKeyGlyph(U8G2& u8g2, const char* token, uint8_t layoutId, int x, int rowY) const;
+    void drawKeyGlyph(U8G2& u8g2, const char* token, uint8_t layoutId, int x, int rowY, bool largeFont) const;
     static void sanitizeForOled(const char* src, size_t srcLen, char* dst, size_t dstCap);
 
     uint16_t repeatMs_ = 130;
@@ -113,6 +118,7 @@ private:
     uint8_t btnRow_ = 0;    // 0=UP, 1=OK, 2=DOWN
     uint8_t btnCol_ = 2;    // 0=UP, 1=OK, 2=DOWN
     uint8_t btnSelect_ = 1; // 0=UP, 1=OK, 2=DOWN
+    uint8_t rowSize_ = ROW_SIZE_COMPACT;
     uint16_t mathSubjectIds_[MAX_MATH_SUBJECTS] = {};
     uint8_t mathSubjectCount_ = 0;
 

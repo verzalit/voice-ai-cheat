@@ -1319,8 +1319,8 @@ void setup() {
     transport.onFrameReceived(handleIncomingFrame);
     const bool bleOk = transport.begin();
 
-    Serial.println("=== Voice AI Cheat: Stage 3.4a.1 Firmware ===");
-    Serial.printf("I2C:%s I2S:%s BLE:%s FEED:%s(%s) FS:%s(%lu/%uKB) KBD:OK(v3,nav=%u,btn=%u/%u/%u,UiV%u) PSRAM_FREE:%luKB\n",
+    Serial.println("=== Voice AI Cheat: Stage 3.4c.1 Firmware ===");
+    Serial.printf("I2C:%s I2S:%s BLE:%s FEED:%s(%s) FS:%s(%lu/%uKB) KBD:OK(v4,nav=%u,sz=%u,btn=%u/%u/%u,UiV%u) PSRAM_FREE:%luKB\n",
                   i2cOk ? "OK" : "ER",
                   i2sOk ? "OK" : "ER",
                   bleOk ? "OK" : "ER",
@@ -1330,6 +1330,7 @@ void setup() {
                   static_cast<unsigned long>(storage.getChatsUsedKb()),
                   static_cast<unsigned>(storage.getCacheLimitKb()),
                   static_cast<unsigned>(keyboard.getNavMode()),
+                  static_cast<unsigned>(keyboard.getRowSize()),
                   static_cast<unsigned>(keyboard.getBtnRow()),
                   static_cast<unsigned>(keyboard.getBtnCol()),
                   static_cast<unsigned>(keyboard.getBtnSelect()),

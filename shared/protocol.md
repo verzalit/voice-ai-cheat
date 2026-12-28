@@ -72,9 +72,9 @@
 
 ## 4. Изменения и новые пакеты v0.12
 
-### `0x46 KEYBOARD_CONFIG_SET` / `0x47 KEYBOARD_CONFIG_GET` / `0x48 KEYBOARD_CONFIG_STATE` — `KeyboardConfig` v3
-Бинарный формат `KeyboardConfig` v3 (совместим с чтением v2; хранится в `/kb_cfg.bin` в LittleFS, всегда `<= 1450` байт):
-- `[0]` `version: u8` (`3`)
+### `0x46 KEYBOARD_CONFIG_SET` / `0x47 KEYBOARD_CONFIG_GET` / `0x48 KEYBOARD_CONFIG_STATE` — `KeyboardConfig` v4
+Бинарный формат `KeyboardConfig` v4 (совместим с чтением v2 и v3; хранится в `/kb_cfg.bin` в LittleFS, всегда `<= 1450` байт):
+- `[0]` `version: u8` (`4`)
 - `[1..2]` `repeat_ms: u16 LE` (интервал автопрокрутки при удержании `btn_col` / `btn_row`, `60..400`, default `130`)
 - `[3..4]` `hold_delay_ms: u16 LE` (пауза до начала автопрокрутки, `180..600`, default `320`)
 - `[5]` `nav_mode: u8` (`0 = ROWS` default: `btn_row` переключает ряд по кругу, `btn_col` клик/удержание перебирает клавиши ряда; `1 = LINEAR`: `btn_row`/`btn_col` перебирают все клавиши по порядку)
@@ -82,7 +82,8 @@
 - `[7]` `btn_row: u8` (`0=UP, 1=OK, 2=DOWN`, default `0` = `UP`)
 - `[8]` `btn_col: u8` (`0=UP, 1=OK, 2=DOWN`, default `2` = `DOWN`)
 - `[9]` `btn_select: u8` (`0=UP, 1=OK, 2=DOWN`, default `1` = `OK`)
-- `[10]` `math_subj_count: u8` (`0..12`), далее `math_subj_count` × `u16 LE` (`subject_id` предметов с автооткрытием математической раскладки)
+- `[10]` `row_size: u8` (`0 = COMPACT_4_ROWS` default: 4 ряда `5x8`, `1 = LARGE_ACTIVE_ROW`: активный ряд `6x12` 14 px + 2 соседних `5x8` 10 px)
+- `[11]` `math_subj_count: u8` (`0..12`), далее `math_subj_count` × `u16 LE` (`subject_id` предметов с автооткрытием математической раскладки)
 - **Текстовая раскладка (по рядам):**
   - `text_row_count: u8` (`1..6`)
   - Для каждого ряда: `key_count: u8` (`1..20`), далее для каждой клавиши: `len: u8` (`1..8`) + `utf8[len]`

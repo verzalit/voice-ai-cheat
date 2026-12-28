@@ -69,6 +69,7 @@ void OledKeyboard::resetToDefaults() {
     btnRow_ = 0;
     btnCol_ = 2;
     btnSelect_ = 1;
+    rowSize_ = ROW_SIZE_COMPACT;
     mathSubjectCount_ = 0;
 
     textGrid_.rowCount = 4;
@@ -418,11 +419,11 @@ int OledKeyboard::measureKeyWidth(U8G2& u8g2, const char* token, uint8_t layoutI
     return u8g2.getUTF8Width(disp);
 }
 
-void OledKeyboard::drawKeyGlyph(U8G2& u8g2, const char* token, uint8_t layoutId, int x, int rowY) const {
+void OledKeyboard::drawKeyGlyph(U8G2& u8g2, const char* token, uint8_t layoutId, int x, int rowY, bool largeFont) const {
     if (!token || token[0] == '\0') return;
     const uint8_t b0 = static_cast<uint8_t>(token[0]);
-    const int iconY = rowY + 1;
-    const int textY = rowY + 7;
+    const int iconY = largeFont ? (rowY + 3) : (rowY + 1);
+    const int textY = largeFont ? (rowY + 11) : (rowY + 7);
 
     if (token[1] == '\0') {
         if (b0 == TOK_BS) {
@@ -558,12 +559,12 @@ void OledKeyboard::render(U8G2& u8g2) const {
     }
     u8g2.drawHLine(0, 24, 128);
 
-    // ---- 2) Clean 4-row key grid (y = 26, 35, 44, 53; rowH = 9 px; zero hints/counters) ----
+    // ---- 2) Clean key grid (COMPACT: 4 rows 5x8 / LARGE: 3 rows with 6x12 active row) ----
     const LayoutGrid& g = activeGrid();
     if (g.rowCount == 0) return;
 
-    u8g2.setFont(u8g2_font_5x8_t_cyrillic);
-    const int visibleRows = 4;
+    const bool isLargeMode = (rowSize_ == ROW_SIZE_LARGE);
+    const int visibleRows = isLargeMode ? 3 : 4;
     int startRow = 0;
     if (g.rowCount > visibleRows) {
         startRow = static_cast<int>(curRow_) - 1;
@@ -573,18 +574,26 @@ void OledKeyboard::render(U8G2& u8g2) const {
 
     constexpr int kAreaX = 4;
     constexpr int kAreaW = 122;
-    constexpr int kGapX = 4;
+    int rowY = 26;
 
     for (int vr = 0; vr < visibleRows && (startRow + vr) < g.rowCount; ++vr) {
         const uint8_t rIdx = static_cast<uint8_t>(startRow + vr);
         const KeyRow& row = g.rows[rIdx];
-        const int rowY = 26 + vr * 9;
         const bool isActiveRow = (rIdx == curRow_);
+        const bool largeRow = isLargeMode && isActiveRow;
+        const int rowH = isLargeMode ? (isActiveRow ? 14 : 10) : 9;
+        const int gapX = largeRow ? 5 : 4;
+
+        u8g2.setFont(largeRow ? u8g2_font_6x12_t_cyrillic : u8g2_font_5x8_t_cyrillic);
 
         // Active row indicator on far left (x = 0..1)
         if (isActiveRow) {
             u8g2.setDrawColor(1);
-            u8g2.drawBox(0, rowY + 1, 2, 7);
+            if (largeRow) {
+                u8g2.drawBox(0, rowY + 2, 2, 10);
+            } else {
+                u8g2.drawBox(0, rowY + 1, 2, 7);
+            }
         }
 
         // Measure all keys in this row to compute horizontal scroll offset if wider than 122 px
@@ -594,9 +603,9 @@ void OledKeyboard::render(U8G2& u8g2) const {
         for (uint8_t c = 0; c < row.count; ++c) {
             keyOffsets[c] = totalW;
             keyWidths[c] = measureKeyWidth(u8g2, row.keys[c].utf8, layout_);
-            totalW += keyWidths[c] + kGapX;
+            totalW += keyWidths[c] + gapX;
         }
-        if (row.count > 0) totalW -= kGapX;
+        if (row.count > 0) totalW -= gapX;
 
         int scrollX = 0;
         if (isActiveRow && totalW > kAreaW && curCol_ < row.count) {
@@ -606,7 +615,7 @@ void OledKeyboard::render(U8G2& u8g2) const {
             if (scrollX > totalW - kAreaW) scrollX = totalW - kAreaW;
         }
 
-        u8g2.setClipWindow(kAreaX, rowY, 128, rowY + 9);
+        u8g2.setClipWindow(kAreaX, rowY, 128, rowY + rowH);
         for (uint8_t c = 0; c < row.count; ++c) {
             const int kx = kAreaX + 1 + keyOffsets[c] - scrollX;
             const int kw = keyWidths[c];
@@ -615,23 +624,24 @@ void OledKeyboard::render(U8G2& u8g2) const {
             const bool isActiveKey = isActiveRow && (c == curCol_);
             if (isActiveKey) {
                 u8g2.setDrawColor(1);
-                u8g2.drawBox(kx - 1, rowY, kw + 2, 9);
+                u8g2.drawBox(kx - 1, rowY, kw + 2, rowH);
                 u8g2.setDrawColor(0);
-                drawKeyGlyph(u8g2, row.keys[c].utf8, layout_, kx, rowY);
+                drawKeyGlyph(u8g2, row.keys[c].utf8, layout_, kx, rowY, largeRow);
                 u8g2.setDrawColor(1);
             } else {
                 u8g2.setDrawColor(1);
-                drawKeyGlyph(u8g2, row.keys[c].utf8, layout_, kx, rowY);
+                drawKeyGlyph(u8g2, row.keys[c].utf8, layout_, kx, rowY, largeRow);
             }
         }
         u8g2.setMaxClipWindow();
+        rowY += rowH;
     }
 }
 
 size_t OledKeyboard::serializeConfig(uint8_t* outBuf, size_t outCap) const {
-    if (!outBuf || outCap < 13) return 0;
+    if (!outBuf || outCap < 14) return 0;
     size_t pos = 0;
-    outBuf[pos++] = 3; // version 3
+    outBuf[pos++] = 4; // version 4
     proto::writeU16LE(&outBuf[pos], repeatMs_); pos += 2;
     proto::writeU16LE(&outBuf[pos], holdDelayMs_); pos += 2;
     outBuf[pos++] = navMode_;
@@ -639,6 +649,7 @@ size_t OledKeyboard::serializeConfig(uint8_t* outBuf, size_t outCap) const {
     outBuf[pos++] = btnRow_;
     outBuf[pos++] = btnCol_;
     outBuf[pos++] = btnSelect_;
+    outBuf[pos++] = rowSize_;
     outBuf[pos++] = mathSubjectCount_;
     for (uint8_t i = 0; i < mathSubjectCount_; ++i) {
         if (pos + 2 > outCap) return 0;
@@ -674,7 +685,7 @@ bool OledKeyboard::deserializeConfig(const uint8_t* data, size_t len) {
     if (!data || len < 10) return false;
     size_t pos = 0;
     const uint8_t ver = data[pos++];
-    if (ver != 2 && ver != 3) return false; // Support v3 and legacy v2; reject v1
+    if (ver != 2 && ver != 3 && ver != 4) return false; // Support v2, v3, v4; reject v1
 
     const uint16_t rep = clampU16(proto::readU16LE(&data[pos]), 60, 400); pos += 2;
     const uint16_t hld = clampU16(proto::readU16LE(&data[pos]), 180, 600); pos += 2;
@@ -685,7 +696,8 @@ bool OledKeyboard::deserializeConfig(const uint8_t* data, size_t len) {
     uint8_t bRow = 0;
     uint8_t bCol = 2;
     uint8_t bSel = 1;
-    if (ver == 3) {
+    uint8_t rSize = ROW_SIZE_COMPACT;
+    if (ver >= 3) {
         if (pos + 4 > len) return false;
         bRow = data[pos++];
         bCol = data[pos++];
@@ -697,6 +709,10 @@ bool OledKeyboard::deserializeConfig(const uint8_t* data, size_t len) {
             bCol = 2;
             bSel = 1;
         }
+    }
+    if (ver >= 4) {
+        if (pos + 2 > len) return false;
+        rSize = (data[pos++] == ROW_SIZE_LARGE) ? ROW_SIZE_LARGE : ROW_SIZE_COMPACT;
     }
 
     if (pos >= len) return false;
@@ -742,6 +758,7 @@ bool OledKeyboard::deserializeConfig(const uint8_t* data, size_t len) {
     btnRow_ = bRow;
     btnCol_ = bCol;
     btnSelect_ = bSel;
+    rowSize_ = rSize;
     mathSubjectCount_ = mSubjCnt;
     for (uint8_t i = 0; i < mSubjCnt; ++i) mathSubjectIds_[i] = mSubjs[i];
     textGrid_ = newText;

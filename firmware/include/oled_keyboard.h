@@ -67,9 +67,12 @@ public:
     uint8_t getLayout() const { return layout_; }
     uint8_t getNavMode() const { return navMode_; }
     uint8_t getLongUpAction() const { return longUpAction_; }
+    uint8_t getBtnRow() const { return btnRow_; }
+    uint8_t getBtnCol() const { return btnCol_; }
+    uint8_t getBtnSelect() const { return btnSelect_; }
     bool isMathSubject(uint16_t subjectId) const;
 
-    // Binary config persistence v2 (KEYBOARD_CONFIG_SET/STATE & /kb_cfg.bin)
+    // Binary config persistence v3 (backward compatible with v2; KEYBOARD_CONFIG_SET/STATE & /kb_cfg.bin)
     size_t serializeConfig(uint8_t* outBuf, size_t outCap) const;
     bool deserializeConfig(const uint8_t* data, size_t len);
 
@@ -107,6 +110,9 @@ private:
     uint16_t holdDelayMs_ = 320;
     uint8_t navMode_ = NAV_MODE_ROWS;
     uint8_t longUpAction_ = LONG_UP_PREV_ROW;
+    uint8_t btnRow_ = 0;    // 0=UP, 1=OK, 2=DOWN
+    uint8_t btnCol_ = 2;    // 0=UP, 1=OK, 2=DOWN
+    uint8_t btnSelect_ = 1; // 0=UP, 1=OK, 2=DOWN
     uint16_t mathSubjectIds_[MAX_MATH_SUBJECTS] = {};
     uint8_t mathSubjectCount_ = 0;
 

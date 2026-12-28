@@ -264,6 +264,15 @@ void sendKeyboardConfigState() {
     }
 }
 
+ButtonId kbButtonId(uint8_t idx) {
+    switch (idx) {
+        case 0:  return ButtonId::UP;
+        case 1:  return ButtonId::OK;
+        case 2:  return ButtonId::DOWN;
+        default: return ButtonId::UP;
+    }
+}
+
 void openKeyboard(const char* initialText, bool fromPreview, bool continueChat, uint32_t chatId) {
     toggleOkWaitActive = false;
     holdDoubleWaitActive = false;
@@ -1118,15 +1127,18 @@ void handleButtonEvents() {
             continue;
         }
 
-        // OLED 3-button keyboard (v2: ROWS or LINEAR navigation; hold UP/DOWN never scrolls feed!)
+        // OLED 3-button keyboard (v3: remappable btn_row/btn_col/btn_select, ROWS or LINEAR)
         if (screenMode == UiScreenMode::KEYBOARD) {
             const uint32_t evNow = millis();
+            const ButtonId bRow = kbButtonId(keyboard.getBtnRow());
+            const ButtonId bCol = kbButtonId(keyboard.getBtnCol());
+            const ButtonId bSel = kbButtonId(keyboard.getBtnSelect());
             const bool isRows = (keyboard.getNavMode() == OledKeyboard::NAV_MODE_ROWS);
             if (isRows) {
-                if (ev.button == ButtonId::UP && ev.type == ButtonEventType::SHORT_CLICK) {
+                if (ev.button == bRow && ev.type == ButtonEventType::SHORT_CLICK) {
                     keyboard.onUpShortClick();
                     oledDirty = true;
-                } else if (ev.button == ButtonId::UP && ev.type == ButtonEventType::LONG_PRESS) {
+                } else if (ev.button == bRow && ev.type == ButtonEventType::LONG_PRESS) {
                     const KbAction act = keyboard.onUpLongPress();
                     if (act == KbAction::CANCELLED) {
                         setScreenMode(keyboard.isFromPreview()
@@ -1134,21 +1146,21 @@ void handleButtonEvents() {
                             : (feed.hasContent() ? UiScreenMode::FEED : UiScreenMode::IDLE));
                     }
                     oledDirty = true;
-                } else if (ev.button == ButtonId::DOWN && ev.type == ButtonEventType::PRESSED) {
+                } else if (ev.button == bCol && ev.type == ButtonEventType::PRESSED) {
                     keyboard.onDownPressed(evNow);
                     oledDirty = true;
                 }
             } else {
-                if (ev.button == ButtonId::UP && ev.type == ButtonEventType::PRESSED) {
+                if (ev.button == bRow && ev.type == ButtonEventType::PRESSED) {
                     keyboard.onUpPressed(evNow);
                     oledDirty = true;
-                } else if (ev.button == ButtonId::DOWN && ev.type == ButtonEventType::PRESSED) {
+                } else if (ev.button == bCol && ev.type == ButtonEventType::PRESSED) {
                     keyboard.onDownPressed(evNow);
                     oledDirty = true;
                 }
             }
 
-            if (ev.button == ButtonId::OK && ev.type == ButtonEventType::SHORT_CLICK) {
+            if (ev.button == bSel && ev.type == ButtonEventType::SHORT_CLICK) {
                 const KbAction act = keyboard.onOkShortClick();
                 if (act == KbAction::CANCELLED) {
                     setScreenMode(keyboard.isFromPreview()
@@ -1156,7 +1168,7 @@ void handleButtonEvents() {
                         : (feed.hasContent() ? UiScreenMode::FEED : UiScreenMode::IDLE));
                 }
                 oledDirty = true;
-            } else if (ev.button == ButtonId::OK && ev.type == ButtonEventType::LONG_PRESS) {
+            } else if (ev.button == bSel && ev.type == ButtonEventType::LONG_PRESS) {
                 const KbAction act = keyboard.onOkLongPress();
                 if (act == KbAction::SUBMITTED) {
                     uint8_t flags = 0;
@@ -1307,8 +1319,8 @@ void setup() {
     transport.onFrameReceived(handleIncomingFrame);
     const bool bleOk = transport.begin();
 
-    Serial.println("=== Voice AI Cheat: Stage 3.4a Firmware ===");
-    Serial.printf("I2C:%s I2S:%s BLE:%s FEED:%s(%s) FS:%s(%lu/%uKB) KBD:OK(v2,nav=%u,UiV%u) PSRAM_FREE:%luKB\n",
+    Serial.println("=== Voice AI Cheat: Stage 3.4a.1 Firmware ===");
+    Serial.printf("I2C:%s I2S:%s BLE:%s FEED:%s(%s) FS:%s(%lu/%uKB) KBD:OK(v3,nav=%u,btn=%u/%u/%u,UiV%u) PSRAM_FREE:%luKB\n",
                   i2cOk ? "OK" : "ER",
                   i2sOk ? "OK" : "ER",
                   bleOk ? "OK" : "ER",
@@ -1318,6 +1330,9 @@ void setup() {
                   static_cast<unsigned long>(storage.getChatsUsedKb()),
                   static_cast<unsigned>(storage.getCacheLimitKb()),
                   static_cast<unsigned>(keyboard.getNavMode()),
+                  static_cast<unsigned>(keyboard.getBtnRow()),
+                  static_cast<unsigned>(keyboard.getBtnCol()),
+                  static_cast<unsigned>(keyboard.getBtnSelect()),
                   static_cast<unsigned>(uiLayout.version),
                   static_cast<unsigned long>(ESP.getFreePsram() / 1024));
 }
@@ -1356,7 +1371,9 @@ void loop() {
 
     // Circular hold-to-scroll auto-repeat on OLED keyboard
     if (screenMode == UiScreenMode::KEYBOARD &&
-        keyboard.tick(millis(), buttons.isHeld(ButtonId::UP), buttons.isHeld(ButtonId::DOWN))) {
+        keyboard.tick(millis(),
+                      buttons.isHeld(kbButtonId(keyboard.getBtnRow())),
+                      buttons.isHeld(kbButtonId(keyboard.getBtnCol())))) {
         oledDirty = true;
     }
 

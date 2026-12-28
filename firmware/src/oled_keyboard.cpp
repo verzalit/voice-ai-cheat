@@ -66,6 +66,9 @@ void OledKeyboard::resetToDefaults() {
     holdDelayMs_ = 320;
     navMode_ = NAV_MODE_ROWS;
     longUpAction_ = LONG_UP_PREV_ROW;
+    btnRow_ = 0;
+    btnCol_ = 2;
+    btnSelect_ = 1;
     mathSubjectCount_ = 0;
 
     textGrid_.rowCount = 4;
@@ -626,13 +629,16 @@ void OledKeyboard::render(U8G2& u8g2) const {
 }
 
 size_t OledKeyboard::serializeConfig(uint8_t* outBuf, size_t outCap) const {
-    if (!outBuf || outCap < 10) return 0;
+    if (!outBuf || outCap < 13) return 0;
     size_t pos = 0;
-    outBuf[pos++] = 2; // version 2
+    outBuf[pos++] = 3; // version 3
     proto::writeU16LE(&outBuf[pos], repeatMs_); pos += 2;
     proto::writeU16LE(&outBuf[pos], holdDelayMs_); pos += 2;
     outBuf[pos++] = navMode_;
     outBuf[pos++] = longUpAction_;
+    outBuf[pos++] = btnRow_;
+    outBuf[pos++] = btnCol_;
+    outBuf[pos++] = btnSelect_;
     outBuf[pos++] = mathSubjectCount_;
     for (uint8_t i = 0; i < mathSubjectCount_; ++i) {
         if (pos + 2 > outCap) return 0;
@@ -668,7 +674,7 @@ bool OledKeyboard::deserializeConfig(const uint8_t* data, size_t len) {
     if (!data || len < 10) return false;
     size_t pos = 0;
     const uint8_t ver = data[pos++];
-    if (ver != 2) return false; // Reject legacy v1 so v2 4-row defaults take over cleanly
+    if (ver != 2 && ver != 3) return false; // Support v3 and legacy v2; reject v1
 
     const uint16_t rep = clampU16(proto::readU16LE(&data[pos]), 60, 400); pos += 2;
     const uint16_t hld = clampU16(proto::readU16LE(&data[pos]), 180, 600); pos += 2;
@@ -676,6 +682,24 @@ bool OledKeyboard::deserializeConfig(const uint8_t* data, size_t len) {
     uint8_t longUp = data[pos++];
     if (longUp > LONG_UP_CANCEL) longUp = LONG_UP_PREV_ROW;
 
+    uint8_t bRow = 0;
+    uint8_t bCol = 2;
+    uint8_t bSel = 1;
+    if (ver == 3) {
+        if (pos + 4 > len) return false;
+        bRow = data[pos++];
+        bCol = data[pos++];
+        bSel = data[pos++];
+        const bool validPerm = (bRow <= 2 && bCol <= 2 && bSel <= 2 &&
+                                bRow != bCol && bRow != bSel && bCol != bSel);
+        if (!validPerm) {
+            bRow = 0;
+            bCol = 2;
+            bSel = 1;
+        }
+    }
+
+    if (pos >= len) return false;
     const uint8_t mSubjCnt = data[pos++];
     if (mSubjCnt > MAX_MATH_SUBJECTS || pos + mSubjCnt * 2U > len) return false;
     uint16_t mSubjs[MAX_MATH_SUBJECTS] = {};
@@ -715,6 +739,9 @@ bool OledKeyboard::deserializeConfig(const uint8_t* data, size_t len) {
     holdDelayMs_ = hld;
     navMode_ = nav;
     longUpAction_ = longUp;
+    btnRow_ = bRow;
+    btnCol_ = bCol;
+    btnSelect_ = bSel;
     mathSubjectCount_ = mSubjCnt;
     for (uint8_t i = 0; i < mSubjCnt; ++i) mathSubjectIds_[i] = mSubjs[i];
     textGrid_ = newText;
